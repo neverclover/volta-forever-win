@@ -1,0 +1,321 @@
+{
+  "engine": "vLLM 0.34.0",
+  "gpu": "Tesla V100-SXM2-32GB",
+  "driver": "580.178.04",
+  "cuda_toolkit": "13.5",
+  "checkpoint": "QuantTrio/Qwen3.5-35B-A3B-AWQ",
+  "revision": "2f4fac011fc06e736782b0b59394577790da7d79",
+  "concurrency": 1,
+  "volta_forever": {
+    "revision": "3a079c87b22a0793dc8aabfa62a5ca3ff11d91eb"
+  },
+  "gpu_uuid": "GPU-148f2829-a481-44be-5c82-fa58cb185712",
+  "pytorch": "2.14.0+cu130",
+  "quantization": "AWQ W4A16, group size 128, zero points",
+  "compiler": "VLLM_COMPILE (3)",
+  "cuda_graphs": "FULL_AND_PIECEWISE",
+  "ptxas_options": "--override-directive-values --maxrregcount=192 --opt-level=3",
+  "server_args": "--served-model-name qwen --dtype float16 --language-model-only --safetensors-load-strategy lazy -cc.mode=3 --max-model-len 512 --max-num-seqs 1 --gpu-memory-utilization 0.9",
+  "prefix_cache_hit_rate": 0.0,
+  "requests": [
+    {
+      "id": "warmup",
+      "input_tokens": 228,
+      "output_tokens": 64,
+      "prefill_s": 0.6602921560406685,
+      "decode_s": 0.8758245289791375,
+      "prefill_tokens_per_s": 345.3016939761391,
+      "decode_tokens_per_s": 71.93221691727783,
+      "text": "Lisbon, Portugal, is the location where our volunteer group gathers in a shared room situated directly by the entrance. Each morning, one team member places a blue folder on the long table while another inspects the signs near the stairs to report any changes before the doors open. We meet after lunch to review the morning"
+    },
+    {
+      "id": "run1",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "prefill_s": 0.22382979118265212,
+      "decode_s": 0.8739661879371852,
+      "prefill_tokens_per_s": 1014.1634802078732,
+      "decode_tokens_per_s": 72.08516859067323,
+      "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage visitor interactions. Upon arrival, you will find a shared room situated directly by the entrance where a red notebook is placed on the long table each morning to record essential information. Before the doors open, another team member inspects the signs by"
+    },
+    {
+      "id": "run2",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "prefill_s": 0.22335511608980596,
+      "decode_s": 0.8734478908590972,
+      "prefill_tokens_per_s": 1016.318784069081,
+      "decode_tokens_per_s": 72.12794336023306,
+      "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, please assist by checking the signs near the"
+    },
+    {
+      "id": "run3",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "prefill_s": 0.2238076908979565,
+      "decode_s": 0.8729427331127226,
+      "prefill_tokens_per_s": 1014.263625567269,
+      "decode_tokens_per_s": 72.16968262666647,
+      "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage our shared operations. Upon arrival, you will find the team gathered in a common room situated directly by the entrance, where a long table serves as the central hub for our activities. Each morning, a designated volunteer places a yellow envelope on"
+    }
+  ],
+  "median": {
+    "id": "median",
+    "prefill_tokens_per_s": 1014.263625567269,
+    "decode_tokens_per_s": 72.12794336023306
+  },
+  "same_gpu_comparison": {
+    "gpu_uuid": "GPU-148f2829-a481-44be-5c82-fa58cb185712",
+    "additional_runs": [
+      {
+        "configuration": "Full CUDA graphs, compiler disabled",
+        "execution_options": "-cc.mode=0 -cc.cudagraph_mode=FULL",
+        "requests": [
+          {
+            "id": "warmup",
+            "input_tokens": 228,
+            "output_tokens": 64,
+            "prefill_s": 0.44178912113420665,
+            "decode_s": 0.8736371998675168,
+            "prefill_tokens_per_s": 516.0833282056716,
+            "decode_tokens_per_s": 72.11231390965686,
+            "text": "Lisbon, Portugal, is the location where our volunteer group convenes daily to ensure smooth operations for our visitors. Upon arrival, you will find a shared room situated directly by the entrance where a blue folder is placed on the long table each morning to track our activities. Before the doors open, another team member ins"
+          },
+          {
+            "id": "run1",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "prefill_s": 0.22331309295259416,
+            "decode_s": 0.8720600542146713,
+            "prefill_tokens_per_s": 1016.5100352991327,
+            "decode_tokens_per_s": 72.24273110036475,
+            "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage visitor interactions. Upon arrival, you will find a shared room situated by the entrance where a red notebook is placed on the long table each morning to record our activities. Before the doors open, another volunteer inspects the signs by the stairs"
+          },
+          {
+            "id": "run2",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "prefill_s": 0.22329158103093505,
+            "decode_s": 0.8732337399851531,
+            "prefill_tokens_per_s": 1016.6079659248379,
+            "decode_tokens_per_s": 72.14563193707006,
+            "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, please assist by checking the signs near the"
+          },
+          {
+            "id": "run3",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "prefill_s": 0.2250433750450611,
+            "decode_s": 0.8720751258078963,
+            "prefill_tokens_per_s": 1008.6944348152755,
+            "decode_tokens_per_s": 72.24148256910364,
+            "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage our shared operations. Upon arrival, you will find the team gathered in a common room situated directly by the entrance, where a long table serves as the central hub for our activities. Each morning, a designated volunteer places a yellow envelope on"
+          }
+        ],
+        "median": {
+          "id": "median",
+          "prefill_tokens_per_s": 1016.5100352991327,
+          "decode_tokens_per_s": 72.24148256910364
+        }
+      },
+      {
+        "configuration": "Eager",
+        "execution_options": "--enforce-eager",
+        "requests": [
+          {
+            "id": "warmup",
+            "input_tokens": 228,
+            "output_tokens": 64,
+            "prefill_s": 0.7109398560132831,
+            "decode_s": 6.557747416896746,
+            "prefill_tokens_per_s": 320.7022339112467,
+            "decode_tokens_per_s": 9.606957388702359,
+            "text": "Lisbon, Portugal, is the location where our volunteer group gathers in a shared room situated directly by the entrance. Each morning, one team member places a blue folder on the long table while another inspects the signs near the stairs to report any changes before the doors open. We meet after lunch to review the morning"
+          },
+          {
+            "id": "run1",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "prefill_s": 0.2548918940592557,
+            "decode_s": 6.680522902868688,
+            "prefill_tokens_per_s": 890.5736325503879,
+            "decode_tokens_per_s": 9.430399523508425,
+            "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage our shared space. Upon arrival, you will find a dedicated room situated by the entrance where a red notebook is placed on the long table each morning to record our activities. Before the doors open, another team member inspects the signs by"
+          },
+          {
+            "id": "run2",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "prefill_s": 0.25484561594203115,
+            "decode_s": 6.550379554973915,
+            "prefill_tokens_per_s": 890.7353542688955,
+            "decode_tokens_per_s": 9.617763287039155,
+            "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, please assist by checking the signs near the"
+          },
+          {
+            "id": "run3",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "prefill_s": 0.24537474289536476,
+            "decode_s": 6.697272547055036,
+            "prefill_tokens_per_s": 925.1155898176517,
+            "decode_tokens_per_s": 9.40681442443353,
+            "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage our shared operations. Upon arrival, you will find the team gathered in a common room situated directly by the entrance, where a long table serves as our central hub. Each morning, a volunteer places a yellow envelope on this table to initiate"
+          }
+        ],
+        "median": {
+          "id": "median",
+          "prefill_tokens_per_s": 890.7353542688955,
+          "decode_tokens_per_s": 9.430399523508425
+        }
+      }
+    ]
+  },
+  "same_gpu_native_reference": {
+    "gpu_uuid": "GPU-148f2829-a481-44be-5c82-fa58cb185712",
+    "pci_bus_id": "00000000:3B:00.0",
+    "model_revision": "2f4fac011fc06e736782b0b59394577790da7d79",
+    "quantization": "AWQ W4A16, group size 128, zero points",
+    "concurrency": 1,
+    "speculative_decoding": false,
+    "official": {
+      "engine": "vLLM 0.34.0",
+      "volta_forever": "0.1.2 local release build bef145e (tested archive)",
+      "pytorch": "2.14.0+cu130",
+      "compiler": "mode 3, full and piecewise CUDA graphs",
+      "chat": {
+        "text": "Paris",
+        "prompt_tokens": 25,
+        "output_tokens": 2
+      },
+      "requests": [
+        {
+          "id": "warmup",
+          "input_tokens": 228,
+          "output_tokens": 64,
+          "prefill_s": 0.4741355690639466,
+          "decode_s": 0.87815619003959,
+          "prefill_tokens_per_s": 480.8751228053293,
+          "decode_tokens_per_s": 71.7412240721776,
+          "text": "Lisbon, Portugal, is the location where our volunteer group gathers in a shared room situated directly by the entrance. Each morning, one team member places a blue folder on the long table while another inspects the signs near the stairs to report any changes before the doors open. We meet after lunch to review the morning"
+        },
+        {
+          "id": "run1",
+          "input_tokens": 227,
+          "output_tokens": 64,
+          "prefill_s": 0.2231621639803052,
+          "decode_s": 0.8732990741264075,
+          "prefill_tokens_per_s": 1017.1975210817257,
+          "decode_tokens_per_s": 72.14023450445218,
+          "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage visitor interactions. Upon arrival, you will find a shared room situated directly by the entrance where a red notebook is placed on the long table each morning to record essential information. Before the doors open, another team member inspects the signs by"
+        },
+        {
+          "id": "run2",
+          "input_tokens": 227,
+          "output_tokens": 64,
+          "prefill_s": 0.22544449497945607,
+          "decode_s": 0.874539237935096,
+          "prefill_tokens_per_s": 1006.8997250107424,
+          "decode_tokens_per_s": 72.03793411116855,
+          "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, another volunteer inspects the signs by the"
+        },
+        {
+          "id": "run3",
+          "input_tokens": 227,
+          "output_tokens": 64,
+          "prefill_s": 0.23429926414974034,
+          "decode_s": 0.872611021855846,
+          "prefill_tokens_per_s": 968.846406000339,
+          "decode_tokens_per_s": 72.19711695368375,
+          "text": "Lima, Peru, is the meeting place where our volunteer group gathers in a shared room located by the entrance. Each morning, one volunteer places a yellow envelope on the long table while another checks the signs by the stairs to report any changes before the doors open. We meet after lunch to review the morning and agree on"
+        },
+        {
+          "id": "median",
+          "prefill_tokens_per_s": 1006.8997250107424,
+          "decode_tokens_per_s": 72.14023450445218
+        }
+      ],
+      "server_args": "--served-model-name qwen --dtype float16 --language-model-only --safetensors-load-strategy lazy -cc.mode=3 --max-model-len 512 --max-num-seqs 1 --gpu-memory-utilization 0.9"
+    },
+    "reference": {
+      "engine": "1Cat-vLLM",
+      "revision": "6db9c816cd9b936fa7d6aed31a404b4d23d1e6fc",
+      "version": "1.5.2.dev1769+g6db9c816c",
+      "pytorch": "2.10.0+cu128",
+      "chat": {
+        "text": "Paris",
+        "prompt_tokens": 25,
+        "output_tokens": 2
+      },
+      "requests": [
+        {
+          "id": "warmup",
+          "input_tokens": 228,
+          "output_tokens": 64,
+          "prefill_s": 0.9095470178872347,
+          "decode_s": 0.8326941831037402,
+          "prefill_tokens_per_s": 250.67423180564742,
+          "decode_tokens_per_s": 75.65802821532526,
+          "text": "Lisbon, Portugal, is the location where our volunteer group gathers in a shared room situated directly by the entrance. Each morning, one team member places a blue folder on the long table while another inspects the signs near the stairs to report any changes before the doors open. We meet after lunch to review the morning"
+        },
+        {
+          "id": "run1",
+          "input_tokens": 227,
+          "output_tokens": 64,
+          "prefill_s": 0.15727502317167819,
+          "decode_s": 0.8284835529047996,
+          "prefill_tokens_per_s": 1443.3315311116594,
+          "decode_tokens_per_s": 76.04254759085035,
+          "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage visitor interactions. Upon arrival, you will find a shared room situated directly by the entrance where a red notebook is placed on the long table each morning to record activities. Before the doors open, another team member inspects the signs by the"
+        },
+        {
+          "id": "run2",
+          "input_tokens": 227,
+          "output_tokens": 64,
+          "prefill_s": 0.12187315500341356,
+          "decode_s": 0.8279785071499646,
+          "prefill_tokens_per_s": 1862.5922992938185,
+          "decode_tokens_per_s": 76.08893160386029,
+          "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, please assist by checking the signs near the"
+        },
+        {
+          "id": "run3",
+          "input_tokens": 227,
+          "output_tokens": 64,
+          "prefill_s": 0.162226706976071,
+          "decode_s": 0.8277567701879889,
+          "prefill_tokens_per_s": 1399.2763844579752,
+          "decode_tokens_per_s": 76.10931407506615,
+          "text": "Lima, Peru, is the meeting place where our volunteer group gathers in a shared room located by the entrance. Each morning, one volunteer places a yellow envelope on the long table while another checks the signs by the stairs to report any changes before the doors open. We meet after lunch to review the morning and agree on"
+        },
+        {
+          "id": "median",
+          "prefill_tokens_per_s": 1443.3315311116594,
+          "decode_tokens_per_s": 76.08893160386029
+        }
+      ],
+      "server_args": [
+        "serve",
+        "QuantTrio/Qwen3.5-35B-A3B-AWQ",
+        "--served-model-name",
+        "qwen",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--tensor-parallel-size",
+        "1",
+        "--dtype",
+        "half",
+        "--language-model-only",
+        "--max-model-len",
+        "512",
+        "--max-num-seqs",
+        "1",
+        "--gpu-memory-utilization",
+        "0.90",
+        "--no-enable-prefix-caching"
+      ]
+    }
+  }
+}

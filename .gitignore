@@ -1,0 +1,27 @@
+# Fetched by scripts/fetch-all.sh (directories, or links to them).
+/dl
+/toolkits
+/driver
+/nvidia-docs
+/src
+/demos
+
+# The test settings of a site (tests/site.env.example)
+/tests/site.env
+
+# Build outputs
+/target/
+/dist/
+__pycache__/
+*.o
+*.obj
+*.pdb
+*.exp
+*.so
+*.so.*
+/cuda-12.9.2/
+
+# Local Windows test/benchmark environments
+/.venv*/
+/.bench/
+*.gguf

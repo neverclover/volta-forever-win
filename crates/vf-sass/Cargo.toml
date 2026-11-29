@@ -1,0 +1,13 @@
+[package]
+name = "vf-sass"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+vf-fatbin.workspace = true
+vf-tables.workspace = true
+
+[dev-dependencies]

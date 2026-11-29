@@ -1,0 +1,19 @@
+[package]
+name = "vf-win-inject"
+description = "Windows DLL redirection and symbol hook library (replaces Linux LD_AUDIT)"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vf_inject"
+crate-type = ["cdylib"]
+
+[dependencies]
+vf-adapt.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+minhook = "0.9"
+windows-sys.workspace = true

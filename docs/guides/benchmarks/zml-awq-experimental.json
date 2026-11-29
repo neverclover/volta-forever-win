@@ -1,0 +1,623 @@
+{
+  "engine": "ZML examples/llm with local native AWQ, selected-expert and chat patches",
+  "upstream_commit": "f430c3530fbc6d99f734b641eb8f3fd699868843",
+  "checkpoint": "QuantTrio/Qwen3.5-35B-A3B-AWQ",
+  "checkpoint_revision": "2f4fac011fc06e736782b0b59394577790da7d79",
+  "gpu": "Tesla V100-SXM2-32GB",
+  "uuid": "GPU-08cd61f4-a5ac-9432-bf41-f8148bb38c5c",
+  "pci": "00000000:18:00.0",
+  "driver": "580.178.04",
+  "vf": "Development build at 48c3634 (locally identified as 0.1.2)",
+  "top_k": 1,
+  "batch": 1,
+  "compiled_sequence_length": 320,
+  "thinking": false,
+  "sessions": "Independent; no reused KV cache.",
+  "timing": "Prefill includes synchronous readback of first generated token. Decode measures subsequent model steps including synchronous token readback, tokenization output and writes to an in-memory buffer.",
+  "verification": "Five input token vectors identical to the checkpoint template with enable_thinking=False. Each response begins with the expected city.",
+  "trials": [
+    {
+      "prompt_file": "warmup.txt",
+      "input_tokens": 228,
+      "output_tokens": 64,
+      "prefill_ns": 660136056,
+      "decode_ns": 2085087930,
+      "decode_steps": 63,
+      "stop_reason": "length",
+      "text": "Lisbon, Portugal, is the location where our volunteer group convenes daily to support our mission. Upon arrival, you will find a shared room situated directly by the entrance where a blue folder is placed on the long table each morning to track our activities. Before the doors open, another team member inspects the signs",
+      "prompt_rendered_sha256": "e0ac2e7247b775e67ba80840cfabe8851a6c968dce032c98de6ff561febf1136",
+      "prefill_tokens_per_s": 345.3833462476408,
+      "decode_tokens_per_s": 30.21455310999762
+    },
+    {
+      "prompt_file": "run1.txt",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "prefill_ns": 660851561,
+      "decode_ns": 2086841022,
+      "decode_steps": 63,
+      "stop_reason": "length",
+      "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage our shared space. Upon arrival, you will find a dedicated room situated by the entrance where a red notebook is placed on the long table each morning to record our activities. Before the doors open, another team member inspects the signs by",
+      "prompt_rendered_sha256": "cfaae033b6900b2c12c2585888c5f8e266356f1fc4678937268d9445412e3d45",
+      "prefill_tokens_per_s": 343.49620004907575,
+      "decode_tokens_per_s": 30.189170778146607
+    },
+    {
+      "prompt_file": "run2.txt",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "prefill_ns": 660295644,
+      "decode_ns": 2088254321,
+      "decode_steps": 63,
+      "stop_reason": "length",
+      "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, another team member inspects the signs by",
+      "prompt_rendered_sha256": "f4c04895d9eb75f0f2f40efc88b5c392f3e3f3f51f3f571805d660e13d0e0db1",
+      "prefill_tokens_per_s": 343.78539683354325,
+      "decode_tokens_per_s": 30.168739203102074
+    },
+    {
+      "prompt_file": "run3.txt",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "prefill_ns": 660104482,
+      "decode_ns": 2092293646,
+      "decode_steps": 63,
+      "stop_reason": "length",
+      "text": "Lima, Peru, is the location where our volunteer group convenes daily to ensure smooth operations. Upon arrival, you will find a shared room situated directly by the entrance where a yellow envelope is placed on the long table each morning to signal the start of duties. Before the doors open, please check the signs by the",
+      "prompt_rendered_sha256": "338703623feabe2dbd89a203b45eb9a4164936f7760484ad3b9b8d934a14e624",
+      "prefill_tokens_per_s": 343.88495486688726,
+      "decode_tokens_per_s": 30.110496258707272
+    }
+  ],
+  "medians": {
+    "prefill_tokens_per_s": 343.78539683354325,
+    "decode_tokens_per_s": 30.168739203102074
+  },
+  "same_gpu_native_reference": {
+    "engine": "1Cat-vLLM",
+    "revision": "6db9c816cd9b936fa7d6aed31a404b4d23d1e6fc",
+    "source": "vllm-expert-tiles.json",
+    "uuid": "GPU-08cd61f4-a5ac-9432-bf41-f8148bb38c5c",
+    "checkpoint_revision": "2f4fac011fc06e736782b0b59394577790da7d79",
+    "median": {
+      "prefill_tokens_per_s": 1427.4138226292546,
+      "decode_tokens_per_s": 76.13127062703167
+    },
+    "requests": [
+      {
+        "id": "run1",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "prefill_s": 0.16194482217542827,
+        "decode_s": 0.8287737530190498,
+        "prefill_tokens_per_s": 1401.711996411346,
+        "decode_tokens_per_s": 76.01592083545619,
+        "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage visitor interactions. Upon arrival, you will find a shared room situated directly by the entrance where a red notebook is placed on the long table each morning to record activities. Before the doors open, another team member inspects the signs by the"
+      },
+      {
+        "id": "run2",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "prefill_s": 0.15820683911442757,
+        "decode_s": 0.8275180419441313,
+        "prefill_tokens_per_s": 1434.8305121993862,
+        "decode_tokens_per_s": 76.13127062703167,
+        "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, please assist by checking the signs near the"
+      },
+      {
+        "id": "run3",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "prefill_s": 0.15902886493131518,
+        "decode_s": 0.8275062669999897,
+        "prefill_tokens_per_s": 1427.4138226292546,
+        "decode_tokens_per_s": 76.1323539317688,
+        "text": "Lima, Peru, is the meeting place where our volunteer group gathers in a shared room located by the entrance. Each morning, one volunteer places a yellow envelope on the long table while another checks the signs by the stairs to report any changes before the doors open. We meet after lunch to review the morning and agree on"
+      }
+    ]
+  },
+  "zml_to_reference": {
+    "prefill_tokens_per_s": 0.24084494025726932,
+    "decode_tokens_per_s": 0.39627263481387587
+  },
+  "visible_answer": {
+    "text": "Paris",
+    "input_tokens": 26,
+    "output_tokens": 1,
+    "stop_reason": "eos"
+  },
+  "gpu_profile_flags": {
+    "capability": "8.0",
+    "VF_FIT_SHARED": "1",
+    "backend": "stablehlo"
+  },
+  "local_changes": {
+    "scope": "Private native ZML source experiment; upstream f430c353 does not load this split-expert checkpoint.",
+    "model": "Native AWQ INT4/asymmetric, group size 128; BF16 weights in layer 0, AWQ weights in 39 layers; decode dequantizes only the eight selected experts.",
+    "chat": "The local CLI implements the checkpoint chat template with thinking disabled and recognizes both generation EOS IDs.",
+    "build": "Bazel CUDA backend. Sequential compilation, 128 MiB loader DMA pool.",
+    "binary_sha256": "1f91379748814d0c04a54c822a8ba0859bcc473659ac9476e7324cc9990bdfee"
+  },
+  "fused_awq_decode": {
+    "implementation": "Second local ZML build using fused dequantization and FP32 projection for eight selected experts during single-token decode.",
+    "binary_sha256": "dd4c314100d43fceb63142deb65fa32c3e377300cb659dbd67d5a315ad01b39e",
+    "source_patch_sha256": "e3df5fc68a557b8725a79d3cd216d2f94bc557cd6f61b7eb61c5ebaf9a8b5fcf",
+    "projection_oracle": "Eight BF16 results on a tile of real checkpoint weights matched an independent CPU calculation exactly (absolute tolerance zero). Changing the FP32 reduction order can affect subsequent tokens.",
+    "visible_answer": "Paris (1 output token, EOS).",
+    "trials": [
+      {
+        "prompt_file": "run1.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 644408301,
+        "decode_ns": 1475538709,
+        "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to ensure the smooth operation of our shared space. Upon arrival, you will find a dedicated room situated by the entrance where a red notebook is placed on the long table each morning to record essential information. Before the doors open, another team member ins",
+        "matching_output_ids_vs_first_build": 16,
+        "matching_output_prefix_vs_first_build": 16
+      },
+      {
+        "prompt_file": "run2.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 651343715,
+        "decode_ns": 1472996860,
+        "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, another team member inspects the signs by",
+        "matching_output_ids_vs_first_build": 64,
+        "matching_output_prefix_vs_first_build": 64
+      },
+      {
+        "prompt_file": "run3.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 647525490,
+        "decode_ns": 1474413148,
+        "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage our shared operations. Upon arrival, you will find the team gathered in a common room situated directly by the entrance, where a long table serves as the central hub for our activities. Each morning, a designated volunteer places a yellow envelope on",
+        "matching_output_ids_vs_first_build": 19,
+        "matching_output_prefix_vs_first_build": 16
+      }
+    ],
+    "medians": {
+      "prefill_tokens_per_s": 350.56534994475663,
+      "decode_tokens_per_s": 42.72886475914687
+    },
+    "decode_profile": {
+      "request": "Separate warm repeat of run2.txt, 227 input tokens and 63 timed decode steps.",
+      "order": [
+        "first local build",
+        "fused local build"
+      ],
+      "kernel_launch_count": [
+        108108,
+        83538
+      ],
+      "materialized_bf16_expert_weight_bytes_per_decode_layer_executable": [
+        50331648,
+        0
+      ],
+      "expert_projection_and_awq_gather_kernel_ms": [
+        1282.871,
+        694.087
+      ],
+      "profiled_decode_wall_ms": [
+        2140.021,
+        1554.642
+      ],
+      "cupti_dropped_records": [
+        0,
+        0
+      ]
+    }
+  },
+  "blocked_gdn_prefill": {
+    "implementation": "Third local build, with fused AWQ decode and eight recurrent updates per full prefill loop iteration. A scalar tail handles the remaining positions.",
+    "binary_sha256": "2428eb660c9b3dc64cfa8eeda6c9de5168686beea5fcaf9ac453c84b2f375365",
+    "source_patch_sha256": "dcfed46ca97444ba7b993c6693c6f6a86c6c170be9e2793ba2e1a2af63f86431",
+    "numerical_check": {
+      "backend": "PJRT CPU vs independent scalar FP32 recurrence",
+      "sequence_capacity": 19,
+      "active_lengths": [
+        -7,
+        0,
+        1,
+        7,
+        8,
+        9,
+        15,
+        16,
+        17,
+        19,
+        25
+      ],
+      "sequence_output_elements_per_case": 76,
+      "final_state_elements_per_case": 12,
+      "absolute_tolerance": 1e-06,
+      "relative_tolerance": 1e-06
+    },
+    "visible_answer": "Paris (1 output token, EOS).",
+    "medians": {
+      "prefill_tokens_per_s": 448.27495768802777,
+      "decode_tokens_per_s": 42.737297560892
+    },
+    "trials": [
+      {
+        "prompt_file": "run1.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 507557238,
+        "decode_ns": 1474122221,
+        "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage our shared space. Upon arrival, you will find a dedicated room situated by the entrance where a red notebook is placed on the long table each morning to record our activities. Before the doors open, another team member inspects the signs by",
+        "matching_output_ids_vs_fused_decode": 16,
+        "matching_output_prefix_vs_fused_decode": 16
+      },
+      {
+        "prompt_file": "run2.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 506379123,
+        "decode_ns": 1475763747,
+        "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, another team member inspects the signs by",
+        "matching_output_ids_vs_fused_decode": 64,
+        "matching_output_prefix_vs_fused_decode": 64
+      },
+      {
+        "prompt_file": "run3.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 506385637,
+        "decode_ns": 1468437227,
+        "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage our shared operations. Upon arrival, you will find the team gathered in a common room situated directly by the entrance, where a long table serves as the central hub for our activities. Each morning, a designated volunteer places a yellow envelope on",
+        "matching_output_ids_vs_fused_decode": 64,
+        "matching_output_prefix_vs_fused_decode": 64
+      }
+    ],
+    "prefill_profile": {
+      "order": [
+        "fused decode",
+        "fused decode plus blocked prefill"
+      ],
+      "request": "Separate warm repeat of run2.txt (Lyon, 227 input tokens).",
+      "stream_synchronizations": [
+        6840,
+        990
+      ],
+      "device_to_host_bytes": [
+        6844,
+        994
+      ],
+      "gpu_kernel_executions": [
+        63341,
+        27281
+      ],
+      "gpu_idle_gaps_ms": [
+        218.634,
+        64.408
+      ],
+      "recurrent_kernel_duration_ms": [
+        132.233,
+        78.968
+      ],
+      "profiled_prefill_wall_ms": [
+        771.164,
+        562.069
+      ],
+      "cupti_dropped_records": [
+        0,
+        0
+      ]
+    }
+  },
+  "fused_awq_prefill": {
+    "implementation": "Fourth local build. The routed Triton prefill kernel unpacks and scales each expert tile as needed; the eight-step GDN recurrence and single-token decode path are shared with the preceding build.",
+    "binary_sha256": "195a233b65496015d7ffd2ac564c92cfffe60094bbcdea49aae47edf023f59c6",
+    "source_patch_sha256": "bbf37dbe7fda650dd703832b428fb17842ec448002ff7cfc60b5656eb5c140cb",
+    "layer_oracle": {
+      "gpu_uuid": "GPU-148f2829-a481-44be-5c82-fa58cb185712",
+      "checkpoint_revision": "2f4fac011fc06e736782b0b59394577790da7d79",
+      "cpu_reference": {
+        "gate_up": {
+          "elements": 18944,
+          "bit_identical": 18944,
+          "max_abs_error": 0.0,
+          "absolute_tolerance": 1e-07,
+          "relative_tolerance": 0.008,
+          "failures": 0
+        },
+        "weighted_swiglu": {
+          "elements": 9472,
+          "bit_identical": 9404,
+          "max_abs_error": 3.7252903e-09,
+          "absolute_tolerance": 1e-09,
+          "relative_tolerance": 0.012,
+          "failures": 0
+        }
+      },
+      "full_layer_vs_dense": {
+        "full_layer": {
+          "elements": 655360,
+          "bit_identical": 655360,
+          "max_abs_error": 0.0,
+          "absolute_tolerance": 1e-08,
+          "relative_tolerance": 0.025,
+          "failures": 0
+        }
+      },
+      "full_layer": {
+        "layer": 1,
+        "experts": 256,
+        "selected_experts_per_token": 8,
+        "padded_length": 320,
+        "measured_prompt_length": 227,
+        "routes": 2560,
+        "active_experts": 225,
+        "input": "Real checkpoint embeddings and router weights applied to the common Lyon prompt. This isolates a layer using surrogate hidden states.",
+        "timing": "One warmup per implementation, followed by seven synchronous calls. Weight loading and graph compilation occur before timing.",
+        "trials_ns": {
+          "dense": [
+            9781426,
+            9782033,
+            9829335,
+            9808021,
+            9730460,
+            9493956,
+            9515735
+          ],
+          "packed": [
+            6328875,
+            6354132,
+            6334839,
+            6346576,
+            6339905,
+            6300224,
+            6350487
+          ]
+        },
+        "median_ns": {
+          "dense": 9781426,
+          "packed": 6339905
+        },
+        "relative_time": 0.6481575385838425
+      }
+    },
+    "visible_answer": {
+      "text": "Paris",
+      "output_tokens": 1,
+      "stop_reason": "eos"
+    },
+    "medians": {
+      "prefill_tokens_per_s": 535.3530011916368,
+      "decode_tokens_per_s": 36.38761406856402
+    },
+    "trials": [
+      {
+        "prompt_file": "run1.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 422024288,
+        "decode_ns": 1731358365,
+        "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage our shared space. Upon arrival, you will find a dedicated room situated by the entrance where a red notebook is placed on the long table each morning to record our activities. Before the doors open, another team member inspects the signs by",
+        "matching_prefix_vs_previous_build": 64
+      },
+      {
+        "prompt_file": "run2.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 425219835,
+        "decode_ns": 1755317842,
+        "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, another team member inspects the signs by",
+        "matching_prefix_vs_previous_build": 64
+      },
+      {
+        "prompt_file": "run3.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 424019291,
+        "decode_ns": 1676334309,
+        "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage our shared operations. Upon arrival, you will find the team gathered in a common room situated directly by the entrance, where a long table serves as the central hub for our activities. Each morning, a designated volunteer places a yellow envelope on",
+        "matching_prefix_vs_previous_build": 64
+      }
+    ],
+    "prefill_profile": {
+      "request": "A second, independently profiled Lyon request with the same 227 input IDs and 64 output IDs as the timed Lyon request.",
+      "order": [
+        "eight-step GDN and fused decode",
+        "plus fused packed AWQ prefill"
+      ],
+      "gpu_kernel_executions": [
+        27281,
+        26969
+      ],
+      "gpu_kernel_families_ms": {
+        "expert AWQ gathers/dequant": [
+          159.766574,
+          0
+        ],
+        "expert projections": [
+          152.90108,
+          4.228053
+        ],
+        "fused expert AWQ projections": [
+          0,
+          197.552758
+        ],
+        "external dense matmul": [
+          154.04698,
+          125.226242
+        ],
+        "attention/GDN recurrent loop": [
+          78.968404,
+          75.389337
+        ]
+      },
+      "gpu_busy_union_ms": [
+        497.661627,
+        418.255493
+      ],
+      "wall_ms": [
+        562.069242,
+        475.265745
+      ],
+      "hlo_materialized_bf16_expert_weight_bytes_per_layer_module": [
+        {
+          "prefill/GDN": 1610612736,
+          "prefill/full attention": 1610612736
+        },
+        {
+          "prefill/GDN": 0,
+          "prefill/full attention": 0
+        }
+      ],
+      "durations": "Each family sums kernel durations, which can overlap. Wall time covers the instrumented prefill."
+    }
+  },
+  "grouped_awq_decode": {
+    "implementation": "Fifth local build, with one-token AWQ expert projections grouped by quantization block, routed expert and output tile. Float32 partial sums are reduced before the BF16 cast.",
+    "binary_sha256": "b51a97a4990f1bdfdc9fda306eb520a64d7e93dd9b031dac6b0947fdd1a6499c",
+    "source_patch_sha256": "289a8e533466ee35a274820762a7f1d7d593ffb860fb11675c09c1d9b1243d11",
+    "layer_oracle": {
+      "layer": 1,
+      "prompt": "Lyon",
+      "embedding_rows": [
+        0,
+        1,
+        7,
+        31,
+        94,
+        150,
+        226
+      ],
+      "description": "Real checkpoint embeddings used as surrogate layer inputs. The router and all eight selected experts use the real layer weights. Independent CPU AWQ unpacking uses FP64 reductions and explicit BF16 intermediate rounding.",
+      "tolerance": {
+        "absolute": 1e-08,
+        "relative": 0.025
+      },
+      "stricter_tile_tolerance": {
+        "absolute": 1e-09,
+        "relative": 0.012
+      },
+      "baseline": {
+        "elements": 14336,
+        "exact": 4962,
+        "max_abs": 5.960464477539063e-08,
+        "mean_abs": 3.505628898281543e-09,
+        "rel_l2": 0.004650487139959491,
+        "layer_tolerance_failures": 69,
+        "tile_tolerance_failures": 1904
+      },
+      "grouped": {
+        "elements": 14336,
+        "exact": 14304,
+        "max_abs": 1.4901161193847656e-08,
+        "mean_abs": 7.194752606187738e-12,
+        "rel_l2": 0.00017490380427399329,
+        "layer_tolerance_failures": 0,
+        "tile_tolerance_failures": 3
+      },
+      "weight_rounding_check": {
+        "optimized_xla": "Both projections enter XLA with explicit FP16 to BF16 to FP32 conversion; optimized HLO converts packed-weight products directly from FP16 to FP32 before the reduction.",
+        "xla_matches_cpu_with_weight_bf16": 4962,
+        "xla_matches_cpu_without_weight_bf16": 14307,
+        "grouped_matches_cpu_with_weight_bf16": 14304,
+        "grouped_matches_cpu_without_weight_bf16": 4963,
+        "elements": 14336
+      },
+      "single_row_timing": {
+        "warmup": 1,
+        "samples": 50,
+        "xla_median_ns": 422554.5,
+        "grouped_median_ns": 184034.0
+      }
+    },
+    "visible_answer": "Paris (1 output token, EOS).",
+    "medians": {
+      "prefill_tokens_per_s": 536.3811350624427,
+      "decode_tokens_per_s": 66.84885824267002
+    },
+    "trials": [
+      {
+        "prompt_file": "run1.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 423339537,
+        "decode_ns": 942424473,
+        "text": "Kyoto, Japan, is the location where our volunteer group convenes daily to manage our shared space. Upon arrival, you will find a dedicated room situated by the entrance where a red notebook is placed on the long table each morning to record our activities. Before the doors open, another team member inspects the signs by",
+        "matching_prefix_vs_previous_build": 64
+      },
+      {
+        "prompt_file": "run2.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 423206532,
+        "decode_ns": 941273323,
+        "text": "Lyon, France, is the location where our volunteer group convenes daily to serve the community. Upon arrival, you will find a shared room situated directly by the entrance where a green binder is placed on the long table each morning to organize our materials. Before the doors open, another team member inspects the signs by",
+        "matching_prefix_vs_previous_build": 64
+      },
+      {
+        "prompt_file": "run3.txt",
+        "input_tokens": 227,
+        "output_tokens": 64,
+        "decode_steps": 63,
+        "prefill_ns": 420450557,
+        "decode_ns": 946717946,
+        "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage our shared operations. Upon arrival, you will find the team gathered in a common room situated directly by the entrance, where a long table serves as the central hub for our activities. Each morning, a designated volunteer places a yellow envelope on",
+        "matching_prefix_vs_previous_build": 64
+      }
+    ],
+    "decode_profile": {
+      "request": "Second warm Lyon request; 63 decode steps, identical output IDs to the timed Lyon request.",
+      "order": [
+        "packed prefill, previous decode",
+        "plus grouped AWQ decode"
+      ],
+      "gpu_kernel_executions": [
+        83538,
+        78624
+      ],
+      "gpu_busy_union_ms": [
+        1293.000913,
+        793.435806
+      ],
+      "gpu_idle_gaps_ms": [
+        389.537704,
+        187.079704
+      ],
+      "wall_ms": [
+        1682.538617,
+        980.51551
+      ],
+      "gpu_kernel_families_ms": {
+        "fused expert AWQ projections": [
+          624.970229,
+          12.227606
+        ],
+        "expert AWQ gathers/dequant": [
+          62.412952,
+          6.489505
+        ],
+        "grouped expert AWQ decode projections": [
+          0.0,
+          142.331094
+        ],
+        "external dense matmul": [
+          303.363177,
+          305.642731
+        ],
+        "attention/GDN": [
+          295.177224,
+          293.512646
+        ]
+      },
+      "kernel_measure": "Family durations sum kernels and can overlap; wall time spans the instrumented decode."
+    }
+  }
+}

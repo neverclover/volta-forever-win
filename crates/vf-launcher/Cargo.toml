@@ -1,0 +1,17 @@
+[package]
+name = "vf-launcher"
+description = "Native Windows launcher, environment manager, and CUDA 12.9 redistributable fetcher for volta-forever"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "vf"
+path = "src/main.rs"
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

@@ -1,0 +1,233 @@
+# Shared sm80/sm75 instruction forms. Each row names a class (sm80/sm75 when names differ),
+# its variable operands, and fixed modifiers. Other operands are encoded as zero.
+# The descriptions supply opcodes, reserved bits, class defaults, operand positions and enums.
+# Scheduler controls are checked separately by the translator.
+bra_ Pg sImm | Pp=PT
+bra_ Pg sImm | Pg.not=1 Pp=PT
+bssy_ Sa | Pg=PT Pp=PT
+bsync_  | Pg=PT Pp=PT
+exit_ Pg | Pp=PT
+fadd__RRR_RR Rd Ra Rc | Pg=PT
+fadd__RRI_RI Rd Ra Sc | Pg=PT ftz=FTZ
+fadd__RRR_RR Rd Ra Rc | Pg=PT ftz=FTZ
+fmul__RCR_RC Rd Ra Sb_addr | Pg=PT scale=noscale
+fmul__RCR_RC Rd Ra Sb_addr | Pg=PT fmz=FTZ scale=noscale
+hadd2__RR Rd Rc | Pg=PT ofmt=F32 Ra=RZ Ra.negate=1 iswzB_as_C=H0_H0
+iadd3_noimm__RCR_RCR Rd Ra Sb_addr | Pg=PT Pu=PT Pv=PT Rc=RZ
+iadd3_noimm__RUR_RUR Rd Pu Ra URb | Pg=PT Pv=PT Rc=RZ
+iadd3_x_noimm__RUR_RUR Rd Ra URb Pp | Pg=PT X=X Pu=PT Pv=PT Rc=RZ Pq=PT Pq.not=1
+imad__RCR_RCR Rd Ra Sb_addr Rc | Pg=PT fmt=S32
+imad__RCR_RCR Rd Ra Sb_addr Rc | Pg=PT fmt=S32 reuse_src_a=reuse
+imad__RsIR_RIR Rd Ra Sb Rc | Pg=PT fmt=S32
+imad__RRC_RRC Rd Sc_addr | Pg=PT Ra=RZ Rb=RZ
+imad__RRR_RRR Rd Rc | Pg=PT Ra=RZ Rb=RZ
+imad__RRR_RRR Rd Rc | Pg=PT Ra=RZ Rb=RZ reuse_src_c=reuse
+imad_wide__RCR_RCR Rd Ra Sb_addr Rc | Pg=PT Pu=PT
+imad_wide__RRC_RRC Rd Ra Rb Sc_addr | Pg=PT Pu=PT
+imad_wide__RsIR_RIR Rd Ra Sb Rc | Pg=PT Pu=PT
+isetp__RCR_RCR_EX/isetp__RCR_RCR Pu Ra Sb_addr Pr | Pg=PT icmp=GE fmt=S32 ex=EX Pv=PT Pp=PT
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Ra Sb_addr | Pg=PT icmp=GE Pv=PT Pp=PT sm75.Pr=PT
+lea_lo_noimm__RCR_RCR Rd Pu Ra Sb_addr | Pg=PT scaleU5=1
+lea_hi_noimm_x__RCR_RCR Rd Ra Sb_addr Rc Pp | Pg=PT hilo=HI X=X Pu=PT scaleU5=1
+lop3_lut__RuIR_RIR Rd Ra Sb Rc imm8 | Pg=PT Pu=PT Pp=PT Pp.not=1
+mov__RC Rd Sb_addr | Pg=PT PixMaskU04=15
+nop_  | Pg=PT
+s2r_ Rd | Pg=PT SRa=SR33
+s2r_ Rd | Pg=PT SRa=SR37
+s2r_ Rd | Pg=PT SRa=SR38
+shf__RCR_RCR Rd Ra Sb_addr | Pg=PT fmt=U32 Rc=RZ reuse_src_a=reuse
+shf__RuIR_RIR Rd Sb Rc | Pg=PT dir=R fmt=S32 hilo=HI Ra=RZ
+shf__RuIR_RIR Rd Sb Rc | Pg=PT dir=R fmt=S32 hilo=HI Ra=RZ reuse_src_c=reuse
+shf__RuIR_RIR Rd Sb Rc | Pg=PT dir=R fmt=U32 hilo=HI Ra=RZ
+uldc_const__RCR URd Sa_addr | UPg=UPT sz=_64
+umov__UI URd Sb | UPg=UPT
+ushf__URuIUR_URIR URd URa Sb | UPg=UPT fmt=U32 URc=URZ
+ushf__URURUR_URURUR URd URa URb URc | UPg=UPT fmt=U64 hilo=HI
+bar__SYNC_dfrBlk_II_optionalCount_II | Pg=PT defer_blocking=DEFER_BLOCKING
+depbar__LE | Pg=PT le=LE
+fadd__RRI_RI Rd Ra Sc | Pg=PT
+ffma__RRC_RRC Rd Ra Rb Sc_addr | Pg=PT
+ffma__RRR_RRR Rd Ra Rb Rc | Pg=PT
+fmul__RRR_RR Rd Ra Rb | Pg=PT scale=noscale
+fmul__RRR_RR Rd Ra Rb | Pg=PT scale=noscale reuse_src_a=reuse
+hadd2__RR Rd Rc | Pg=PT ofmt=F32 Ra=RZ Ra.negate=1 iswzB_as_C=H0_H0 reuse_src_c=reuse
+hadd2__RR Rd Rc | Pg=PT ofmt=F32 Ra=RZ Ra.negate=1 iswzB_as_C=H1_H1
+hadd2__RR Rd Rc | Pg=PT ofmt=F32 Ra=RZ Ra.negate=1 iswzB_as_C=H1_H1 reuse_src_c=reuse
+iadd3_imm__RsIR_RIR Pg Rd Pu Ra Sb | Pg.not=1 Pv=PT Rc=RZ
+iadd3_noimm__RCR_RCR Rd Pu Ra Sb_addr | Pg=PT Pv=PT Rc=RZ
+iadd3_x_noimm__RCR_RCR Rd Sb_addr Pp | Pg=PT X=X Pu=PT Pv=PT Ra=RZ Rc=RZ Pq=PT Pq.not=1
+iadd3_x_noimm__RRR_RRR Pg Rd Rb Pp | Pg.not=1 X=X Pu=PT Pv=PT Ra=RZ Rc=RZ Pq=PT Pq.not=1
+lds__sImmOffset Rd Ra Ra_offset | Pg=PT sz=128
+lea_lo_noimm__RRR_RRR Rd Ra Rb scaleU5 | Pg=PT Pu=PT
+mufu__RRR_RR Rd Rb | Pg=PT mufuop=RSQ
+shf__RuIR_RIR Rd Ra Sb | Pg=PT fmt=U32 Rc=RZ
+shfl__RII Rd Ra Sb Sc | Pg=PT shflmd=BFLY Pu=PT
+fmul__RRR_RR Rd Ra Rb | Pg=PT reuse_src_b=reuse scale=noscale
+iadd3_imm__RsIR_RIR Rd Pu Ra Sb | Pg=PT Pv=PT Rc=RZ
+iadd3_x_noimm__RRR_RRR Rd Ra Rb Pp | Pg=PT Pq=PT Pq.not=1 Pu=PT Pv=PT Rc=RZ X=X
+imad__RRU_RRU Rd URc | Pg=PT Ra=RZ Rb=RZ
+mov__RU Rd URb | Pg=PT PixMaskU04=15
+uiadd3__URsIUR_RIR URd UPu URa Sb | UPg=UPT UPv=UPT URc=URZ
+uiadd3_x__URURUR_URURUR URd URb UPp | UPg=UPT UPq=UPT UPq.not=1 UPu=UPT UPv=UPT URa=URZ URc=URZ X=X
+f2i_Rd64__Rb_32b Rd Rb | Pg=PT dstfmt=U64 rnd=TRUNC srcfmt=F32
+f2i__Rb_32b Rd Rb | Pg=PT dstfmt=U32 ftz=FTZ ntz=NTZ rnd=TRUNC srcfmt=F32
+i2f__Cb_32b Rd Sb_addr | Pg=PT dstfmt=F32 rnd=RP srcfmt=U32
+i2f__Rb_64b Rd Rb | Pg=PT dstfmt=F32 rnd=RP srcfmt=U64
+i2f__UR_64b Rd URb | Pg=PT dstfmt=F32 rnd=RP srcfmt=U64
+iadd3_imm__RsIR_RIR Pg Rd Ra Sb | Pu=PT Pv=PT Rc=RZ
+iadd3_imm__RsIR_RIR Rd Pu Ra Sb | Pg=PT Pv=PT Rc=RZ reuse_src_a=reuse
+iadd3_noimm__RCR_RCR Pg Rd Ra Sb_addr | Pu=PT Pv=PT Rc=RZ Sb.negate=1
+iadd3_noimm__RCR_RCR Rd Pu Sb_addr | Pg=PT Pv=PT Ra=RZ Rc=RZ Sb.negate=1
+iadd3_noimm__RRR_RRR Rd Pu Ra Rb | Pg=PT Pv=PT Ra.negate=1 Rc=RZ
+iadd3_noimm__RRR_RRR Rd Pu Ra Rb | Pg=PT Pv=PT Rb.negate=1 Rc=RZ
+iadd3_noimm__RRR_RRR Rd Pu Ra Rb | Pg=PT Pv=PT Rc=RZ
+iadd3_noimm__RRR_RRR Rd Pu Rb | Pg=PT Pv=PT Ra=RZ Rb.negate=1 Rc=RZ reuse_src_b=reuse
+iadd3_noimm__RUR_RUR Rd Pu Ra URb | Pg=PT Pv=PT Rc=RZ URb.negate=1
+iadd3_x_noimm__RCR_RCR Rd Sb_addr Pp | Pg=PT Pq=PT Pq.not=1 Pu=PT Pv=PT Ra=RZ Rc=RZ Sb.invert=1 X=X
+iadd3_x_noimm__RRR_RRR Rd Ra Rb Pp | Pg=PT Pq=PT Pq.not=1 Pu=PT Pv=PT Ra.invert=1 Rc=RZ X=X
+iadd3_x_noimm__RRR_RRR Rd Ra Rb Pp | Pg=PT Pq=PT Pq.not=1 Pu=PT Pv=PT Rb.invert=1 Rc=RZ X=X
+iadd3_x_noimm__RRR_RRR Rd Rb Pp | Pg=PT Pq=PT Pq.not=1 Pu=PT Pv=PT Ra=RZ Rb.invert=1 Rc=RZ X=X reuse_src_b=reuse
+iadd3_x_noimm__RRR_RRR Rd Rc Pp Pq | Pg=PT Pu=PT Pv=PT Ra=RZ Rb=RZ X=X
+iadd3_x_noimm__RUR_RUR Rd Ra URb Pp | Pg=PT Pq=PT Pq.not=1 Pu=PT Pv=PT Rc=RZ URb.invert=1 X=X
+imad__RRR_RRR Rd Ra Rb Rc | Pg=PT fmt=S32
+imad__RRR_RRR Rd Ra Rb Rc | Pg=PT fmt=S32 reuse_src_a=reuse
+imad__RRR_RRR Rd Ra Rb Rc | Pg=PT fmt=S32 reuse_src_b=reuse
+imad__RRR_RRR Rd Ra Rb | Pg=PT Rc=RZ fmt=S32 reuse_src_a=reuse reuse_src_b=reuse
+imad__RRR_RRR Rd Rc | Pg=PT Ra=RZ Rb=RZ Rc.negate=1 fmt=S32
+imad__RRsI_RRI Rd Sc | Pg=PT Ra=RZ Rb=RZ
+imad__RUR_RUR Rd Ra URb Rc | Pg=PT fmt=S32
+imad__RUR_RUR Rd Ra URb Rc | Pg=PT fmt=S32 reuse_src_a=reuse
+imad__RsIR_RIR Rd Ra Sb | Pg=PT Rc=RZ reuse_src_a=reuse
+imad_hi__RRR_RRR Rd Pu Ra Rb Rc | Pg=PT
+imad_wide__RCR_RCR Rd Ra Sb_addr Rc | Pg=PT Pu=PT reuse_src_a=reuse
+imad_wide__RRR_RRR Rd Pu Ra Rb Rc | Pg=PT
+imad_wide__RRR_RRR Rd Ra Rb | Pg=PT Pu=PT Rc=RZ reuse_src_a=reuse reuse_src_b=reuse
+imad_wide__RUR_RUR Rd Ra URb | Pg=PT Pu=PT Rc=RZ
+imad_x__RRC_RRC Rd Sc_addr Pp | Pg=PT Ra=RZ Rb=RZ X=X fmt=S32
+imad_x__RRR_RRR Rd Rc Pp | Pg=PT Ra=RZ Rb=RZ Rc.invert=1 X=X fmt=S32
+imad_x__RRR_RRR Rd Rc Pp | Pg=PT Ra=RZ Rb=RZ X=X fmt=S32
+imad_x__RsIR_RIR Rd Ra Sb Rc Pp | Pg=PT Rc.invert=1 X=X fmt=S32
+imad_x__RsIR_RIR Rd Ra Sb Rc Pp | Pg=PT X=X fmt=S32
+isetp__RCR_RCR_EX/isetp__RCR_RCR Pu Sb_addr Pr | Pg=PT Pp=PT Pv=PT Ra=RZ ex=EX fmt=S32 icmp=NE
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Sb_addr | Pg=PT Pp=PT Pv=PT Ra=RZ fmt=S32 icmp=LE sm75.Pr=PT
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Sb_addr | Pg=PT Pp=PT Pv=PT Ra=RZ icmp=NE sm75.Pr=PT
+isetp__RRR_RRR_EX/isetp__RRR_RRR Pu Ra Rb Pp Pr | Pg=PT Pv=PT ex=EX icmp=NE
+isetp__RRR_RRR_EX/isetp__RRR_RRR Pu Ra Rb Pr | Pg=PT Pp=PT Pv=PT ex=EX icmp=GE
+isetp__RRR_RRR_EX/isetp__RRR_RRR Pu Ra Rb Pr | Pg=PT Pp=PT Pv=PT ex=EX icmp=GE reuse_src_a=reuse reuse_src_b=reuse
+isetp__RRR_RRR_noEX/isetp__RRR_RRR Pu Ra Pp | Pg=PT Pp.not=1 Pv=PT Rb=RZ bop=XOR fmt=S32 icmp=LT sm75.Pr=PT
+isetp__RRR_RRR_noEX/isetp__RRR_RRR Pu Ra Rb | Pg=PT Pp=PT Pv=PT icmp=GE sm75.Pr=PT
+isetp__RRR_RRR_noEX/isetp__RRR_RRR Pu Ra Rb | Pg=PT Pp=PT Pv=PT icmp=NE sm75.Pr=PT
+isetp__RRR_RRR_noEX/isetp__RRR_RRR Pu Ra | Pg=PT Pp=PT Pv=PT Rb=RZ fmt=S32 icmp=GE sm75.Pr=PT
+isetp__RUR_RUR_EX/isetp__RUR_RUR Pu Ra URb Pr | Pg=PT Pp=PT Pv=PT ex=EX icmp=GE
+isetp__RUR_RUR_EX/isetp__RUR_RUR Pu Ra URb Pr | Pg=PT Pp=PT Pv=PT ex=EX icmp=GE reuse_src_a=reuse
+isetp__RUR_RUR_noEX/isetp__RUR_RUR Pu Ra URb | Pg=PT Pp=PT Pv=PT icmp=GE sm75.Pr=PT
+lds__uImmOffset | Pg=PT Pg.not=1 Ra=RZ Ra_offset=0 Rd=RZ sz=_32
+lea_lo_noimm__RCR_RCR Rd Pu Ra Sb_addr scaleU5 | Pg=PT reuse_src_a=reuse
+lop3_lut__RCR_RCR Pg Rd Sb_addr imm8 | Pg.not=1 Pp=PT Pp.not=1 Pu=PT Ra=RZ Rc=RZ
+lop3_lut__RCR_RCR Rd Ra Sb_addr imm8 | Pg=PT Pp=PT Pp.not=1 Pu=PT Rc=RZ
+mov__RI Rd Sb | Pg=PT PixMaskU04=15
+mov__RR Rd Rb | Pg=PT PixMaskU04=15
+mufu__RRR_RR Rd Rb | Pg=PT mufuop=RCP
+sel__RCR_RCR Rd Ra Sb_addr Pp | Pg=PT Pp.not=1
+sel__RRR_RRR Rd Ra Rb Pp | Pg=PT
+sel__RRR_RRR Rd Ra Rb Pp | Pg=PT Pp.not=1
+sel__RuIR_RIR Rd Ra Sb Pp | Pg=PT
+sel__RuIR_RIR Rd Sb Pp | Pg=PT Pp.not=1 Ra=RZ
+shf__RuIR_RIR Rd Ra Sb | Pg=PT Rc=RZ fmt=U32 reuse_src_a=reuse
+uiadd3__URURUR_URURUR URd UPu URb | UPg=UPT UPv=UPT URa=URZ URb.negate=1 URc=URZ
+uiadd3_x__URURUR_URURUR URd URb UPp | UPg=UPT UPq=UPT UPq.not=1 UPu=UPT UPv=UPT URa=URZ URb.invert=1 URc=URZ X=X
+uisetp__URURUR_URURUR UPu URb | UPg=UPT UPp=UPT UPv=UPT URa=URZ fmt=S32 icmp=LE
+usel__URURUR_UUU URd URa URb UPp | UPg=UPT UPp.not=1
+call_rel__RIR Sa | Pg=PT Pp=PT depth=NOINC
+ret__REL Ra Ra_offset | Pg=PT Pp=PT depth=NODEC
+uldc_const__RCR Sa_addr URd | UPg=UPT sz=_32
+imad_wide__RRC_RRC Rd Ra Rb Sc_addr | Pg=PT Pu=PT reuse_src_a=reuse reuse_src_b=reuse
+lds__sImmOffset Rd Ra_offset Ra | Pg=PT stride=X4 sz=_32
+sts__sImmOffset Ra_offset Ra | Pg=PT Rb=RZ stride=X4 sz=_32
+exit_ Pg | Pg.not=1 Pp=PT
+i2f__Rb_32b Rd Rb | Pg=PT dstfmt=F32 rnd=RP srcfmt=S32
+iabs__RCR_C Rd Sb_addr | Pg=PT
+iabs__RRR_R Rd Rb | Pg=PT
+iadd3_noimm__RRR_RRR Pg Rd Ra Rb Rc | Pg.not=1 Pu=PT Pv=PT Rc.negate=1
+iadd3_noimm__RRR_RRR Rd Ra Rb Rc | Pg=PT Pu=PT Pv=PT Ra.negate=1
+imad__RRR_RRR Pg Rd Rc | Pg.not=1 Ra=RZ Rb=RZ Rc.negate=1 fmt=S32
+imad__RRR_RRR Pg Rd | Ra=RZ Rb=RZ Rc=RZ
+imad__RsIR_RIR Pg Rd Ra Sb Rc | Pg.not=1 Rc.negate=1 fmt=S32
+imad__RsIR_RIR Rd Ra Sb Rc | Pg=PT Rc.negate=1 fmt=S32
+imad__RsIR_RIR Rd Ra Sb | Pg=PT Rc=RZ
+imad_hi__RRR_RRR Rd Ra Rb Rc | Pg=PT Pu=PT
+imad_wide__RRC_RRC Rd Ra Rb Sc_addr | Pg=PT Pu=PT fmt=S32
+imad_wide__RRC_RRC Rd Ra Rb Sc_addr | Pg=PT Pu=PT fmt=S32 reuse_src_a=reuse
+isetp__RCR_RCR_EX/isetp__RCR_RCR Pu Ra Sb_addr Pr | Pg=PT Pp=PT Pv=PT ex=EX icmp=GE
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Ra Sb_addr | Pg=PT Pp=PT Pv=PT fmt=S32 icmp=GE sm75.Pr=PT
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Ra Sb_addr | Pg=PT Pp=PT Pv=PT icmp=GE reuse_src_a=reuse sm75.Pr=PT
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Ra Sb_addr | Pg=PT Pp=PT Pv=PT icmp=GT sm75.Pr=PT
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Ra Sb_addr | Pg=PT Pp=PT Pv=PT icmp=LT sm75.Pr=PT
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Sb_addr | Pg=PT Pp=PT Pv=PT Ra=RZ fmt=S32 icmp=LT sm75.Pr=PT
+isetp__RCR_RCR_noEX/isetp__RCR_RCR Pu Sb_addr | Pg=PT Pp=PT Pv=PT Ra=RZ fmt=S32 icmp=NE sm75.Pr=PT
+isetp__RRR_RRR_EX/isetp__RRR_RRR Pu Rb Pp Pr | Pg=PT Pv=PT Ra=RZ bop=OR ex=EX icmp=LT
+isetp__RRR_RRR_EX/isetp__RRR_RRR Pu Rb Pr | Pg=PT Pp=PT Pv=PT Ra=RZ ex=EX icmp=GE
+isetp__RRR_RRR_EX/isetp__RRR_RRR Pu Rb Pr | Pg=PT Pp=PT Pv=PT Ra=RZ ex=EX icmp=GT
+isetp__RRR_RRR_noEX/isetp__RRR_RRR Pu Ra Rb | Pg=PT Pp=PT Pv=PT fmt=S32 icmp=GE sm75.Pr=PT
+isetp__RRR_RRR_noEX/isetp__RRR_RRR Pu Ra Rb | Pg=PT Pp=PT Pv=PT fmt=S32 icmp=GT sm75.Pr=PT
+isetp__RRR_RRR_noEX/isetp__RRR_RRR Pu Ra Rb | Pg=PT Pp=PT Pv=PT icmp=GT sm75.Pr=PT
+isetp__RRR_RRR_noEX/isetp__RRR_RRR Pu Ra | Pg=PT Pp=PT Pv=PT Rb=RZ fmt=S32 icmp=NE sm75.Pr=PT
+isetp__RUR_RUR_EX/isetp__RUR_RUR Pu URb Pr | Pg=PT Pp=PT Pv=PT Ra=RZ ex=EX icmp=GE
+isetp__RUR_RUR_noEX/isetp__RUR_RUR Pu Ra URb | Pg=PT Pp=PT Pv=PT fmt=S32 icmp=GE reuse_src_a=reuse sm75.Pr=PT
+isetp__RUR_RUR_noEX/isetp__RUR_RUR Pu Ra URb | Pg=PT Pp=PT Pv=PT icmp=GE reuse_src_a=reuse sm75.Pr=PT
+isetp__RUR_RUR_noEX/isetp__RUR_RUR Pu URb | Pg=PT Pp=PT Pv=PT Ra=RZ fmt=S32 icmp=NE sm75.Pr=PT
+isetp__RsIR_RIR_noEX/isetp__RsIR_RIR Pu Ra Sb | Pg=PT Pp=PT Pv=PT fmt=S32 icmp=NE sm75.Pr=PT
+isetp__RsIR_RIR_noEX/isetp__RsIR_RIR Pu Ra Sb | Pg=PT Pp=PT Pv=PT icmp=GE reuse_src_a=reuse sm75.Pr=PT
+isetp__RsIR_RIR_noEX/isetp__RsIR_RIR Pu Ra Sb | Pg=PT Pp=PT Pv=PT icmp=GT sm75.Pr=PT
+lds__sImmOffset Pg Rd Ra Ra_offset | Pg.not=1 sz=_32
+lds__uImmOffset Rd | Pg=PT Ra=RZ Ra_offset=0 sz=_32
+lea_hi_noimm__RCR_RCR Rd Ra Sb_addr scaleU5 | Pg=PT Pu=PT Rc=RZ hilo=HI
+lea_hi_noimm_x__RCR_RCR Pg Rd Ra Sb_addr scaleU5 Pp | Pg.not=1 Pu=PT Rc=RZ X=X hilo=HI reuse_src_a=reuse
+lea_hi_noimm_x__RCR_RCR Rd Ra Sb_addr Rc scaleU5 Pp | Pg=PT Pu=PT X=X hilo=HI
+lea_lo_imm__RuIR_RIR Rd Ra Sb scaleU5 | Pg=PT Pu=PT
+lea_lo_imm__RuIR_RIR Rd Ra Sb scaleU5 | Pg=PT Pu=PT reuse_src_a=reuse
+lea_lo_noimm__RCR_RCR Pg Rd Pu Ra Sb_addr scaleU5 | Pg.not=1
+lea_lo_noimm__RCR_RCR Rd Pu Ra Sb_addr scaleU5 | Pg=PT
+lop3_lut__RuIR_RIR Pu Rd Ra Sb imm8 | Pg=PT Pp=PT Pp.not=1 Rc=RZ
+p2r__RsIR_RIR Rd Sb | Pg=PT Ra=RZ
+sel__RRR_RRR Rd Ra Pp | Pg=PT Rb=RZ
+shfl__RIR Rd Ra Sb | Pg=PT Pu=PT Rc=RZ shflmd=UP
+shfl__RRR Rd Ra Rb Rc | Pg=PT Pu=PT shflmd=UP
+sts__sImmOffset Pg Ra Ra_offset Rb | Pg.not=1 sz=_32
+sts__sImmOffset Pg Ra Ra_offset | Pg.not=1 Rb=RZ stride=X4 sz=_32
+sts__sImmOffset Ra Ra_offset Rb | Pg=PT sz=_32
+sts_uniform_ Ra_offset Rb Ra_URc | Pg=PT Ra=RZ sz=_32
+uimad__URURUR_URURUR URd URa URb URc | UPg=UPT fmt=S32
+uldc_const__RCR URd Sa_addr | UPg=UPT sz=S8
+uldc_const__RCR URd Sa_addr | UPg=UPT sz=_32
+ulea_hi_noimm__URURUR_URURUR URd URa URb scaleU5 | UPg=UPT UPu=UPT URc=URZ hilo=HI
+ushf__URuIUR_URIR URd Sb URc | UPg=UPT URa=URZ dir=R fmt=S32 hilo=HI
+warpsync__RIR Sb | Pg=PT Pp=PT
+warpsync__RRR Rb | Pg=PT Pp=PT
+yield_inst_ | Pg=PT Pp=PT
+iadd3_noimm__RRR_RRR Pg Rd Ra Rb | Pu=PT Pv=PT Rc=RZ
+imad__RsIR_RIR Pg Rd Ra Sb Rc | Pg.not=1 fmt=S32
+imad__RsIR_RIR Pg Rd Ra Sb Rc | fmt=S32
+isetp__RsIR_RIR_noEX/isetp__RsIR_RIR Pu Ra Sb | Pg=PT Pp=PT Pv=PT icmp=EQ sm75.Pr=PT
+isetp__RsIR_RIR_noEX/isetp__RsIR_RIR Pu Ra Sb | Pg=PT Pp=PT Pv=PT icmp=NE sm75.Pr=PT
+shfl__RIR Pu Rd Ra Sb | Pg=PT Rc=RZ shflmd=UP
+shfl__RRR Pu Rd Ra Rb Rc | Pg=PT shflmd=UP
+sgxt__RuIR_RIR Rd Ra Sb | Pg=PT fmt=U32
+isetp__RsIR_RIR_noEX/isetp__RsIR_RIR Pu Ra Sb | Pg=PT Pp=PT Pv=PT icmp=GE sm75.Pr=PT
+lop3_lut__RRR_RRR Pg Pg.not Rd Ra Rb Rc imm8 | Pu=PT Pp=PT Pp.not=1
+shf__RuIR_RIR Pg Rd Sb Rc | Pg.not=1 dir=R fmt=U32 hilo=HI Ra=RZ
+shf__RuIR_RIR Pg Rd Ra Sb | Pg.not=1 fmt=U32 Rc=RZ
+imad__RsIR_RIR Pg Rd Ra Sb | Pg.not=1 Rc=RZ
+imad_wide__RRC_RRC Pg Rd Ra Rb Sc_addr | Pg.not=1 Pu=PT
+imad_wide__RRC_RRC Pg Rd Ra Rb Sc_addr | Pg.not=1 Pu=PT reuse_src_a=reuse reuse_src_b=reuse
+s2ur_ URd | UPg=UPT SRa=SR37
+ulop3_lut__URuIUR_URIR URd URa Sb URc imm8 | UPg=UPT UPu=UPT UPp=UPT UPp.not=1
+lop3_lut__RUR_RUR Rd Ra URb imm8 | Pg=PT Pu=PT Rc=RZ Pp=PT Pp.not=1
+lds__uImmOffset Pg Pg.not Rd Ra_offset | Ra=RZ sz=_32
+lds__uImmOffset Pg Pg.not Rd Ra_offset | Ra=RZ sz=_64
+lds__uImmOffset Pg Pg.not Rd Ra_offset | Ra=RZ sz=128
+lds__sImmOffset Pg Pg.not Rd Ra Ra_offset | sz=_32
+lds__sImmOffset Pg Pg.not Rd Ra Ra_offset | sz=_64
+lds__sImmOffset Pg Pg.not Rd Ra Ra_offset | sz=128
+mufu__RIR_RI Pg Pg.not Rd Sb | mufuop=RSQ
+mufu__RIR_RI Pg Pg.not Rd Sb | mufuop=RCP

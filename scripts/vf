@@ -1,0 +1,1466 @@
+#!/bin/sh
+# vf (also installed as volta-forever): run CUDA 13 programs on a Tesla V100
+#
+#   vf [OPTIONS] [--] COMMAND [ARGS...]   run COMMAND through the layer (also: vf run ...)
+#   vf env [OPTIONS]                      print the environment as export lines, for
+#                                         eval "$(vf env)" in sh, bash or zsh
+#   vf venv [--python PYTHON] DIR [-- OPTIONS-OF-VENV]
+#                                         make DIR a virtual environment of Python (or take
+#                                         one that is there) whose Pythons all run through
+#                                         the layer by themselves: pip, python, its scripts
+#   vf venv --off DIR                     take that out of DIR again
+#   vf fetch [--all | --only REGEX] [--to DIR]
+#                                         download the CUDA 12.9.2 libraries from NVIDIA
+#   vf doctor                             say what is there and what is missing
+#   vf version | help
+#
+#   vf ptxas ARGS...                     assemble file-backed PTX for the V100 with CUDA 12.9
+#   vf inspect FILE...                    which GPU code a file carries
+#   vf extract FILE DIR [SM]              take the code out of its fat binaries
+#   vf adapt IN OUT                       what the layer gives the driver in place of IN
+#   vf translate IN OUT [MAP [REPORT]]    translate supported sm_75 and sm_80 machine code to sm_70
+#                                         (these four are the program vf-translate)
+#
+# Options of run, the prefix form and env:
+#   --cuda12 DIR   the directory of the CUDA 12.9.2 libraries (else $VF_CUDA12, then
+#                  cuda-12.9.2/lib of the installation, then /usr/local/cuda-12.9/lib64)
+#   --map FILE     substitutions of libraries of your own, which come before the launcher's
+#   --no-audit     do not set LD_AUDIT (the program finds all its libraries by the path)
+#
+# Environment:
+#   VF_CUDA12      the directory of the CUDA 12.9.2 libraries (--cuda12 comes first)
+#   VF_QUIET=1     no line when the CUDA 12.9.2 libraries are not found
+#   VF_VENV=0      a Python of an environment made by vf venv starts as it is, not through
+#                  the layer
+#   VF_AUDIT_MAP, VF_AUDIT_MAP_FILE
+#                  substitutions of your own: the first stay before the launcher's, the
+#                  file is read after them (--map gives a file priority)
+#   VF_JIT_LINEINFO=1
+#                  run-time CUDA compilers keep the PTX of what they build (setup_jit): for a
+#                  program told 8.0 or later (VF_CAPABILITY) that compiles kernels while it runs
+#   VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1
+#                  libcublas.so.13 and libcublasLt.so.13 are the bf16 cuBLAS variants of
+#                  forward/bf16tc (bf16_select); refused when they are not installed
+#   VF_SAFE=1      (exactly 1) safe mode: the layer and the bf16 cuBLAS variants keep their
+#                  conservative paths, and VF_TRITON_TC is off; decided here by safe_mode
+#   VF_TRITON_TC=1 (or a list: f16,bf16,i8)
+#                  Triton compiles its matrix products of these types for sm_80, which the layer
+#                  runs on Volta's tensor cores (f16) or emulates (bf16, i8) (setup_python);
+#                  unset: triton_tc_default
+# A command named like one of these words: vf run COMMAND, or vf -- COMMAND.
+set -eu
+
+# --- find the installation directory, following symlinks ---------------------------
+
+resolve_self() {
+    _self=$1
+    # Follow symlinks portably (POSIX sh, no readlink -f).
+    while [ -L "$_self" ] 2>/dev/null; do
+        _dir=$(cd "$(dirname "$_self")" && pwd)
+        _target=$(ls -l "$_self")
+        # Extract the target after " -> ".
+        _target=${_target#*" -> "}
+        case $_target in
+            /*) _self=$_target ;;
+            *)  _self=$_dir/$_target ;;
+        esac
+    done
+    cd "$(dirname "$_self")" && pwd
+}
+
+self_dir=$(resolve_self "$0")
+
+# Detect layout: archive (bin/vf with lib/ beside bin/) or source tree
+# (scripts/vf with dist/lib and dist/forward).
+case $(basename "$self_dir") in
+    bin)
+        # Archive layout: home is the parent of bin/.
+        home=$(cd "$self_dir/.." && pwd)
+        lib_dir=$home/lib
+        fwd_dir=$home/forward
+        report=$home/forward/REPORT.txt
+        version_file=$home/VERSION
+        scripts_dir=$home/scripts
+        tool=$home/bin/vf-translate
+        python_dir=$home/python
+        ;;
+    scripts)
+        # Source tree layout: home is the parent of scripts/.
+        home=$(cd "$self_dir/.." && pwd)
+        lib_dir=$home/dist/lib
+        fwd_dir=$home/dist/forward
+        report=$home/dist/forward/REPORT.txt
+        version_file=
+        scripts_dir=$home/scripts
+        tool=$home/dist/bin/vf-translate
+        python_dir=$home/python
+        ;;
+    *)
+        echo "vf: cannot determine installation layout from $self_dir" >&2
+        exit 2
+        ;;
+esac
+
+# --- version ---------------------------------------------------------------------
+
+get_version() {
+    if [ -n "$version_file" ] && [ -f "$version_file" ]; then
+        cat "$version_file"
+    elif [ -f "$home/Cargo.toml" ]; then
+        sed -n 's/^version = "\(.*\)"/\1/p' "$home/Cargo.toml" | head -1
+    else
+        echo "unknown"
+    fi
+}
+
+# --- safe mode -------------------------------------------------------------------
+# VF_SAFE=1: the layer (libcuda.so.1, the nvJitLink adapter) and the bf16 cuBLAS variants keep
+# their conservative paths, those whose results are bit-identical to a reference: what they give by
+# default, with each tensor-core product of translated machine code computed by itself (INSTALL.md). Only the exact value 1 turns it on: unset, empty, 0, true, " 1" and every other
+# value leave it off, as the layer and the variants read it. The variable reaches the program as it
+# is; vf env prints it when it is on (a shell that reads those lines runs its programs in safe mode
+# too) and vf doctor says what it turns off. This function is the one place where the launcher
+# decides whether safe mode is on (status 0): what the launcher turns on by choice for speed, and
+# whose results are not bit-identical to what the program gets without it, is to ask it first and
+# stay off when it answers yes: VF_TRITON_TC (setup_python), whose float16 products are summed
+# by Volta's tensor cores. (VF_JIT_LINEINFO is not such: it makes compilers keep line tables and
+# PTX, with the same machine code.) The layer's Python module reads VF_SAFE by the same rule
+# itself, for a PYTHONPATH set by hand (python/sitecustomize.py, _safe in
+# python/volta_forever_triton.py): a change of this rule is to be made there too.
+safe_mode() {
+    [ "${VF_SAFE-}" = 1 ]
+}
+
+# --- the release that an environment made by vf venv runs ------------------------
+# Such an environment keeps the launcher that made it: an upgrade does not change the release
+# that its Pythons run. For the one activated in this shell ($VIRTUAL_ENV), sets $_venv_note
+# when that launcher is not this one (empty otherwise).
+
+venv_release() {
+    _venv_note=
+    [ -n "${VIRTUAL_ENV:-}" ] || return 0
+    for _path in "$VIRTUAL_ENV"/lib/python*/site-packages/volta_forever_venv.path; do
+        [ -f "$_path" ] || continue
+        _venv_launcher=
+        IFS= read -r _venv_launcher <"$_path" || [ -n "$_venv_launcher" ] || continue
+        if [ ! -x "$_venv_launcher" ]; then
+            _venv_note="the environment $VIRTUAL_ENV was made by $_venv_launcher, which is no longer there: its Pythons start without the layer (vf venv $VIRTUAL_ENV makes them run through this release)"
+        elif [ "$(cd "$(dirname "$_venv_launcher")" && pwd -P)/${_venv_launcher##*/}" != "$(cd "$self_dir" && pwd -P)/vf" ]; then
+            # (Its own launcher, told of no environment, says its version.)
+            _venv_version=$(VIRTUAL_ENV= "$_venv_launcher" version 2>/dev/null) || _venv_version=unknown
+            _venv_note="the environment $VIRTUAL_ENV runs through the release $_venv_version ($_venv_launcher), not this one (vf venv $VIRTUAL_ENV makes it run through this one)"
+        fi
+        return 0
+    done
+}
+
+# --- find the CUDA 12.9.2 libraries, in order ----------------------------------
+
+# Whether a file name is that of a shared library: NAME.so, or NAME.so.VERSION with a VERSION
+# of digits and dots (not libnccl.so.2.vf-part, what an interrupted download of an earlier
+# release left).
+is_library() {
+    case $1 in
+        *.so) return 0 ;;
+        *.so.*) ;;
+        *) return 1 ;;
+    esac
+    case ${1##*.so.} in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+}
+
+# Sets $_cuda12 (the directory, or empty when none is found), $_cuda12_why (how it was chosen,
+# which vf doctor says) and $_cuda12_left (files of the installation's directory that look
+# like libraries and are not, left out).
+find_cuda12() {
+    _cuda12=${opt_cuda12:-${VF_CUDA12:-}}
+    _cuda12_left=
+    if [ -n "$_cuda12" ]; then
+        if [ -n "$opt_cuda12" ]; then _cuda12_why="given by --cuda12"; else _cuda12_why="given by VF_CUDA12"; fi
+        case $_cuda12 in
+            /*) ;;
+            *) _cuda12=$(pwd -P)/$_cuda12 ;;
+        esac
+        return 0
+    fi
+    # An NCCL-only fetch supplements an existing toolkit. It must not
+    # replace the source/system toolkit that supplies cuBLAS and nvJitLink.
+    # (Only libraries count.)
+    _installed=$home/cuda-12.9.2/lib
+    _nccl_alone=
+    _libs=0
+    if [ -d "$_installed" ]; then
+        for _f in "$_installed"/*.so*; do
+            [ -f "$_f" ] || continue
+            if ! is_library "${_f##*/}"; then
+                _cuda12_left="$_cuda12_left ${_f##*/}"
+            elif [ "${_f##*/}" = libnccl.so.2 ]; then
+                _nccl_alone="; the installation's own holds the CUDA 12 NCCL alone"
+            else
+                _libs=$((_libs + 1))
+            fi
+        done
+    fi
+    if [ "$_libs" -gt 0 ]; then
+        _cuda12=$_installed
+        _cuda12_why="the installation's own, where vf fetch puts them"
+        return 0
+    fi
+    # In a source tree: where scripts/fetch-all.sh puts NVIDIA's toolkits.
+    if [ -f "$home/toolkits/cuda-12.9.2/lib/libcublas.so.12" ]; then
+        _cuda12=$home/toolkits/cuda-12.9.2/lib
+        _cuda12_why="the toolkit of the source tree, where scripts/fetch-all.sh puts it$_nccl_alone"
+        return 0
+    fi
+    # System-installed CUDA 12.9.
+    if [ -f "/usr/local/cuda-12.9/lib64/libcublas.so.12" ]; then
+        _cuda12=/usr/local/cuda-12.9/lib64
+        _cuda12_why="the system's CUDA 12.9$_nccl_alone"
+        return 0
+    fi
+    if [ -n "$_nccl_alone" ]; then
+        _cuda12=$_installed
+        _cuda12_why="the installation's own, which holds the CUDA 12 NCCL alone: no other CUDA 12.9.2 library was found"
+        return 0
+    fi
+    _cuda12_why=
+}
+
+# --- the bf16 cuBLAS variants ------------------------------------------------------
+# forward/bf16tc holds variants of the forwarding libraries of cuBLAS, with the same names, and
+# their runtime library. VF_CUBLAS_BF16_TC and VF_CUBLAS_BF16_SKINNY, which that runtime
+# reads, are each 0 or 1 (unset: 0). When either is 1, the two CUDA 13 names
+# libcublas.so.13 and libcublasLt.so.13 go to the variants in place of the forwarding libraries
+# of forward/, both or neither, never one: in the map (build_map) and on the library path, where
+# forward/bf16tc comes before forward/. The CUDA 12 entries stay as they are. The launcher
+# refuses to run, with a line that names what is missing, when one of the three files is not
+# there, when the variants would not be in the map (their CUDA 12.9.2 cuBLAS is not in the
+# directory that was found), or when an entry that comes before the launcher's gives one of the
+# two names another file: the program would run with other libraries than the ones asked for,
+# and nothing would say so. Another value is refused too. Both variables reach the program as
+# they are.
+
+bf16_dir=$fwd_dir/bf16tc
+bf16_files="libcublas.so.13 libcublasLt.so.13 libvf_cublas_bf16.so"
+
+# Before build_map. Sets $_bf16_said (the switches that are set, as NAME=VALUE, for vf doctor),
+# $_bf16_on (those that are 1) and $_bf16_sel (the verb after them in the messages: selects, or
+# select after two), $_bf16_absent and $_bf16_absent_n (the files of the variants that
+# are not there, and how many), $_bf16_use (1: the map takes the variants) and, when the launcher
+# refuses, $_bf16_refusal and $_bf16_doctor (what it says, and what vf doctor says).
+bf16_select() {
+    _bf16_said= _bf16_on= _bf16_absent= _bf16_absent_n=0 _bf16_use=0 _bf16_refusal= _bf16_doctor=
+    _bf16_sel=selects
+    for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY; do
+        eval "_isset=\${$_var+set} _val=\${$_var-}"
+        [ "$_isset" = set ] || continue
+        _bf16_said="${_bf16_said:+$_bf16_said and }$_var=$_val"
+        case $_val in
+            0) ;;
+            1)
+                # (The verb of the messages: one switch selects, two select.)
+                if [ -n "$_bf16_on" ]; then _bf16_sel=select; fi
+                _bf16_on="${_bf16_on:+$_bf16_on and }$_var=1" ;;
+            *)
+                if [ -z "$_bf16_refusal" ]; then
+                    _bf16_refusal="$_var is '$_val': the accepted values are 0 and 1 (unset: 0)"
+                    _bf16_doctor="MISSING a value of $_var that the launcher takes: it is '$_val', and the accepted values are 0 and 1 (unset: 0); the launcher refuses to run"
+                fi ;;
+        esac
+    done
+    for _f in $bf16_files; do
+        if [ ! -f "$bf16_dir/$_f" ]; then
+            _bf16_absent="$_bf16_absent $_f"
+            _bf16_absent_n=$((_bf16_absent_n + 1))
+        fi
+    done
+    if [ -n "$_bf16_refusal" ] || [ -z "$_bf16_on" ]; then
+        return 0
+    fi
+    if [ -n "$_bf16_absent" ]; then
+        _missing=
+        for _f in $_bf16_absent; do _missing="$_missing $bf16_dir/$_f"; done
+        _bf16_refusal="$_bf16_on $_bf16_sel the bf16 cuBLAS variants, which are not installed: missing$_missing"
+        _bf16_doctor="MISSING the bf16 cuBLAS variants that $_bf16_on $_bf16_sel:$_missing; the launcher refuses to run"
+        return 0
+    fi
+    _bf16_use=1
+}
+
+# After build_map. Sets $_bf16_mapped (1: both names have their variant in the map), or the
+# refusal when the variants are asked for and are not both there.
+bf16_check() {
+    _bf16_mapped=0
+    [ "$_bf16_use" = 1 ] || return 0
+    _lack=
+    for _name in libcublas.so.13 libcublasLt.so.13; do
+        case ":$_launcher_map:" in
+            *":$_name=$bf16_dir/$_name:"*) ;;
+            *) _lack="$_lack $_name" ;;
+        esac
+    done
+    if [ -z "$_lack" ]; then
+        _bf16_mapped=1
+    elif [ -n "$_bf16_unserved" ]; then
+        _bf16_refusal="$_bf16_on $_bf16_sel the bf16 cuBLAS variants, and the CUDA 12.9.2 cuBLAS that they forward to is not there: missing$_bf16_unserved (vf fetch downloads it)"
+        _bf16_doctor="MISSING the CUDA 12.9.2 cuBLAS that the bf16 variants forward to:$_bf16_unserved; the launcher refuses to run with $_bf16_on (vf fetch downloads it)"
+    else
+        _bf16_refusal="$_bf16_on $_bf16_sel the bf16 cuBLAS variants, and the report of the forwarding libraries, by which the launcher maps them, does not list:$_lack ($report)"
+        _bf16_doctor="MISSING$_lack in the report of the forwarding libraries ($report), by which the launcher maps the bf16 variants; the launcher refuses to run with $_bf16_on"
+    fi
+}
+
+# first_entry NAME MAP: sets $_first to the first entry of NAME in MAP (NAME=FILE, empty when
+# there is none), the one that the audit library takes.
+first_entry() {
+    _first=
+    set -f
+    _oifs=$IFS; IFS=:
+    for _entry in $2; do
+        case $_entry in
+            "$1="*) _first=$_entry; break ;;
+        esac
+    done
+    IFS=$_oifs
+    set +f
+}
+
+# After the whole map is joined ($_full_map), with the audit library. An entry of the user's
+# (VF_AUDIT_MAP, --map), or one left by eval "$(vf env)" without a switch, that gives one of
+# the two names another file comes before the launcher's.
+bf16_first() {
+    [ "$_bf16_mapped" = 1 ] && [ "$_with_audit" = 1 ] && [ -z "$_bf16_refusal" ] || return 0
+    for _name in libcublas.so.13 libcublasLt.so.13; do
+        first_entry "$_name" "$_full_map"
+        if [ "$_first" != "$_name=$bf16_dir/$_name" ]; then
+            _bf16_refusal="$_bf16_on $_bf16_sel the bf16 cuBLAS variants, and an entry that comes before the launcher's gives $_name another file: $_first (from VF_AUDIT_MAP or --map; eval \"\$(vf env)\" without the switch leaves its entries in VF_AUDIT_MAP)"
+            _bf16_doctor="MISSING the bf16 variant of $_name in the map: an entry of VF_AUDIT_MAP comes before the launcher's, $_first; the launcher refuses to run with $_bf16_on"
+            return 0
+        fi
+    done
+}
+
+# --- build the audit map -------------------------------------------------------
+# For every forwarding library that has something to forward to, two entries:
+#   name=forwarder           (CUDA 13 name -> the forwarding library, or the bf16 variant of
+#                            libcublas.so.13 and libcublasLt.so.13 when $_bf16_use is 1)
+#   target=cuda12/target     (CUDA 12 original -> the file in the cuda12 directory)
+# A forwarding library whose CUDA 12.9.2 library is not in the directory that was found
+# (`vf fetch` downloads cuBLAS alone unless it is told --all) is left out, and its name goes
+# to $_unserved: the program then keeps its own library of that name, whose kernels the layer
+# translates. In the map, a forwarding library with nothing behind it would stop the program
+# at its first call. When no directory was found at all, every forwarding library is in the
+# map (the loader may know where the CUDA 12.9.2 libraries are), and setup_env says so.
+# The map is passed inline (VF_AUDIT_MAP) because:
+#   - no temporary file needed (no writable directory required);
+#   - the audit library reads VF_AUDIT_MAP before the map file, so user entries
+#     in VF_AUDIT_MAP keep priority;
+#   - the user's VF_AUDIT_MAP_FILE is kept as-is and read after.
+# Reads $_cuda12 (the directory, or empty) and $_bf16_use. Sets $_launcher_map, $_unserved and
+# $_bf16_unserved (the CUDA 12.9.2 files that the variants of cuBLAS would forward to and that
+# are not there).
+
+build_map() {
+    _launcher_map=
+    _unserved=
+    _bf16_unserved=
+    # DT_RPATH and absolute dlopen paths can otherwise select an application's bundled
+    # CUDA 13 linker, which produces code for the advertised GPU instead of Volta.
+    if [ -f "$lib_dir/libnvJitLink.so.13" ] && {
+        [ -z "$_cuda12" ] || [ -n "${VF_JITLINK_REAL:-}" ] || [ -n "${VF_JITLINK_REAL_DIR:-}" ] ||
+            [ -f "$_cuda12/libnvJitLink.so.12" ]
+    }; then
+        _launcher_map="libnvJitLink.so.13=$lib_dir/libnvJitLink.so.13"
+    fi
+    # The CUDA 12 and 13 NCCL wheels use the same SONAME. An audit entry also
+    # covers libraries opened by absolute path from a Python wheel.
+    _nccl=$home/cuda-12.9.2/lib/libnccl.so.2
+    if [ -n "$_cuda12" ] && [ -f "$_cuda12/libnccl.so.2" ]; then
+        _nccl=$_cuda12/libnccl.so.2
+    fi
+    if [ -f "$_nccl" ]; then
+        _launcher_map="${_launcher_map:+$_launcher_map:}libnccl.so.2=$_nccl"
+    fi
+    [ -f "$report" ] || return 0
+    # Parse REPORT.txt: skip the first two header lines, then each line's
+    # first field is the forwarder name, last field is the target (serves).
+    # Stop at the "total" summary line.
+    _lno=0
+    while IFS= read -r _line; do
+        _lno=$((_lno + 1))
+        [ "$_lno" -le 2 ] && continue
+        # First word.
+        _fwd=
+        _target=
+        set -f
+        # shellcheck disable=SC2086
+        set -- $_line
+        set +f
+        _fwd=$1
+        case $_fwd in
+            total|'('*) break ;;
+        esac
+        # Last word.
+        eval '_target=${'$#'}'
+        # The forwarder, or the variant of a cuBLAS one when the variants are asked for (both
+        # names: bf16_select). It must exist.
+        _fwd_file=$fwd_dir/$_fwd
+        case ${_bf16_use:-0}:$_fwd in
+            1:libcublas.so.13|1:libcublasLt.so.13) _fwd_file=$bf16_dir/$_fwd ;;
+        esac
+        [ -f "$_fwd_file" ] || continue
+        if [ -n "$_cuda12" ] && [ ! -f "$_cuda12/$_target" ]; then
+            _unserved="$_unserved $_fwd"
+            if [ "$_fwd_file" != "$fwd_dir/$_fwd" ]; then
+                _bf16_unserved="$_bf16_unserved $_cuda12/$_target"
+            fi
+            continue
+        fi
+        # Entry: CUDA 13 name -> forwarder.
+        _entry="$_fwd=$_fwd_file"
+        if [ -n "$_launcher_map" ]; then _launcher_map="$_launcher_map:$_entry"; else _launcher_map=$_entry; fi
+        # Entry: CUDA 12 target -> the file in the cuda12 directory.
+        if [ -n "$_cuda12" ]; then
+            _launcher_map="$_launcher_map:$_target=$_cuda12/$_target"
+        fi
+    done < "$report"
+}
+
+# --- prepend to a colon-separated list without duplicating entries ---------------
+
+path_prepend() {
+    # $1 = new components (colon-separated), $2 = old value, $3 = the characters that separate
+    # the components of the old value (':' when not given; ':;' for LD_LIBRARY_PATH, which the
+    # loader splits at a ';' too). The result is colon-separated.
+    _new_parts=$1 _old=$2 _old_ifs=${3:-:} _result=
+    # Build the result from new parts, then add old parts not already present. An empty
+    # component, of either, is left out (the loader takes it for the current directory), and
+    # a component is taken as it is (no pattern expanded, no backslash read).
+    set -f
+    _oifs=$IFS; IFS=:
+    # shellcheck disable=SC2086
+    set -- $_new_parts
+    IFS=$_oifs
+    for _p do
+        [ -z "$_p" ] && continue
+        case ":${_result}:" in
+            *":$_p:"*) ;;
+            *) if [ -n "$_result" ]; then _result=$_result:$_p; else _result=$_p; fi ;;
+        esac
+    done
+    _oifs=$IFS; IFS=$_old_ifs
+    # shellcheck disable=SC2086
+    set -- $_old
+    IFS=$_oifs
+    for _p do
+        [ -z "$_p" ] && continue
+        case ":${_result}:" in
+            *":$_p:"*) ;;
+            *) if [ -n "$_result" ]; then _result=$_result:$_p; else _result=$_p; fi ;;
+        esac
+    done
+    set +f
+    printf '%s\n' "$_result"
+}
+
+# --- build environment for run/env, as variable assignments ---------------------
+
+setup_env() {
+    find_cuda12
+    # A tree into which vf fetch is putting a component, file by file, or was stopped while it
+    # did, has its journal (scripts/fetch-redist.py): its files may be of two versions until the
+    # next vf fetch completes it. Refused, in the tree of the CUDA 12.9.2 directory and in the
+    # installation's own (its NCCL may be taken). (_publishing: that tree; vf doctor says so.)
+    _publishing=
+    for _tree in "${_cuda12%/*}" "$home/cuda-12.9.2"; do
+        if [ -n "$_tree" ] && [ -e "$_tree/.vf-publishing" ]; then
+            _publishing=$_tree
+            break
+        fi
+    done
+    if [ -n "$_publishing" ] && [ "${_doctor:-0}" != 1 ]; then
+        echo "vf: a vf fetch is putting libraries in place in $_publishing, or was stopped while it did: its libraries may be of two versions. Wait for it to end, or run vf fetch again, which completes it (for a directory given to vf fetch --to, the same --to)." >&2
+        exit 2
+    fi
+    # (LD_LIBRARY_PATH, LD_AUDIT and VF_AUDIT_MAP are lists whose entries a ':' separates, and
+    # the loader splits LD_LIBRARY_PATH at a ';' too: a directory with one in its path would be
+    # split there.)
+    case $home in
+        *:*)
+            echo "vf: the installation is in $home, whose path has a ':', which the launcher cannot pass on in LD_LIBRARY_PATH, LD_AUDIT and VF_AUDIT_MAP; put it in a directory whose path has none" >&2
+            exit 2 ;;
+        *\;*)
+            echo "vf: the installation is in $home, whose path has a ';', at which the loader splits LD_LIBRARY_PATH; put it in a directory whose path has none" >&2
+            exit 2 ;;
+    esac
+    case $_cuda12 in
+        *:*)
+            echo "vf: the CUDA 12.9.2 directory $_cuda12 ($_cuda12_why) has a ':' in its path, which the launcher cannot pass on in LD_LIBRARY_PATH and VF_AUDIT_MAP; name it by a path without one (a symbolic link to it)" >&2
+            exit 2 ;;
+        *\;*)
+            echo "vf: the CUDA 12.9.2 directory $_cuda12 ($_cuda12_why) has a ';' in its path, at which the loader splits LD_LIBRARY_PATH; name it by a path without one (a symbolic link to it)" >&2
+            exit 2 ;;
+    esac
+    # (What the launcher refuses of the bf16 cuBLAS variants, it refuses once the map is joined,
+    # below; vf doctor says it.)
+    bf16_select
+    build_map
+    bf16_check
+
+    _audit=$lib_dir/libvf_audit.so
+    _with_audit=0
+    if [ "$opt_no_audit" = 0 ] && [ -f "$_audit" ]; then
+        _with_audit=1
+    fi
+    # LD_AUDIT: the layer's audit library, then those that were there, without an audit
+    # library of the layer a second time (vf under vf, after eval "$(vf env)", or under the
+    # launcher of another installation). The loader asks each in its order for every library
+    # it looks for, and gives each the name that the one before chose: one of the user's sees
+    # what the layer substituted and has the last word, as the user's entries of VF_AUDIT_MAP
+    # come before the launcher's.
+    _others_audit=
+    _layer_audit_there=0
+    set -f
+    _oifs=$IFS; IFS=:
+    for _a in ${LD_AUDIT:-}; do
+        case $_a in
+            libvf_audit.so|*/libvf_audit.so) _layer_audit_there=1 ;;
+            *) _others_audit=$_others_audit:$_a ;;
+        esac
+    done
+    IFS=$_oifs
+    set +f
+    _ld_audit=$(path_prepend "$_audit" "$_others_audit")
+    # Without the audit library (--no-audit, or none in the installation), an audit library of
+    # the layer that LD_AUDIT already names (after eval "$(vf env)") is taken out of it too: the
+    # loader would load it all the same. (_ld_audit_without: what is left; LD_AUDIT is unset
+    # when nothing is.)
+    _ld_audit_without=$(path_prepend "" "$_others_audit")
+
+    # The library path: the layer's own libraries, the forwarding libraries, the CUDA 12.9.2
+    # libraries, then what was there. The directory of the forwarding libraries is left out
+    # when some of them have nothing to forward to and the audit library is there to give
+    # the program the others by their names (the map has them): on the path, one with nothing
+    # behind it would be found by its name in place of the program's own library. The bf16
+    # variants of cuBLAS, when the map has them, come before the forwarding libraries (both have
+    # something to forward to, or the launcher refuses), and their runtime library with them.
+    _ldpath_new=$lib_dir
+    if [ "$_bf16_mapped" = 1 ]; then
+        _ldpath_new=$_ldpath_new:$bf16_dir
+    fi
+    if [ -z "$_unserved" ] || [ "$_with_audit" = 0 ]; then
+        _ldpath_new=$_ldpath_new:$fwd_dir
+    fi
+    [ -n "$_cuda12" ] && _ldpath_new=$_ldpath_new:$_cuda12
+    # (What was there is split at both separators of the loader, ':' and ';': a component left
+    # empty between two of them, which the loader takes for the current directory, goes.)
+    _ldpath=$(path_prepend "$_ldpath_new" "${LD_LIBRARY_PATH:-}" ':;')
+
+    # (The marker is the version alone, as the library's volta_forever_version() gives it.)
+    _version=$(get_version)
+    _version=${_version%% *}
+
+    # The map: launcher entries, then user's existing VF_AUDIT_MAP (the audit
+    # library reads VF_AUDIT_MAP first, so the user's entries that are already
+    # in it keep priority; we also read a user --map file, which goes before ours).
+    _user_map=
+    if [ -n "$opt_map_file" ]; then
+        if [ ! -f "$opt_map_file" ] || [ ! -r "$opt_map_file" ]; then
+            echo "vf: --map: $opt_map_file is not a file that can be read" >&2
+            exit 2
+        fi
+        # The entries of the file, read as the audit library reads a file of its own (they go
+        # into VF_AUDIT_MAP, because the library reads its file after the variable, and these
+        # come before the launcher's): a line is name=replacement, with the white space around
+        # each taken off; an empty line, or one that starts with #, is none; a replacement that
+        # is not an absolute path is in the directory of the file; an empty one stays empty
+        # (the library is then not found). The last line counts without its end of line.
+        _map_dir=$(cd "$(dirname "$opt_map_file")" && pwd) || exit 2
+        # Match the audit library's str::trim in every locale. In addition to ASCII
+        # whitespace, Unicode White_Space has U+0085, 00A0, 1680, 2000..200A,
+        # 2028, 2029, 202F, 205F and 3000. Match their UTF-8 bytes under LC_ALL=C.
+        _unicode_space=$(printf '\302[\205\240]|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200')
+        _map_space="([[:space:]]|$_unicode_space)"
+        while IFS= read -r _mline || [ -n "$_mline" ]; do
+            _mline=$(printf '%s\n' "$_mline" | LC_ALL=C sed -E "s/^$_map_space+//; s/$_map_space+$//")
+            case $_mline in
+                ''|'#'*) continue ;;
+                *=*) ;;
+                *) continue ;;
+            esac
+            _mname=$(printf '%s\n' "${_mline%%=*}" | LC_ALL=C sed -E "s/$_map_space+$//")
+            _mrepl=$(printf '%s\n' "${_mline#*=}" | LC_ALL=C sed -E "s/^$_map_space+//")
+            case $_mrepl in
+                ''|/*) ;;
+                *) _mrepl=$_map_dir/$_mrepl ;;
+            esac
+            case $_mname$_mrepl in
+                *:*)
+                    echo "vf: --map: $opt_map_file has a ':' in the entry of $_mname, which the launcher cannot pass on; name the file in VF_AUDIT_MAP_FILE instead" >&2
+                    exit 2 ;;
+            esac
+            _mline=$_mname=$_mrepl
+            if [ -n "$_user_map" ]; then _user_map="$_user_map:$_mline"; else _user_map=$_mline; fi
+        done < "$opt_map_file"
+    fi
+    # Priority: user's VF_AUDIT_MAP (already in the env), then --map file, then launcher's. An
+    # entry that is there already is not added again: under itself (vf vf, or after
+    # eval "$(vf env)") the launcher finds its own entries in VF_AUDIT_MAP.
+    _full_map=$(path_prepend "${VF_AUDIT_MAP:-}" "$_user_map:$_launcher_map")
+    bf16_first
+    if [ -n "$_bf16_refusal" ] && [ "${_doctor:-0}" != 1 ]; then
+        echo "vf: $_bf16_refusal" >&2
+        exit 2
+    fi
+
+    if [ "${VF_QUIET:-0}" != 1 ]; then
+        if [ -z "$_cuda12" ]; then
+            echo "vf: CUDA 12.9.2 libraries not found; programs that use cuBLAS and the like will not find them. Run vf fetch to download them." >&2
+        elif [ -n "$_unserved" ] && [ "$_with_audit" = 0 ]; then
+            echo "vf: without the audit library the forwarding libraries are found by their names, and these have no CUDA 12.9.2 library in $_cuda12 to forward to:$_unserved. A program that calls one of them stops there; vf fetch --all downloads what they need." >&2
+        fi
+    fi
+}
+
+# --- subcommand: env ------------------------------------------------------------
+
+# A value as a word that eval reads back as it is, whatever it holds: in single quotes, a
+# single quote inside written '\''.
+quoted() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+cmd_env() {
+    setup_env
+    # Only what the launcher sets: VF_* passes through untouched.
+    printf 'export LD_LIBRARY_PATH=%s\n' "$(quoted "$_ldpath")"
+    if [ "$_with_audit" = 1 ]; then
+        printf 'export LD_AUDIT=%s\n' "$(quoted "$_ld_audit")"
+        [ -n "$_full_map" ] && printf 'export VF_AUDIT_MAP=%s\n' "$(quoted "$_full_map")"
+    elif [ "$_layer_audit_there" = 1 ]; then
+        if [ -n "$_ld_audit_without" ]; then
+            printf 'export LD_AUDIT=%s\n' "$(quoted "$_ld_audit_without")"
+        else
+            printf 'unset LD_AUDIT\n'
+        fi
+    fi
+    # The switches that select the bf16 cuBLAS variants, as they are, when the map and the path
+    # above have the variants: a program run in a shell that reads these lines gets those
+    # libraries with the switches that their runtime reads.
+    if [ "$_bf16_mapped" = 1 ]; then
+        for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY; do
+            eval "_isset=\${$_var+set} _val=\${$_var-}"
+            if [ "$_isset" = set ]; then
+                printf 'export %s=%s\n' "$_var" "$(quoted "$_val")"
+            fi
+        done
+    fi
+    # Safe mode, when it is on: with the switches above, a shell that reads these lines would
+    # otherwise run its programs with what safe mode turns off.
+    if safe_mode; then
+        printf 'export VF_SAFE=%s\n' "$(quoted 1)"
+    fi
+    printf 'export VOLTA_FOREVER=%s\n' "$(quoted "$_version")"
+    printf 'export VOLTA_FOREVER_HOME=%s\n' "$(quoted "$home")"
+    setup_jit
+    [ "$_jit_nvcc" = 0 ] || printf 'export NVCC_APPEND_FLAGS=%s\n' "$(quoted "$NVCC_APPEND_FLAGS")"
+    [ "$_jit_cute" = 0 ] || printf 'export CUTE_DSL_LINEINFO=%s\n' "$(quoted "$CUTE_DSL_LINEINFO")"
+    setup_python
+    if [ "$_py_path" = 1 ]; then
+        if [ -n "${PYTHONPATH+set}" ]; then printf 'export PYTHONPATH=%s\n' "$(quoted "$PYTHONPATH")"; else printf 'unset PYTHONPATH\n'; fi
+    fi
+    [ "$_py_tc" = 0 ] || printf 'export VF_TRITON_TC=%s\n' "$(quoted "$VF_TRITON_TC")"
+}
+
+# Bazel applications can select their own CUDA toolkit after startup. Give them a
+# runfiles directory with VF's assembler and links to their installed resources: sets
+# $_runfiles_view to the runfiles to make a view of (empty: none), which cmd_run has the
+# assembler make, and run the command with it (vf-ptxas --vf-runfiles): the command and what it
+# starts hold the lock of the view, which is not removed while they run.
+setup_runfiles() {
+    _runfiles_view=
+    [ -z "${RUNFILES_MANIFEST_FILE:-}" ] || return 0
+    _compiler=${tool%/*}/vf-ptxas
+    [ -x "$_compiler" ] || return 0
+    _runfiles=${RUNFILES_DIR:-}
+    if [ -z "$_runfiles" ]; then
+        case $1 in
+            */*) _exe=$1 ;;
+            *) _exe=$(command -v "$1") || return 0 ;;
+        esac
+        if [ ! -d "$_exe.runfiles" ] && [ -L "$_exe" ]; then
+            _exe=$(readlink -f "$_exe") || return 0
+        fi
+        _runfiles=$_exe.runfiles
+    fi
+    [ -d "$_runfiles" ] || return 0
+    _has_ptxas=0
+    for _candidate in "$_runfiles"/*/sandbox/bin/ptxas "$_runfiles"/*/bin/ptxas; do
+        if [ -f "$_candidate" ]; then _has_ptxas=1; break; fi
+    done
+    [ "$_has_ptxas" = 1 ] || return 0
+    # (runfiles-v1 holds the views of releases before 0.1.3, which held no lock: an engine that
+    # one of them started may run with one, and they are not touched.)
+    _cache=${XDG_CACHE_HOME:-$HOME/.cache}/volta-forever/runfiles-v2
+    _runfiles_view=$_runfiles
+}
+
+# Programs that compile CUDA at run time with nvcc (PyTorch extensions, FlashInfer, TileLang)
+# target the capability they are told, often sm_80 or later, and keep only machine code: ptxas
+# writes no PTX into a cubin, and the layer can translate little of that machine code. With
+# -lineinfo, ptxas keeps the PTX of each cubin it makes (.nv_debug_ptx_txt), which the layer
+# compiles again for sm_70. The machine code itself is unchanged; the cubins gain line tables.
+# nvcc reads NVCC_APPEND_FLAGS at every invocation, whoever starts it. NVIDIA's CuTe DSL (CUTLASS
+# Python kernels) compiles without nvcc; CUTE_DSL_LINEINFO=1 makes it keep the PTX the same way.
+# Only with VF_JIT_LINEINFO=1 (vf doctor suggests it to a program told 8.0 or later, whose
+# run-time builds are machine code for sm_80 and later): the launcher cannot see the command
+# line of a compiler, and -lineinfo next to a -G there fails under -Werror all-warnings; the
+# cubins grow too (60-120 %). Never next to a -G of NVCC_APPEND_FLAGS. _jit_nvcc/_jit_cute: what
+# was set here.
+setup_jit() {
+    _jit_nvcc=0 _jit_cute=0
+    [ "${VF_JIT_LINEINFO:-}" = 1 ] || return 0
+    if [ -z "${CUTE_DSL_LINEINFO+set}" ]; then
+        CUTE_DSL_LINEINFO=1 _jit_cute=1
+    fi
+    case " ${NVCC_APPEND_FLAGS:-} " in
+        *" -lineinfo "* | *" --generate-line-info "* | *" -G "* | *" --device-debug "*) return 0 ;;
+    esac
+    NVCC_APPEND_FLAGS="${NVCC_APPEND_FLAGS:+$NVCC_APPEND_FLAGS }-lineinfo"
+    _jit_nvcc=1
+}
+
+# VF_TRITON_TC when it is not set: 0 (off), or 1 (f16, bf16 and i8). This line alone decides
+# whether a Python started through the launcher has Triton compile its matrix products for sm_80
+# when nothing is asked; safe mode (safe_mode: VF_SAFE=1) turns it off, whatever it is.
+triton_tc_default=0
+
+# Triton, told 7.5, computes tl.dot with float32 fma; told 8.0, it writes the matrix products that
+# the layer runs on Volta's tensor cores (float16) or emulates (bfloat16, int8). It takes the
+# capability from PyTorch, which must be told 7.5. With VF_TRITON_TC set (1, or some of
+# f16,bf16,i8), the directory of the layer's sitecustomize goes first in PYTHONPATH: in every
+# Python that the command starts, it installs an import hook that makes Triton compile a kernel
+# whose products are all of these types for sm_80 instead of 7.5 (python/volta_forever_triton.py),
+# and runs the sitecustomize that it hides. VF_TRITON_TC unset: triton_tc_default, then exported
+# when it is on; in safe mode (safe_mode): off. _py_path: 1 when PYTHONPATH was changed here;
+# _py_tc: 1 when VF_TRITON_TC is to be exported (the default made it on).
+setup_python() {
+    _py_path=0
+    _py_tc=0
+    # Copies of the layer's python/ already in PYTHONPATH (another installation's, from an
+    # eval "$(vf env)" or a vf venv of another release; this one's): taken out, the other
+    # components kept as they are. Two copies would each run the other's sitecustomize.
+    _py_old=${PYTHONPATH-}
+    _py_new=
+    _py_any=0
+    if [ -n "${PYTHONPATH+set}" ]; then
+        set -f
+        _oifs=$IFS; IFS=:
+        # shellcheck disable=SC2086
+        set -- $PYTHONPATH""
+        IFS=$_oifs
+        set +f
+        _py_first=1
+        for _p do
+            if [ -n "$_p" ] && [ -f "$_p/volta_forever_triton.py" ]; then
+                _py_any=1
+                continue
+            fi
+            if [ "$_py_first" = 1 ]; then _py_new=$_p; _py_first=0; else _py_new=$_py_new:$_p; fi
+        done
+    fi
+    _py_on=1
+    _py_value=${VF_TRITON_TC-$triton_tc_default}
+    if safe_mode; then _py_value=0; fi
+    case $_py_value in
+        ''|0) _py_on=0 ;;
+    esac
+    [ -f "$python_dir/sitecustomize.py" ] || _py_on=0
+    case $python_dir in
+        *:*) _py_on=0 ;;
+    esac
+    if [ "$_py_on" = 1 ]; then
+        PYTHONPATH=$python_dir${_py_new:+:$_py_new}
+        if [ -z "${VF_TRITON_TC+set}" ]; then VF_TRITON_TC=$_py_value; _py_tc=1; fi
+    elif [ "$_py_any" = 1 ]; then
+        if [ -n "$_py_new" ]; then PYTHONPATH=$_py_new; else unset PYTHONPATH; fi
+    fi
+    [ "${PYTHONPATH-}" = "$_py_old" ] || _py_path=1
+}
+
+# --- subcommand: run (prefix form) ---------------------------------------------
+
+cmd_run() {
+    setup_env
+    setup_jit
+    export NVCC_APPEND_FLAGS CUTE_DSL_LINEINFO
+    setup_python
+    if [ "$_py_path" = 1 ] && [ -n "${PYTHONPATH+set}" ]; then export PYTHONPATH; fi
+    [ "$_py_tc" = 0 ] || export VF_TRITON_TC
+    setup_runfiles "$1"
+    [ -z "$_cuda12" ] || export VF_CUDA12="$_cuda12"
+    export LD_LIBRARY_PATH="$_ldpath"
+    if [ "$_with_audit" = 1 ]; then
+        export LD_AUDIT="$_ld_audit"
+        [ -n "$_full_map" ] && export VF_AUDIT_MAP="$_full_map"
+    elif [ "$_layer_audit_there" = 1 ]; then
+        if [ -n "$_ld_audit_without" ]; then export LD_AUDIT="$_ld_audit_without"; else unset LD_AUDIT; fi
+    fi
+    export VOLTA_FOREVER="$_version"
+    export VOLTA_FOREVER_HOME="$home"
+    [ -z "$_runfiles_view" ] || exec "$_compiler" --vf-runfiles "$_runfiles_view" "$_cache" "$@"
+    exec "$@"
+}
+
+# --- subcommand: fetch ----------------------------------------------------------
+
+cmd_fetch() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "vf: fetch needs python3, which is not in PATH" >&2
+        exit 2
+    fi
+    _fetch_script=$scripts_dir/fetch-redist.py
+    if [ ! -f "$_fetch_script" ]; then
+        echo "vf: $scripts_dir/fetch-redist.py not found" >&2
+        exit 2
+    fi
+    _base_url=https://developer.download.nvidia.com/compute/cuda/redist
+    _manifest=https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.9.2.json
+    _dl_dir=${opt_fetch_to:-$home/cuda-12.9.2}/dl
+    _tree_dir=${opt_fetch_to:-$home/cuda-12.9.2}
+
+    if [ "$opt_fetch_all" = 1 ]; then
+        _only='^(libcublas|libcufft|libcusolver|libcusparse|libcurand|libnpp|libnvjpeg|cuda_nvrtc|libnvjitlink|libnccl)$'
+    else
+        # Default: what PyTorch and llama.cpp need (the other libraries of a program are its
+        # own, translated, until their CUDA 12.9.2 builds are there).
+        _only='^(libcublas|libnvjitlink)$'
+    fi
+    if [ -n "$opt_fetch_only" ]; then
+        _only=$opt_fetch_only
+    fi
+    # The shared libraries and NVIDIA's licence alone (no headers, no static libraries), and
+    # each archive removed once it is unpacked.
+    exec python3 "$_fetch_script" "$_base_url" "$_manifest" "$_dl_dir" "$_tree_dir" \
+        --runtime --discard --with-nccl --only "$_only"
+}
+
+# --- subcommand: doctor ---------------------------------------------------------
+
+cmd_doctor() {
+    _ok=1
+
+    # Layer files.
+    for _f in "$lib_dir/libcuda.so.1" "$lib_dir/libnvJitLink.so.13" "$lib_dir/libvf_audit.so"; do
+        if [ -f "$_f" ]; then
+            echo "ok    $(basename "$_f")"
+        else
+            echo "MISSING $(basename "$_f") ($lib_dir)"
+            _ok=0
+        fi
+    done
+
+    # Forwarding libraries.
+    _fwd_count=0
+    if [ -d "$fwd_dir" ]; then
+        for _f in "$fwd_dir"/*.so.*; do
+            [ -f "$_f" ] || continue
+            case $(basename "$_f") in
+                REPORT.txt) continue ;;
+            esac
+            _fwd_count=$((_fwd_count + 1))
+        done
+    fi
+    if [ "$_fwd_count" -gt 0 ]; then
+        echo "ok    $_fwd_count forwarding libraries in $fwd_dir"
+    else
+        echo "MISSING forwarding libraries ($fwd_dir)"
+        _ok=0
+    fi
+
+    # GPUs.
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        _smi=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null) || _smi=
+        if [ -n "$_smi" ]; then
+            echo "$_smi" | while IFS= read -r _name; do
+                echo "ok    GPU: $_name"
+            done
+            # (The Volta cards: Tesla V100 and V100S, Titan V, Quadro GV100. Run on the first.)
+            case $_smi in
+                *V100*) ;;
+                *"TITAN V"*|*"Titan V"*) echo "NOTICE a Volta card other than the Tesla V100: not tried" ;;
+                *) echo "NOTICE no Volta GPU found" ;;
+            esac
+        else
+            echo "NOTICE nvidia-smi found but returned no GPU"
+        fi
+    else
+        echo "NOTICE nvidia-smi not found (cannot check GPUs)"
+    fi
+
+    # Driver version.
+    if [ -f /sys/module/nvidia/version ]; then
+        _drv=$(cat /sys/module/nvidia/version)
+        if [ "$_drv" = "580.178.04" ]; then
+            echo "ok    driver $_drv (tested)"
+        else
+            echo "NOTICE driver $_drv (tested: 580.178.04)"
+        fi
+    elif command -v nvidia-smi >/dev/null 2>&1; then
+        _drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
+        if [ -n "$_drv" ]; then
+            if [ "$_drv" = "580.178.04" ]; then
+                echo "ok    driver $_drv (tested)"
+            else
+                echo "NOTICE driver $_drv (tested: 580.178.04)"
+            fi
+        else
+            echo "NOTICE cannot determine driver version"
+        fi
+    else
+        echo "NOTICE cannot determine driver version"
+    fi
+
+    # glibc.
+    _glibc=
+    if command -v ldd >/dev/null 2>&1; then
+        _glibc=$(ldd --version 2>&1 | head -1 | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
+    fi
+    if [ -n "$_glibc" ]; then
+        _major=$(echo "$_glibc" | cut -d. -f1)
+        _minor=$(echo "$_glibc" | cut -d. -f2)
+        if [ "$_major" -gt 2 ] 2>/dev/null || { [ "$_major" -eq 2 ] && [ "$_minor" -ge 34 ]; }; then
+            echo "ok    glibc $_glibc"
+        else
+            echo "MISSING glibc >= 2.34 (found $_glibc)"
+            _ok=0
+        fi
+    else
+        echo "NOTICE cannot determine glibc version"
+    fi
+
+    # CUDA 12.9.2 libraries.
+    opt_no_audit=0
+    opt_map_file=
+    VF_QUIET=1
+    _doctor=1
+    setup_env
+    if [ -n "$_publishing" ]; then
+        echo "MISSING complete CUDA 12.9.2 libraries in $_publishing: a vf fetch is putting them in place there, or was stopped while it did (run vf fetch again, which completes it; the launcher refuses the directory meanwhile)"
+        _ok=0
+    fi
+    if [ -n "$_cuda12_left" ]; then
+        echo "NOTICE in $home/cuda-12.9.2/lib, not counted as libraries:$_cuda12_left"
+        echo "       (a .vf-part file is what an interrupted vf fetch left; the next vf fetch removes it)"
+    fi
+    if [ -n "$_cuda12" ]; then
+        echo "ok    CUDA 12.9.2 libraries in $_cuda12 ($_cuda12_why)"
+        # The forwarding libraries that have their CUDA 12.9.2 library there.
+        _oifs=$IFS; IFS=:
+        # shellcheck disable=SC2086
+        set -- $_launcher_map
+        IFS=$_oifs
+        for _entry do
+            case $_entry in
+                libnccl.so.2=*) echo "ok    CUDA 12 NCCL from ${_entry#*=}" ;;
+                libnvJitLink.so.13="$lib_dir/"*) echo "ok    nvJitLink adapter from ${_entry#*=}" ;;
+                *"=$fwd_dir/"*) _fwd=${_entry%%=*} ;;
+                *) echo "ok    $_fwd forwards to ${_entry%%=*} (found)" ;;
+            esac
+        done
+        # Those that have not. cuBLAS is the one that a program cannot do without: not all
+        # the kernels of CUDA 13's own cuBLAS can be translated. The others are the program's
+        # own libraries, translated, until their CUDA 12.9.2 builds are there.
+        _others=
+        _others_count=0
+        for _fwd in $_unserved; do
+            case $_fwd in
+                libcublas.so.*|libcublasLt.so.*)
+                    echo "MISSING the CUDA 12.9.2 library that $_fwd forwards to (not in $_cuda12; run vf fetch)"
+                    _ok=0 ;;
+                *)
+                    _others="$_others $_fwd"
+                    _others_count=$((_others_count + 1)) ;;
+            esac
+        done
+        if [ "$_others_count" -gt 0 ]; then
+            echo "NOTICE $_others_count forwarding libraries have no CUDA 12.9.2 library there to forward to:$_others"
+            echo "       a program keeps its own libraries of these names, and the layer translates their kernels; vf fetch --all downloads the CUDA 12.9.2 builds"
+        fi
+    else
+        echo "MISSING CUDA 12.9.2 libraries (run vf fetch)"
+        _ok=0
+    fi
+
+    # The bf16 cuBLAS variants: whether the three files are there; and when a switch is set,
+    # the files that libcublas.so.13 and libcublasLt.so.13 will be (the first entry of each in
+    # the map, which the audit library takes), or why the launcher refuses to run.
+    if [ "$_bf16_absent_n" = 0 ]; then
+        echo "ok    bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so)"
+    elif [ "$_bf16_absent_n" = 3 ]; then
+        echo "NOTICE no bf16 cuBLAS variants in $bf16_dir: VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused"
+    else
+        echo "NOTICE bf16 cuBLAS variants incomplete in $bf16_dir, missing:$_bf16_absent (VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused)"
+    fi
+    if [ -n "$_bf16_doctor" ]; then
+        echo "$_bf16_doctor"
+        _ok=0
+    elif [ -n "$_bf16_said" ]; then
+        _used=
+        for _name in libcublas.so.13 libcublasLt.so.13; do
+            first_entry "$_name" "$_full_map"
+            case $_first in
+                '') _first="the program's own" ;;
+                *=) _first="not found (an empty entry of the map)" ;;
+                *) _first=${_first#*=} ;;
+            esac
+            _used="${_used:+$_used, }$_name is $_first"
+        done
+        if [ "$_bf16_mapped" = 1 ]; then
+            _used="$_used, with $bf16_dir/libvf_cublas_bf16.so"
+        fi
+        echo "ok    $_bf16_said: $_used"
+    fi
+
+    # The layer's cache: VF_PROXY_CACHE, else its default. The layer turns it off, and says so once
+    # in a line of its log, when the directory is not a directory of the user's that only the user
+    # can write: then every start adapts again. (A umask of 002, the default of many distributions'
+    # accounts, makes directories that the group can write.)
+    _pc=
+    if [ -n "${VF_PROXY_CACHE+set}" ]; then
+        [ "$VF_PROXY_CACHE" = 0 ] || _pc=$VF_PROXY_CACHE
+    elif [ -n "${XDG_CACHE_HOME:-}" ]; then
+        _pc=$XDG_CACHE_HOME/volta-forever/proxy
+    elif [ -n "${HOME:-}" ]; then
+        _pc=$HOME/.cache/volta-forever/proxy
+    fi
+    _pc_off="the layer turns its cache off, and every start adapts again"
+    if [ -z "$_pc" ]; then
+        if [ -n "${VF_PROXY_CACHE+set}" ]; then
+            echo "NOTICE proxy cache off (VF_PROXY_CACHE='$VF_PROXY_CACHE'): every start adapts again"
+        else
+            echo "NOTICE proxy cache off: neither VF_PROXY_CACHE, XDG_CACHE_HOME nor HOME is set; every start adapts again"
+        fi
+    elif [ -L "$_pc" ]; then
+        echo "NOTICE proxy cache $_pc is a symbolic link: $_pc_off; make it a directory, or set VF_PROXY_CACHE to one"
+    elif [ ! -e "$_pc" ]; then
+        echo "ok    proxy cache $_pc (not there yet: the layer makes it, mode 700, at its first use)"
+    elif [ ! -d "$_pc" ]; then
+        echo "NOTICE proxy cache $_pc is not a directory: $_pc_off; remove it, or set VF_PROXY_CACHE to a directory"
+    else
+        _pc_owner=$(stat -c %u "$_pc" 2>/dev/null) || _pc_owner=
+        _pc_mode=$(stat -c %a "$_pc" 2>/dev/null) || _pc_mode=
+        if [ -z "$_pc_owner" ] || [ -z "$_pc_mode" ]; then
+            echo "NOTICE proxy cache $_pc: its owner and mode could not be read"
+        elif [ "$_pc_owner" != "$(id -u)" ]; then
+            echo "NOTICE proxy cache $_pc is not yours (its owner is uid $_pc_owner): $_pc_off; set VF_PROXY_CACHE to a directory of yours"
+        elif [ $((0$_pc_mode & 022)) != 0 ]; then
+            echo "NOTICE proxy cache $_pc is writable by its group or by others (mode $_pc_mode): $_pc_off; chmod 700 $_pc"
+        else
+            echo "ok    proxy cache $_pc (mode $_pc_mode)"
+        fi
+    fi
+
+    # Environment that run would set.
+    echo "ok    LD_LIBRARY_PATH would be: $_ldpath"
+    if [ -f "$_audit" ]; then
+        echo "ok    LD_AUDIT would be: $_ld_audit"
+        if [ "$_ld_audit" != "$_audit" ]; then
+            echo "       (the layer's audit library first, then those that were in LD_AUDIT: they see the names that it chose, and have the last word)"
+        fi
+    fi
+    venv_release
+    [ -z "$_venv_note" ] || echo "NOTICE $_venv_note"
+    # Safe mode: on, with what it turns off that is in use (in the layer: the bf16 products on the
+    # tensor cores and in tree order, another form of the program, and the pairs of products of
+    # machine code, on unless VF_PAIRS is 0; in the bf16 cuBLAS variants: their tensor-core path;
+    # in the launcher: VF_TRITON_TC, set or by default), in the order in which the layer names
+    # them; or a value of VF_SAFE that leaves it off.
+    _py_doc=${VF_TRITON_TC-$triton_tc_default}
+    _py_how=VF_TRITON_TC=$_py_doc
+    [ -n "${VF_TRITON_TC+set}" ] || _py_how="VF_TRITON_TC unset, by default $_py_doc"
+    if safe_mode; then
+        _safe_off=
+        for _var in VF_BF16_TC_GROUPS VF_BF16_TC_TILES VF_BF16_COLUMN VF_BF16_ROW VF_TRANSLATE VF_PAIRS VF_CUBLAS_BF16_TC; do
+            eval "_val=\${$_var-}"
+            case $_var=$_val in
+                VF_PAIRS=0) ;;
+                VF_PAIRS=*) _safe_off="${_safe_off:+$_safe_off, }VF_PAIRS in machine code" ;;
+                VF_BF16_TC_GROUPS=1 | VF_BF16_TC_TILES=1 | VF_BF16_COLUMN=tree | VF_BF16_ROW=tree | \
+                    VF_TRANSLATE=first | VF_TRANSLATE=force | VF_CUBLAS_BF16_TC=1)
+                    _safe_off="${_safe_off:+$_safe_off, }$_var=$_val" ;;
+            esac
+        done
+        case $_py_doc in
+            ''|0) ;;
+            *) _safe_off="${_safe_off:+$_safe_off, }$_py_how" ;;
+        esac
+        if [ -n "$_safe_off" ]; then
+            echo "ok    VF_SAFE=1: the layer and the bf16 cuBLAS variants keep their conservative paths; not used: $_safe_off"
+        else
+            echo "ok    VF_SAFE=1: the layer and the bf16 cuBLAS variants keep their conservative paths (nothing that safe mode turns off is in use)"
+        fi
+    else
+        if [ -n "${VF_SAFE+set}" ] && [ "$VF_SAFE" != 0 ]; then
+            echo "NOTICE VF_SAFE is '$VF_SAFE', not 1: safe mode is off (only the exact value 1 turns it on)"
+        fi
+        case $_py_doc in
+            ''|0) ;;
+            *)  _py_missing=
+                for _f in sitecustomize.py volta_forever_triton.py volta_forever_triton_client.py volta_forever_triton_helper.py; do
+                    [ -f "$python_dir/$_f" ] || _py_missing="${_py_missing:+$_py_missing, }$_f"
+                done
+                if [ -z "$_py_missing" ]; then
+                    echo "ok    $_py_how: a Python started through the launcher has Triton compile its products of these types for sm_80 ($python_dir first in PYTHONPATH)"
+                else
+                    echo "MISSING $python_dir: $_py_missing, which $_py_how needs"
+                    _ok=0
+                fi ;;
+        esac
+    fi
+    # (Told 8.0 or later, a program that compiles CUDA while it runs builds machine code for
+    # sm_80 or later, of which the layer can translate little.)
+    case ${VF_CAPABILITY:-} in
+        [89].* | [1-9][0-9].*)
+            if [ "${VF_JIT_LINEINFO:-}" != 1 ]; then
+                echo "NOTICE VF_CAPABILITY is $VF_CAPABILITY: a program that compiles CUDA while it runs (PyTorch extensions, FlashInfer, TileLang, CuTe DSL) builds machine code for that capability, of which the layer can translate little"
+                echo "       VF_JIT_LINEINFO=1 makes those compilers keep the PTX of what they build, which the layer compiles for the V100 (not for a build with -G: INSTALL.md)"
+            fi ;;
+    esac
+
+    if [ "$_ok" = 0 ]; then
+        exit 1
+    fi
+    exit 0
+}
+
+# --- subcommand: venv -----------------------------------------------------------
+# A virtual environment whose Pythons run through the layer by themselves: pip (and what it
+# compiles: a build that asks the GPU what to compile for is told what the program will be
+# told), python, the scripts of bin/, whether the environment is activated or not. Two files
+# in its site-packages do it: a .pth that Python reads when it starts, and the module that it
+# imports, which starts Python again through this launcher when the environment is not set
+# yet (the launcher's path is in a third file, read as it is: no quoting). Python 3.10 or
+# later: an earlier one cannot say how it was started.
+
+venv_files="volta_forever.pth volta_forever_venv.py volta_forever_venv.path"
+
+cmd_venv() {
+    _dir=$1
+    shift
+    if [ ! -x "$_dir/bin/python" ]; then
+        if [ "$opt_venv_off" = 1 ]; then
+            echo "vf: $_dir is not a virtual environment (no bin/python)" >&2
+            exit 2
+        fi
+        if ! command -v "$opt_venv_python" >/dev/null 2>&1; then
+            echo "vf: venv needs $opt_venv_python, which is not in PATH (--python names another)" >&2
+            exit 2
+        fi
+        if [ -d "$_dir" ] && [ -n "$(ls -A "$_dir" 2>/dev/null)" ]; then
+            echo "vf: $_dir is there, is not empty and is not a virtual environment: nothing is changed" >&2
+            exit 2
+        fi
+        # (Nothing was there, or an empty directory: what a failed attempt leaves is this
+        # call's own, and is taken away. Python makes the directory and its own links before
+        # it finds that it cannot put pip there, on a Debian or an Ubuntu without the package
+        # python3-venv: left as it is, that half would be taken for an environment the next
+        # time, when the package is there.)
+        _was_there=0
+        [ -d "$_dir" ] && _was_there=1
+        _status=0
+        "$opt_venv_python" -m venv "$@" "$_dir" || _status=$?
+        if [ "$_status" != 0 ]; then
+            if [ -d "$_dir" ]; then
+                rm -rf "$_dir"
+                [ "$_was_there" = 1 ] && mkdir -p "$_dir"
+                echo "vf: no environment was made in $_dir (what the attempt left there is removed): the same command again, once what is missing is there" >&2
+            fi
+            exit "$_status"
+        fi
+    elif [ $# -gt 0 ]; then
+        echo "vf: $_dir is a virtual environment already: the options after -- are for making one" >&2
+        exit 2
+    fi
+    # (Not the Python of the system, nor any other that is not a virtual environment: every
+    # program in Python of the machine would go through the layer.)
+    if [ ! -f "$_dir/pyvenv.cfg" ]; then
+        echo "vf: $_dir is not a virtual environment (no pyvenv.cfg): nothing is changed" >&2
+        exit 2
+    fi
+    # (Asked of the environment's own Python, with the hook off if it is there already. And
+    # nothing is written outside the environment, whatever that Python answers.)
+    _site=$(VF_VENV=0 "$_dir/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))') || exit 2
+    _inside=$(cd "$_dir" 2>/dev/null && pwd -P) || _inside=
+    _there=$(cd "$_site" 2>/dev/null && pwd -P) || _there=
+    case $_there/ in
+        "$_inside"/?*) ;;
+        *)  echo "vf: the site-packages of $_dir was not found inside it (${_site:-nothing}): nothing is changed" >&2
+            exit 2 ;;
+    esac
+    if [ -z "$_inside" ]; then
+        echo "vf: $_dir cannot be entered" >&2
+        exit 2
+    fi
+    if [ "$opt_venv_off" = 1 ]; then
+        for _f in $venv_files; do rm -f "$_site/$_f"; done
+        rm -f "$_site"/__pycache__/volta_forever_venv.*.pyc
+        echo "vf: the Pythons of $_dir no longer run through the layer" >&2
+        return 0
+    fi
+    if ! VF_VENV=0 "$_dir/bin/python" -c 'import sys; sys.exit(0 if hasattr(sys, "orig_argv") else 3)'; then
+        echo "vf: the Python of $_dir is older than 3.10: it cannot be started again through the layer. Put vf in front of its commands." >&2
+        exit 2
+    fi
+    printf '%s\n' "$self_dir/vf" >"$_site/volta_forever_venv.path"
+    cat >"$_site/volta_forever_venv.py" <<'HOOK'
+"""Put here by `vf venv`: every Python of this environment runs through the
+launcher of volta-forever, which sets the environment (the libraries of the layer) and starts
+Python again as it was started. Nothing is done when that environment is set already, when
+VF_VENV=0, or when the launcher is no longer where the file beside this one says.
+`vf venv --off DIR` takes this out."""
+import os
+import sys
+
+
+def _through_the_launcher():
+    if "VOLTA_FOREVER" in os.environ or os.environ.get("VF_VENV") == "0":
+        return
+    started = getattr(sys, "orig_argv", None)
+    if not started or not sys.executable:
+        return
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "volta_forever_venv.path")) as f:
+            launcher = f.readline().rstrip("\n")
+    except OSError:
+        return
+    if not launcher or not os.access(launcher, os.X_OK):
+        return
+    # (Once: whatever the launcher does, this is not tried a second time.)
+    os.environ["VF_VENV"] = "0"
+    os.execv(launcher, [launcher, "--", sys.executable] + started[1:])
+
+
+_through_the_launcher()
+HOOK
+    printf '%s\n' 'import volta_forever_venv' >"$_site/volta_forever.pth"
+    echo "vf: the Pythons of $_dir run through the layer: $_dir/bin/python, $_dir/bin/pip and what pip installs there (VF_VENV=0 in front of a command for one that does not)" >&2
+}
+
+# --- help -----------------------------------------------------------------------
+
+usage() {
+    cat <<'USAGE'
+vf (also installed as volta-forever): run CUDA 13 programs on a Tesla V100
+
+  vf [OPTIONS] [--] COMMAND [ARGS...]   run COMMAND through the layer (also: vf run ...)
+  vf env [OPTIONS]                      print the environment as export lines, for
+                                        eval "$(vf env)" in sh, bash or zsh
+  vf venv [--python PYTHON] DIR [-- OPTIONS-OF-VENV]
+                                        make DIR a virtual environment of Python (or take
+                                        one that is there) whose Pythons all run through
+                                        the layer by themselves: pip, python, its scripts
+  vf venv --off DIR                     take that out of DIR again
+  vf fetch [--all | --only REGEX] [--to DIR]
+                                        download the CUDA 12.9.2 libraries from NVIDIA
+  vf doctor                             say what is there and what is missing
+  vf version | help
+
+  vf ptxas ARGS...                     assemble file-backed PTX for the V100 with CUDA 12.9
+  vf inspect FILE...                    which GPU code a file carries
+  vf extract FILE DIR [SM]              take the code out of its fat binaries
+  vf adapt IN OUT                       what the layer gives the driver in place of IN
+  vf translate IN OUT [MAP [REPORT]]    translate supported sm_75 and sm_80 machine code to sm_70
+                                        (these four are the program vf-translate)
+
+Options of run, the prefix form and env:
+  --cuda12 DIR   the directory of the CUDA 12.9.2 libraries (else $VF_CUDA12, then
+                 cuda-12.9.2/lib of the installation, then /usr/local/cuda-12.9/lib64)
+  --map FILE     substitutions of libraries of your own, which come before the launcher's
+  --no-audit     do not set LD_AUDIT (the program finds all its libraries by the path)
+
+Environment:
+  VF_CUDA12      the directory of the CUDA 12.9.2 libraries (--cuda12 comes first)
+  VF_QUIET=1     no line when the CUDA 12.9.2 libraries are not found
+  VF_VENV=0      a Python of an environment made by vf venv starts as it is, not through
+                 the layer
+  VF_AUDIT_MAP, VF_AUDIT_MAP_FILE
+                 substitutions of your own: the first stay before the launcher's, the
+                 file is read after them (--map gives a file priority)
+  VF_JIT_LINEINFO=1
+                 run-time CUDA compilers keep the PTX of what they build (nvcc gets
+                 -lineinfo, CuTe DSL CUTE_DSL_LINEINFO=1), which the layer compiles for
+                 the V100: for a program told 8.0 or later (VF_CAPABILITY) that compiles
+                 kernels while it runs. Not for a build with -G (see INSTALL.md)
+  VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1
+                 libcublas.so.13 and libcublasLt.so.13 are the bf16 cuBLAS variants of
+                 forward/bf16tc; refused when they are not installed (0 or 1; unset: 0)
+  VF_SAFE=1      safe mode (exactly 1): the layer and the bf16 cuBLAS variants keep their
+                 conservative paths, whose results are bit-identical to their default's
+                 with each product of translated machine code by itself, and VF_TRITON_TC
+                 is off (see INSTALL.md); vf doctor says what it turns off
+  VF_TRITON_TC=1 (or some of f16,bf16,i8)
+                 Triton compiles a kernel whose products (tl.dot) are all of these types
+                 for sm_80, which the layer runs on Volta's tensor cores (f16) or with its
+                 emulated products: Pythons started through the launcher (see INSTALL.md).
+                 0: off; unset: the release's default (off); VF_SAFE=1: off
+A command named like one of these words: vf run COMMAND, or vf -- COMMAND.
+USAGE
+}
+
+# --- argument parsing ------------------------------------------------------------
+
+opt_no_audit=0
+opt_map_file=
+opt_cuda12=
+opt_fetch_all=0
+opt_fetch_only=
+opt_fetch_to=
+opt_venv_python=python3
+opt_venv_off=0
+subcmd=
+
+# No arguments: help on stderr, exit 2.
+if [ $# -eq 0 ]; then
+    usage >&2
+    exit 2
+fi
+
+# First pass: detect the subcommand and options before it.
+while [ $# -gt 0 ]; do
+    case $1 in
+        run)
+            subcmd=run; shift; break ;;
+        env)
+            subcmd=env; shift; break ;;
+        venv)
+            subcmd=venv; shift; break ;;
+        ptxas)
+            shift
+            find_cuda12
+            [ -z "$_cuda12" ] || export VF_CUDA12="$_cuda12"
+            exec "${tool%/*}/vf-ptxas" "$@" ;;
+        inspect|extract|adapt|translate)
+            # The offline tool, which needs nothing of the environment.
+            if [ ! -x "$tool" ]; then
+                echo "vf: $1 is done by $tool, which is not there" >&2
+                exit 2
+            fi
+            exec "$tool" "$@" ;;
+        fetch)
+            subcmd=fetch; shift; break ;;
+        doctor)
+            subcmd=doctor; shift; break ;;
+        version)
+            subcmd=version; shift; break ;;
+        help|-h|--help)
+            usage; exit 0 ;;
+        --no-audit)
+            opt_no_audit=1; shift ;;
+        --map)
+            [ $# -ge 2 ] || { echo "vf: --map requires an argument" >&2; exit 2; }
+            opt_map_file=$2; shift 2 ;;
+        --cuda12)
+            [ $# -ge 2 ] || { echo "vf: --cuda12 requires an argument" >&2; exit 2; }
+            opt_cuda12=$2; shift 2 ;;
+        --)
+            # Prefix form: everything after -- is the command.
+            subcmd=run; shift; break ;;
+        -*)
+            echo "vf: unknown option: $1" >&2
+            echo "Try 'vf help'." >&2
+            exit 2
+            ;;
+        *)
+            # Prefix form: this is the command.
+            subcmd=run; break ;;
+    esac
+done
+
+# Parse subcommand-specific options.
+case $subcmd in
+    run)
+        while [ $# -gt 0 ]; do
+            case $1 in
+                --no-audit)  opt_no_audit=1; shift ;;
+                --map)       [ $# -ge 2 ] || { echo "vf: --map requires an argument" >&2; exit 2; }
+                             opt_map_file=$2; shift 2 ;;
+                --cuda12)    [ $# -ge 2 ] || { echo "vf: --cuda12 requires an argument" >&2; exit 2; }
+                             opt_cuda12=$2; shift 2 ;;
+                --)          shift; break ;;
+                *)           break ;;
+            esac
+        done
+        if [ $# -eq 0 ]; then
+            echo "vf: no command given" >&2
+            usage >&2
+            exit 2
+        fi
+        cmd_run "$@"
+        ;;
+    env)
+        while [ $# -gt 0 ]; do
+            case $1 in
+                --no-audit)  opt_no_audit=1; shift ;;
+                --map)       [ $# -ge 2 ] || { echo "vf: --map requires an argument" >&2; exit 2; }
+                             opt_map_file=$2; shift 2 ;;
+                --cuda12)    [ $# -ge 2 ] || { echo "vf: --cuda12 requires an argument" >&2; exit 2; }
+                             opt_cuda12=$2; shift 2 ;;
+                *)           echo "vf: env takes no positional arguments" >&2; exit 2 ;;
+            esac
+        done
+        cmd_env
+        ;;
+    fetch)
+        while [ $# -gt 0 ]; do
+            case $1 in
+                --all)       opt_fetch_all=1; shift ;;
+                --only)      [ $# -ge 2 ] || { echo "vf: --only requires an argument" >&2; exit 2; }
+                             opt_fetch_only=$2; shift 2 ;;
+                --to)        [ $# -ge 2 ] || { echo "vf: --to requires an argument" >&2; exit 2; }
+                             opt_fetch_to=$2; shift 2 ;;
+                *)           echo "vf: fetch: unknown option: $1" >&2; exit 2 ;;
+            esac
+        done
+        cmd_fetch
+        ;;
+    venv)
+        while [ $# -gt 0 ]; do
+            case $1 in
+                --python)    [ $# -ge 2 ] || { echo "vf: --python requires an argument" >&2; exit 2; }
+                             opt_venv_python=$2; shift 2 ;;
+                --off)       opt_venv_off=1; shift ;;
+                -*)          echo "vf: venv: unknown option: $1 (the options of python -m venv go after DIR and --)" >&2; exit 2 ;;
+                *)           break ;;
+            esac
+        done
+        if [ $# -eq 0 ]; then
+            echo "vf: venv: no directory given" >&2
+            exit 2
+        fi
+        _venv_dir=$1
+        shift
+        if [ $# -gt 0 ]; then
+            if [ "$1" != -- ]; then
+                echo "vf: venv: the options of python -m venv go after --" >&2
+                exit 2
+            fi
+            shift
+        fi
+        cmd_venv "$_venv_dir" "$@"
+        ;;
+    doctor)
+        cmd_doctor
+        ;;
+    version)
+        get_version
+        venv_release
+        [ -z "$_venv_note" ] || echo "vf: $_venv_note" >&2
+        ;;
+    *)
+        echo "vf: unknown subcommand: $subcmd" >&2
+        usage >&2
+        exit 2
+        ;;
+esac

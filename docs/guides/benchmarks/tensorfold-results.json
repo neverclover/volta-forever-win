@@ -1,0 +1,1377 @@
+{
+  "engine": "TensorFold 1.3.2",
+  "source": "https://github.com/ashhart/TensorFold/tree/v1.3.2",
+  "gpu": "Tesla V100-SXM2-32GB",
+  "pci": "0000:18:00.0",
+  "driver": "580.178.04",
+  "volta_forever": "VF 0.1.1 with the VF_FIT_SHARED change from main",
+  "proxy_sha256": "817a19ec224ea323bdd60eeb40b85aae05212946c8ee00f53227e6c290452719",
+  "binary_sha256": "6714d3ddd04d2bb457a8db2a7536367dff4e1f7b37461ab822648170fa10ab12",
+  "zig": "0.17.0",
+  "nvcc": "13.5.37",
+  "cuda_ptx": "compute_80",
+  "cpu_target": "x86_64_v2",
+  "checkpoint": "henrybravo/Qwen3.5-35B-A3B-4bit",
+  "revision": "e18cfd9063b088420f58f25ff3db6c79e742768d",
+  "weight_shards": [
+    {
+      "name": "model-00001-of-00004.safetensors",
+      "size": 5288196503,
+      "hash": "2f0b46971988739b06ab2f6e1e9a817068f5641570556385043f0d7cebd09451",
+      "algorithm": "sha256"
+    },
+    {
+      "name": "model-00002-of-00004.safetensors",
+      "size": 5368473161,
+      "hash": "1a53c8753b7a3314980f77aeca8f2a4736a0986451fee9059b2b54d54713950b",
+      "algorithm": "sha256"
+    },
+    {
+      "name": "model-00003-of-00004.safetensors",
+      "size": 5368324822,
+      "hash": "b813fcb8159dc7b008000f3c69970d42b328a4ca0f4898a05afb423b5fd60991",
+      "algorithm": "sha256"
+    },
+    {
+      "name": "model-00004-of-00004.safetensors",
+      "size": 4377211705,
+      "hash": "a863ceefd68bb5a81522cd9c7063fed2a3c14d7dc65c3a0c80b0923617548b88",
+      "algorithm": "sha256"
+    }
+  ],
+  "weights_bytes": 20429168711,
+  "active_device_bytes": 20031306016,
+  "temperature": 0,
+  "concurrency": 1,
+  "max_output_tokens": 64,
+  "server_args": [
+    "serve",
+    "<model>",
+    "--backend",
+    "cuda",
+    "--context",
+    "512",
+    "--parallel",
+    "1",
+    "--prompt-cache-gib",
+    "0",
+    "--name",
+    "qwen-eval",
+    "--no-thinking",
+    "--no-update-check"
+  ],
+  "environment": {
+    "VF_CAPABILITY": "8.0",
+    "VF_FIT_SHARED": "1",
+    "TF_QWEN_KV_PAGES": "0"
+  },
+  "client": "python3 tensorfold.py --model qwen-eval",
+  "semantic_checks": [
+    {
+      "prompt": "What is the capital of France? Answer with just the city.",
+      "cap": 32,
+      "options": {},
+      "choice": {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "Paris"
+        },
+        "finish_reason": "stop"
+      },
+      "usage": {
+        "prompt_tokens": 25,
+        "completion_tokens": 2,
+        "total_tokens": 27,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "stop_sequence": null,
+      "tensorfold": {
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "engine": "lanes",
+        "tokens_per_second": 16.991475716462563,
+        "seconds": 0.05885304,
+        "prefill_seconds": 0.880737678,
+        "prefill_widths": [
+          25
+        ],
+        "prefill_raised": [],
+        "time_to_first_token": 0.884321867,
+        "sampling": "greedy",
+        "drafts": true,
+        "token_sha": "7d3144d36034",
+        "token_sha256": "7d3144d360347c696021ede4bcc6a416f5f6be912d598b85bcbaa9cbdd3ce92a",
+        "min_rows": 1
+      }
+    },
+    {
+      "prompt": "What is the capital of France? Answer with just the city.",
+      "cap": 32,
+      "options": {
+        "stop": [
+          "Paris"
+        ]
+      },
+      "choice": {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": ""
+        },
+        "finish_reason": "stop"
+      },
+      "usage": {
+        "prompt_tokens": 25,
+        "completion_tokens": 1,
+        "total_tokens": 26,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "stop_sequence": "Paris",
+      "tensorfold": {
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "engine": "lanes",
+        "tokens_per_second": 0.0,
+        "seconds": 0.000144384,
+        "prefill_seconds": 0.880422048,
+        "prefill_widths": [
+          25
+        ],
+        "prefill_raised": [],
+        "time_to_first_token": 0.882363829,
+        "sampling": "greedy",
+        "drafts": true,
+        "token_sha": "5b91621cde21",
+        "token_sha256": "5b91621cde21ad2961eec338f79f8a469639debe968999f48f89cc6dcddc9e24",
+        "min_rows": 0
+      }
+    },
+    {
+      "prompt": "Count aloud from one to twenty in English, separated by commas.",
+      "cap": 1,
+      "options": {},
+      "choice": {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "one"
+        },
+        "finish_reason": "length"
+      },
+      "usage": {
+        "prompt_tokens": 25,
+        "completion_tokens": 1,
+        "total_tokens": 26,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "stop_sequence": null,
+      "tensorfold": {
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "engine": "lanes",
+        "tokens_per_second": 0.0,
+        "seconds": 0.00015645,
+        "prefill_seconds": 0.874106102,
+        "prefill_widths": [
+          25
+        ],
+        "prefill_raised": [],
+        "time_to_first_token": 0.876796886,
+        "sampling": "greedy",
+        "drafts": true,
+        "token_sha": "a917ca757ac5",
+        "token_sha256": "a917ca757ac59f9d568616140c2f72362fc2722ab277e7b5019008f280f17beb",
+        "min_rows": 0
+      }
+    }
+  ],
+  "requests": [
+    {
+      "id": "warmup",
+      "input_tokens": 228,
+      "output_tokens": 64,
+      "text": "Lisbon, Portugal, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, a designated volunteer places a blue folder on the long table to organize our daily activities, while another team member inspects the signs by the stairs to report any changes",
+      "finish_reason": "length",
+      "tensorfold": {
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "engine": "lanes",
+        "tokens_per_second": 17.149587499638013,
+        "seconds": 3.673557746,
+        "prefill_seconds": 1.340332812,
+        "prefill_widths": [
+          228
+        ],
+        "prefill_raised": [],
+        "time_to_first_token": 1.349638616,
+        "sampling": "greedy",
+        "drafts": true,
+        "token_sha": "96a805a4b8d9",
+        "token_sha256": "96a805a4b8d9b2636cc1557c4f53eeabdf292d4bc8bb6e8fd0cb836ef1c8cd19",
+        "min_rows": 1
+      },
+      "cached_tokens": 0,
+      "first_s": 1.391653052996844,
+      "output_span_s": 3.6731644510291517,
+      "request_s": 5.065150537062436,
+      "prefill_tokens_per_s": 170.10700473696977,
+      "decode_tokens_per_s": 17.149587499638013,
+      "client_input_tokens_per_ttft_s": 163.83393799842227,
+      "client_decode_tokens_per_s": 17.151423749173166
+    },
+    {
+      "id": "run1",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "text": "Kyoto, Japan, serves as the meeting place for our volunteer group, where we gather in a shared room located directly by the entrance. Each morning, one volunteer places a red notebook on the long table to document daily activities, while another checks the signs by the stairs to report any changes before the doors open. We",
+      "finish_reason": "length",
+      "tensorfold": {
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "engine": "lanes",
+        "tokens_per_second": 17.563081847965794,
+        "seconds": 3.587069772,
+        "prefill_seconds": 1.33868198,
+        "prefill_widths": [
+          227
+        ],
+        "prefill_raised": [],
+        "time_to_first_token": 1.341934666,
+        "sampling": "greedy",
+        "drafts": true,
+        "token_sha": "04fe5d2ad368",
+        "token_sha256": "04fe5d2ad368d1f0bd3c5986766ef10f9bf4a6ce00494382695f91be3c60ac6f",
+        "min_rows": 1
+      },
+      "cached_tokens": 0,
+      "first_s": 1.3438294299412519,
+      "output_span_s": 3.5868840331677347,
+      "request_s": 4.931033543078229,
+      "prefill_tokens_per_s": 169.56977339756227,
+      "decode_tokens_per_s": 17.563081847965794,
+      "client_input_tokens_per_ttft_s": 168.92024757183935,
+      "client_decode_tokens_per_s": 17.563991313196134
+    },
+    {
+      "id": "run2",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "text": "Lyon, France, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, one volunteer places a green binder on the long table to organize our materials, while another inspects the signs by the stairs to report any changes before the doors open to",
+      "finish_reason": "length",
+      "tensorfold": {
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "engine": "lanes",
+        "tokens_per_second": 17.097130441806875,
+        "seconds": 3.684828879,
+        "prefill_seconds": 1.337766392,
+        "prefill_widths": [
+          227
+        ],
+        "prefill_raised": [],
+        "time_to_first_token": 1.340941681,
+        "sampling": "greedy",
+        "drafts": true,
+        "token_sha": "526eec161663",
+        "token_sha256": "526eec1616638c0dce6365fd45a36b8c735c1d08ea14f90b596b65173e23269e",
+        "min_rows": 1
+      },
+      "cached_tokens": 0,
+      "first_s": 1.3424969278275967,
+      "output_span_s": 3.684592149220407,
+      "request_s": 5.027382444823161,
+      "prefill_tokens_per_s": 169.68582957195414,
+      "decode_tokens_per_s": 17.097130441806875,
+      "client_input_tokens_per_ttft_s": 169.0879102176622,
+      "client_decode_tokens_per_s": 17.098228908002657
+    },
+    {
+      "id": "run3",
+      "input_tokens": 227,
+      "output_tokens": 64,
+      "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage community engagement. The team utilizes a shared room situated directly by the entrance, where a yellow envelope is placed on the long table each morning to signal the start of operations. Before the doors open, a designated volunteer inspects the signs by",
+      "finish_reason": "length",
+      "tensorfold": {
+        "enable_thinking": false,
+        "reasoning_effort": "none",
+        "engine": "lanes",
+        "tokens_per_second": 16.468350868825063,
+        "seconds": 3.825519659,
+        "prefill_seconds": 1.3407693,
+        "prefill_widths": [
+          227
+        ],
+        "prefill_raised": [],
+        "time_to_first_token": 1.343886103,
+        "sampling": "greedy",
+        "drafts": true,
+        "token_sha": "ebaa56a1178b",
+        "token_sha256": "ebaa56a1178b0b6b067cf48ebc1072a8026f4c33f1557d25f62c81f6f0096e22",
+        "min_rows": 1
+      },
+      "cached_tokens": 0,
+      "first_s": 1.3454507919959724,
+      "output_span_s": 3.8252360878977925,
+      "request_s": 5.171000290894881,
+      "prefill_tokens_per_s": 169.3057858648762,
+      "decode_tokens_per_s": 16.468350868825063,
+      "client_input_tokens_per_ttft_s": 168.7166868906786,
+      "client_decode_tokens_per_s": 16.46957169501725
+    }
+  ],
+  "medians": {
+    "id": "median",
+    "prefill_tokens_per_s": 169.56977339756227,
+    "decode_tokens_per_s": 17.097130441806875,
+    "client_input_tokens_per_ttft_s": 168.92024757183935,
+    "client_decode_tokens_per_s": 17.098228908002657
+  },
+  "numerical_checks": {
+    "affine4_real_weights": [
+      "V100 projection M=129 N=512 K=2048 device=Tesla V100-SXM2-32GB",
+      "tile_threads=256 blocks=8 shared=62976 outputs=66048 diff=0 nonfinite=0 bad=0 max_abs=0 rel_l2=0 guard=0",
+      "tile_threads=128 blocks=8 shared=41984 outputs=66048 diff=0 nonfinite=0 bad=0 max_abs=0 rel_l2=0 guard=0"
+    ],
+    "attention_shared_bytes": 98304,
+    "attention_threads": 256,
+    "cuda_launch_return_code": 0,
+    "new_xid": false
+  },
+  "upstream_options": {
+    "gpu": "Tesla V100-SXM2-32GB, PCI 0000:af:00.0",
+    "driver": "580.178.04",
+    "comparison": "Three fresh servers on one reserved V100 with the same executable, proxy, checkpoint, template, uncached inputs and output cap. Each server ran one warmup plus three requests.",
+    "profiles": [
+      {
+        "extra_args": [],
+        "requests": [
+          {
+            "id": "warmup",
+            "input_tokens": 228,
+            "output_tokens": 64,
+            "text": "Lisbon, Portugal, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, a designated volunteer places a blue folder on the long table to organize our daily activities, while another team member inspects the signs by the stairs to report any changes",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.21468379256714,
+              "seconds": 3.659666408,
+              "prefill_seconds": 1.33425404,
+              "prefill_widths": [
+                228
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.343510501,
+              "sampling": "greedy",
+              "drafts": true,
+              "token_sha": "96a805a4b8d9",
+              "token_sha256": "96a805a4b8d9b2636cc1557c4f53eeabdf292d4bc8bb6e8fd0cb836ef1c8cd19",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.383850736077875,
+            "output_span_s": 3.6594024379737675,
+            "request_s": 5.043697520159185,
+            "prefill_tokens_per_s": 170.8820008519517,
+            "decode_tokens_per_s": 17.21468379256714,
+            "client_input_tokens_per_ttft_s": 164.75765344909968,
+            "client_decode_tokens_per_s": 17.215925569225853
+          },
+          {
+            "id": "run1",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Kyoto, Japan, serves as the meeting place for our volunteer group, where we gather in a shared room located directly by the entrance. Each morning, one volunteer places a red notebook on the long table to document daily activities, while another checks the signs by the stairs to report any changes before the doors open. We",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.643323420608503,
+              "seconds": 3.570755832,
+              "prefill_seconds": 1.332732506,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.335980813,
+              "sampling": "greedy",
+              "drafts": true,
+              "token_sha": "04fe5d2ad368",
+              "token_sha256": "04fe5d2ad368d1f0bd3c5986766ef10f9bf4a6ce00494382695f91be3c60ac6f",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.337562978034839,
+            "output_span_s": 3.5704592489637434,
+            "request_s": 4.908499121898785,
+            "prefill_tokens_per_s": 170.326752726477,
+            "decode_tokens_per_s": 17.643323420608503,
+            "client_input_tokens_per_ttft_s": 169.71163506148375,
+            "client_decode_tokens_per_s": 17.644788977295995
+          },
+          {
+            "id": "run2",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lyon, France, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, one volunteer places a green binder on the long table to organize our materials, while another inspects the signs by the stairs to report any changes before the doors open to",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.173421552716448,
+              "seconds": 3.668459416,
+              "prefill_seconds": 1.330825134,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.334099597,
+              "sampling": "greedy",
+              "drafts": true,
+              "token_sha": "526eec161663",
+              "token_sha256": "526eec1616638c0dce6365fd45a36b8c735c1d08ea14f90b596b65173e23269e",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3359456309117377,
+            "output_span_s": 3.668276889016852,
+            "request_s": 5.0045149370562285,
+            "prefill_tokens_per_s": 170.57086930550864,
+            "decode_tokens_per_s": 17.173421552716448,
+            "client_input_tokens_per_ttft_s": 169.91709448915236,
+            "client_decode_tokens_per_s": 17.17427607186023
+          },
+          {
+            "id": "run3",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage community engagement. The team utilizes a shared room situated directly by the entrance, where a yellow envelope is placed on the long table each morning to signal the start of operations. Before the doors open, a designated volunteer inspects the signs by",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 16.554242518263912,
+              "seconds": 3.805670959,
+              "prefill_seconds": 1.332000784,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.335115252,
+              "sampling": "greedy",
+              "drafts": true,
+              "token_sha": "ebaa56a1178b",
+              "token_sha256": "ebaa56a1178b0b6b067cf48ebc1072a8026f4c33f1557d25f62c81f6f0096e22",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3365814739372581,
+            "output_span_s": 3.8054868190083653,
+            "request_s": 5.1423462519887835,
+            "prefill_tokens_per_s": 170.42032011296473,
+            "decode_tokens_per_s": 16.554242518263912,
+            "client_input_tokens_per_ttft_s": 169.83626095857127,
+            "client_decode_tokens_per_s": 16.555043545366043
+          }
+        ],
+        "median": {
+          "id": "median",
+          "prefill_tokens_per_s": 170.42032011296473,
+          "decode_tokens_per_s": 17.173421552716448,
+          "client_input_tokens_per_ttft_s": 169.83626095857127,
+          "client_decode_tokens_per_s": 17.17427607186023
+        }
+      },
+      {
+        "extra_args": [
+          "--no-drafts"
+        ],
+        "requests": [
+          {
+            "id": "warmup",
+            "input_tokens": 228,
+            "output_tokens": 64,
+            "text": "Lisbon, Portugal, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, a designated volunteer places a blue folder on the long table to organize our daily activities, while another team member inspects the signs by the stairs to report any changes",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.017414253060263,
+              "seconds": 3.702090051,
+              "prefill_seconds": 1.33377512,
+              "prefill_widths": [
+                228
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.343094438,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "96a805a4b8d9",
+              "token_sha256": "96a805a4b8d9b2636cc1557c4f53eeabdf292d4bc8bb6e8fd0cb836ef1c8cd19",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.384160497924313,
+            "output_span_s": 3.7018342539668083,
+            "request_s": 5.086339997826144,
+            "prefill_tokens_per_s": 170.9433596272211,
+            "decode_tokens_per_s": 17.017414253060263,
+            "client_input_tokens_per_ttft_s": 164.72078226615253,
+            "client_decode_tokens_per_s": 17.018590157701013
+          },
+          {
+            "id": "run1",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Kyoto, Japan, serves as the meeting place for our volunteer group, where we gather in a shared room located directly by the entrance. Each morning, one volunteer places a red notebook on the long table to document daily activities, while another checks the signs by the stairs to report any changes before the doors open. We",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.01923326694352,
+              "seconds": 3.701694372,
+              "prefill_seconds": 1.332041215,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.335227919,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "04fe5d2ad368",
+              "token_sha256": "04fe5d2ad368d1f0bd3c5986766ef10f9bf4a6ce00494382695f91be3c60ac6f",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3368194468785077,
+            "output_span_s": 3.7015056640375406,
+            "request_s": 5.038647044915706,
+            "prefill_tokens_per_s": 170.41514740217704,
+            "decode_tokens_per_s": 17.01923326694352,
+            "client_input_tokens_per_ttft_s": 169.806027680139,
+            "client_decode_tokens_per_s": 17.020100931381705
+          },
+          {
+            "id": "run2",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lyon, France, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, one volunteer places a green binder on the long table to organize our materials, while another inspects the signs by the stairs to report any changes before the doors open to",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.01448671572317,
+              "seconds": 3.702727038,
+              "prefill_seconds": 1.331307651,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.334794656,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "526eec161663",
+              "token_sha256": "526eec1616638c0dce6365fd45a36b8c735c1d08ea14f90b596b65173e23269e",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3361884232144803,
+            "output_span_s": 3.70247458294034,
+            "request_s": 5.039037986192852,
+            "prefill_tokens_per_s": 170.5090478744646,
+            "decode_tokens_per_s": 17.01448671572317,
+            "client_input_tokens_per_ttft_s": 169.88621967993413,
+            "client_decode_tokens_per_s": 17.01564685691055
+          },
+          {
+            "id": "run3",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage community engagement. The team utilizes a shared room situated directly by the entrance, where a yellow envelope is placed on the long table each morning to signal the start of operations. Before the doors open, a designated volunteer inspects the signs by",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.011764467355494,
+              "seconds": 3.703319554,
+              "prefill_seconds": 1.332961325,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.336191526,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "ebaa56a1178b",
+              "token_sha256": "ebaa56a1178b0b6b067cf48ebc1072a8026f4c33f1557d25f62c81f6f0096e22",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3375697801820934,
+            "output_span_s": 3.7030723767820746,
+            "request_s": 5.0410702200606465,
+            "prefill_tokens_per_s": 170.2975140707852,
+            "decode_tokens_per_s": 17.011764467355494,
+            "client_input_tokens_per_ttft_s": 169.71077200106657,
+            "client_decode_tokens_per_s": 17.012899989480154
+          }
+        ],
+        "median": {
+          "id": "median",
+          "prefill_tokens_per_s": 170.41514740217704,
+          "decode_tokens_per_s": 17.01448671572317,
+          "client_input_tokens_per_ttft_s": 169.806027680139,
+          "client_decode_tokens_per_s": 17.01564685691055
+        }
+      },
+      {
+        "extra_args": [
+          "--no-drafts",
+          "--prompt-precision",
+          "int8"
+        ],
+        "requests": [
+          {
+            "id": "warmup",
+            "input_tokens": 228,
+            "output_tokens": 64,
+            "text": "Lisbon, Portugal, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, one volunteer places a blue folder on the long table to organize our daily activities, while another checks the signs by the stairs to report any changes before the doors open",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.01510393667327,
+              "seconds": 3.702592722,
+              "prefill_seconds": 0.70293965,
+              "prefill_widths": [
+                228
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 0.711942472,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "16758dac71fb",
+              "token_sha256": "16758dac71fbad32c68ab08fcea8a73f2607592378a61a0e048e1f8da5135948",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 0.7464855038560927,
+            "output_span_s": 3.702335770940408,
+            "request_s": 4.449334385804832,
+            "prefill_tokens_per_s": 324.3521687814878,
+            "decode_tokens_per_s": 17.01510393667327,
+            "client_input_tokens_per_ttft_s": 305.431249263688,
+            "client_decode_tokens_per_s": 17.016284826051244
+          },
+          {
+            "id": "run1",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Kyoto, Japan, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, a designated volunteer places a red notebook on the long table to document daily activities, while another checks the signs by the stairs to report any changes before the doors open to",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.02952651967294,
+              "seconds": 3.699456936,
+              "prefill_seconds": 0.69151091,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 0.700095363,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "5f69604bf858",
+              "token_sha256": "5f69604bf858bc073a939d66dfca5ce080070c6d4cf07f1ec9d0ab8ef4d0a371",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 0.701798046939075,
+            "output_span_s": 3.699268750147894,
+            "request_s": 4.401351002976298,
+            "prefill_tokens_per_s": 328.2666935797152,
+            "decode_tokens_per_s": 17.02952651967294,
+            "client_input_tokens_per_ttft_s": 323.45487564417016,
+            "client_decode_tokens_per_s": 17.030392830334726
+          },
+          {
+            "id": "run2",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lyon, France, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, one volunteer places a green binder on the long table to organize our daily activities, while another checks the signs by the stairs to report any changes before the doors open to",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.02752843251495,
+              "seconds": 3.699891047,
+              "prefill_seconds": 0.694880115,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 0.698186142,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "a70969fc119f",
+              "token_sha256": "a70969fc119f218a14f6deda28be8848278f64e8e0fc0f80178953d21c10b863",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 0.6997509619686753,
+            "output_span_s": 3.699624403845519,
+            "request_s": 4.399786907015368,
+            "prefill_tokens_per_s": 326.6750553079217,
+            "decode_tokens_per_s": 17.02752843251495,
+            "client_input_tokens_per_ttft_s": 324.401126025407,
+            "client_decode_tokens_per_s": 17.028755658146164
+          },
+          {
+            "id": "run3",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lima, Peru, is the location where our volunteer group convenes daily to support our community initiatives. Upon arrival, please note that the team shares a room situated directly by the entrance, which serves as our central hub for the day. Each morning, a designated volunteer places a yellow envelope on the long table to signal",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.02741359073357,
+              "seconds": 3.699916001,
+              "prefill_seconds": 0.693411771,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 0.6966796,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "2945161271b3",
+              "token_sha256": "2945161271b34b5738b2e3f4e6ab9f4b7e4d2be328a377cd5c0ae1ec40be82d7",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 0.6985690870787948,
+            "output_span_s": 3.699654904892668,
+            "request_s": 4.398572631878778,
+            "prefill_tokens_per_s": 327.36681073733894,
+            "decode_tokens_per_s": 17.02741359073357,
+            "client_input_tokens_per_ttft_s": 324.94996443264546,
+            "client_decode_tokens_per_s": 17.02861526805774
+          }
+        ],
+        "median": {
+          "id": "median",
+          "prefill_tokens_per_s": 327.36681073733894,
+          "decode_tokens_per_s": 17.02752843251495,
+          "client_input_tokens_per_ttft_s": 324.401126025407,
+          "client_decode_tokens_per_s": 17.028755658146164
+        }
+      }
+    ]
+  },
+  "decode_profile": {
+    "gpu": "Tesla V100-SXM2-32GB, PCI 0000:18:00.0",
+    "graphs_captured": 6,
+    "successful_replays": 237,
+    "one_row_graph_replays": 223,
+    "one_row_kernels": 594,
+    "sampled_kernel_instances": 85,
+    "method": "CUDA events bracket the first and every eighth kernel occurrence for each distinct function and launch geometry; times for each geometry are scaled by its actual launch count. Eight replays of the single-token graph were measured separately from benchmark throughput. All four output token hashes equal the uninstrumented run.",
+    "estimated_total_kernel_ms": 60.53,
+    "largest_kernels_ms": {
+      "affine-Q4 routed gate/up SwiGLU": 36.528,
+      "segmented projection GEMV": 6.657,
+      "affine-Q4 routed down": 4.424,
+      "split projection GEMV": 3.035,
+      "output-head Q4 GEMM": 2.786
+    },
+    "expert_activations": {
+      "graph_replays": [
+        4,
+        8,
+        16,
+        32,
+        64,
+        128,
+        180,
+        220
+      ],
+      "activations": {
+        "up": {
+          "layers_sampled": 320,
+          "groups_64": 10240,
+          "groups_64_exact": 10240,
+          "values": 655360,
+          "negative_zero": 0,
+          "nonfinite": 0,
+          "exact_fp16_roundtrip": 655360,
+          "zero": 394,
+          "nonzero_abs_min": 4.351139068603516e-06,
+          "abs_max": 15.5625,
+          "first_inexact_examples": []
+        },
+        "down": {
+          "layers_sampled": 320,
+          "groups_64": 23040,
+          "groups_64_exact": 22644,
+          "values": 1474560,
+          "negative_zero": 1,
+          "nonfinite": 0,
+          "exact_fp16_roundtrip": 1474160,
+          "zero": 14967,
+          "nonzero_abs_min": 1.2165401130914688e-08,
+          "abs_max": 41.25,
+          "first_inexact_examples": [
+            [
+              4.6193599700927734e-06,
+              5
+            ],
+            [
+              -5.3942203521728516e-06,
+              4
+            ],
+            [
+              -5.930662155151367e-06,
+              4
+            ],
+            [
+              1.087784767150879e-06,
+              3
+            ],
+            [
+              -2.4139881134033203e-06,
+              3
+            ],
+            [
+              -7.361173629760742e-06,
+              3
+            ],
+            [
+              4.738569259643555e-06,
+              3
+            ],
+            [
+              -5.513429641723633e-06,
+              3
+            ],
+            [
+              4.559755325317383e-06,
+              3
+            ],
+            [
+              4.798173904418945e-06,
+              3
+            ]
+          ]
+        }
+      }
+    },
+    "raw_timing_sha256": "3842187cefde9600a2668ed040b73e864da0df3e65ccd0db7db1f2bcfd16496c",
+    "raw_activation_sha256": "727c368ff76ba6e67c04b9a8eb93724d864a02948b7c15eb33c76e5b6db2081a"
+  },
+  "same_gpu_reference": {
+    "gpu_uuid": "GPU-31db4201-9d0a-7d48-e7d2-a3afdd8848bd",
+    "pci": "00000000:AF:00.0",
+    "gpu": "Tesla V100-SXM2-32GB",
+    "driver": "580.178.04",
+    "concurrency": 1,
+    "temperature": 0,
+    "warmup_requests": 1,
+    "measured_requests": 3,
+    "common_prompts_sha256": "c40ce4a6b25ec6821587480eb3e13bf0ba0186106c4a960e4f69d5c8ede3f4a9",
+    "input_tokens_per_measured_request": 227,
+    "output_tokens_per_measured_request": 64,
+    "cached_tokens_per_measured_request": 0,
+    "native_target": {
+      "engine": "llama.cpp",
+      "source": "https://github.com/ggml-org/llama.cpp.git 13ec8f614cfef964fe97bbf872bc436dbc484a1f",
+      "cuda_toolkit": "12.8",
+      "architecture": "sm_70",
+      "checkpoint": {
+        "repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
+        "revision": "bc014a17be43adabd7066b7a86075ff935c6a4e2",
+        "files": [
+          {
+            "name": "Qwen3.5-35B-A3B-Q4_K_M.gguf",
+            "size": 22016023168,
+            "hash": "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375",
+            "algorithm": "sha256"
+          }
+        ]
+      },
+      "server_args": [
+        "-ngl",
+        "999",
+        "-np",
+        "1",
+        "-c",
+        "512",
+        "-fa",
+        "on",
+        "--cache-ram",
+        "0",
+        "--jinja"
+      ]
+    },
+    "tensorfold": {
+      "engine": "TensorFold 1.3.2",
+      "source": "https://github.com/ashhart/TensorFold/tree/v1.3.2",
+      "checkpoint": "henrybravo/Qwen3.5-35B-A3B-4bit",
+      "revision": "e18cfd9063b088420f58f25ff3db6c79e742768d",
+      "format": "MLX affine 4-bit weights, groups of 64, 8-bit routers",
+      "binary_sha256": "6714d3ddd04d2bb457a8db2a7536367dff4e1f7b37461ab822648170fa10ab12",
+      "proxy_sha256": "817a19ec224ea323bdd60eeb40b85aae05212946c8ee00f53227e6c290452719",
+      "base_server_args": [
+        "serve",
+        "<model>",
+        "--backend",
+        "cuda",
+        "--context",
+        "512",
+        "--parallel",
+        "1",
+        "--prompt-cache-gib",
+        "0",
+        "--name",
+        "qwen-eval",
+        "--no-thinking",
+        "--no-update-check"
+      ]
+    },
+    "measurements": {
+      "tensorfold_bf16": {
+        "additional_server_args": [],
+        "requests": [
+          {
+            "id": "warmup",
+            "input_tokens": 228,
+            "output_tokens": 64,
+            "text": "Lisbon, Portugal, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, a designated volunteer places a blue folder on the long table to organize our daily activities, while another team member inspects the signs by the stairs to report any changes",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.235464065116176,
+              "seconds": 3.65525406,
+              "prefill_seconds": 1.3341642,
+              "prefill_widths": [
+                228
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.342716426,
+              "sampling": "greedy",
+              "drafts": true,
+              "token_sha": "96a805a4b8d9",
+              "token_sha256": "96a805a4b8d9b2636cc1557c4f53eeabdf292d4bc8bb6e8fd0cb836ef1c8cd19",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3751985498238355,
+            "output_span_s": 3.654910726007074,
+            "request_s": 5.030514425830916,
+            "prefill_tokens_per_s": 170.8935077106701,
+            "decode_tokens_per_s": 17.235464065116176,
+            "client_input_tokens_per_ttft_s": 165.7942411510011,
+            "client_decode_tokens_per_s": 17.23708312537264
+          },
+          {
+            "id": "run1",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Kyoto, Japan, serves as the meeting place for our volunteer group, where we gather in a shared room located directly by the entrance. Each morning, one volunteer places a red notebook on the long table to document daily activities, while another checks the signs by the stairs to report any changes before the doors open. We",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.653011354675535,
+              "seconds": 3.568796209,
+              "prefill_seconds": 1.332555053,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.33578066,
+              "sampling": "greedy",
+              "drafts": true,
+              "token_sha": "04fe5d2ad368",
+              "token_sha256": "04fe5d2ad368d1f0bd3c5986766ef10f9bf4a6ce00494382695f91be3c60ac6f",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3386539490893483,
+            "output_span_s": 3.5683606290258467,
+            "request_s": 4.907440949929878,
+            "prefill_tokens_per_s": 170.34943471112257,
+            "decode_tokens_per_s": 17.653011354675535,
+            "client_input_tokens_per_ttft_s": 169.57332412489592,
+            "client_decode_tokens_per_s": 17.655166209251345
+          },
+          {
+            "id": "run2",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lyon, France, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, one volunteer places a green binder on the long table to organize our materials, while another inspects the signs by the stairs to report any changes before the doors open to",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.180928345615403,
+              "seconds": 3.666856571,
+              "prefill_seconds": 1.331136448,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.334320359,
+              "sampling": "greedy",
+              "drafts": true,
+              "token_sha": "526eec161663",
+              "token_sha256": "526eec1616638c0dce6365fd45a36b8c735c1d08ea14f90b596b65173e23269e",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3360048341564834,
+            "output_span_s": 3.6665276628918946,
+            "request_s": 5.002944353967905,
+            "prefill_tokens_per_s": 170.5309777529283,
+            "decode_tokens_per_s": 17.180928345615403,
+            "client_input_tokens_per_ttft_s": 169.90956484324514,
+            "client_decode_tokens_per_s": 17.182469571308268
+          },
+          {
+            "id": "run3",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lima, Peru, is the location where our volunteer group convenes daily to manage community engagement. The team utilizes a shared room situated directly by the entrance, where a yellow envelope is placed on the long table each morning to signal the start of operations. Before the doors open, a designated volunteer inspects the signs by",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 16.550981166832415,
+              "seconds": 3.806420862,
+              "prefill_seconds": 1.333155899,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 1.336216858,
+              "sampling": "greedy",
+              "drafts": true,
+              "token_sha": "ebaa56a1178b",
+              "token_sha256": "ebaa56a1178b0b6b067cf48ebc1072a8026f4c33f1557d25f62c81f6f0096e22",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 1.3377857760060579,
+            "output_span_s": 3.8060971829108894,
+            "request_s": 5.144292684039101,
+            "prefill_tokens_per_s": 170.27265916182245,
+            "decode_tokens_per_s": 16.550981166832415,
+            "client_input_tokens_per_ttft_s": 169.6833708889517,
+            "client_decode_tokens_per_s": 16.552388699601682
+          }
+        ],
+        "medians": {
+          "id": "median",
+          "prefill_tokens_per_s": 170.34943471112257,
+          "decode_tokens_per_s": 17.180928345615403,
+          "client_input_tokens_per_ttft_s": 169.6833708889517,
+          "client_decode_tokens_per_s": 17.182469571308268
+        }
+      },
+      "tensorfold_int8": {
+        "additional_server_args": [
+          "--no-drafts",
+          "--prompt-precision",
+          "int8"
+        ],
+        "requests": [
+          {
+            "id": "warmup",
+            "input_tokens": 228,
+            "output_tokens": 64,
+            "text": "Lisbon, Portugal, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, one volunteer places a blue folder on the long table to organize our daily activities, while another checks the signs by the stairs to report any changes before the doors open",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.016218053979447,
+              "seconds": 3.702350299,
+              "prefill_seconds": 0.702607435,
+              "prefill_widths": [
+                228
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 0.711696227,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "16758dac71fb",
+              "token_sha256": "16758dac71fbad32c68ab08fcea8a73f2607592378a61a0e048e1f8da5135948",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 0.7540728019084781,
+            "output_span_s": 3.70214908500202,
+            "request_s": 4.456641947850585,
+            "prefill_tokens_per_s": 324.5055327374952,
+            "decode_tokens_per_s": 17.016218053979447,
+            "client_input_tokens_per_ttft_s": 302.35807394585277,
+            "client_decode_tokens_per_s": 17.017142895520543
+          },
+          {
+            "id": "run1",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Kyoto, Japan, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, a designated volunteer places a red notebook on the long table to document daily activities, while another checks the signs by the stairs to report any changes before the doors open to",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.011466238859,
+              "seconds": 3.703384477,
+              "prefill_seconds": 0.692595466,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 0.69595584,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "5f69604bf858",
+              "token_sha256": "5f69604bf858bc073a939d66dfca5ce080070c6d4cf07f1ec9d0ab8ef4d0a371",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 0.6978662719484419,
+            "output_span_s": 3.703226186102256,
+            "request_s": 4.401713891886175,
+            "prefill_tokens_per_s": 327.7526509248041,
+            "decode_tokens_per_s": 17.011466238859,
+            "client_input_tokens_per_ttft_s": 325.27721875169044,
+            "client_decode_tokens_per_s": 17.012193377879836
+          },
+          {
+            "id": "run2",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lyon, France, serves as the meeting point for our volunteer group, where we operate from a shared room located directly by the entrance. Each morning, one volunteer places a green binder on the long table to organize our daily activities, while another checks the signs by the stairs to report any changes before the doors open to",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.012987224851486,
+              "seconds": 3.703053389,
+              "prefill_seconds": 0.695656068,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 0.698948274,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "a70969fc119f",
+              "token_sha256": "a70969fc119f218a14f6deda28be8848278f64e8e0fc0f80178953d21c10b863",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 0.7004154738970101,
+            "output_span_s": 3.7028220200445503,
+            "request_s": 4.403627784922719,
+            "prefill_tokens_per_s": 326.310673394428,
+            "decode_tokens_per_s": 17.012987224851486,
+            "client_input_tokens_per_ttft_s": 324.0933538161356,
+            "client_decode_tokens_per_s": 17.0140502727274
+          },
+          {
+            "id": "run3",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lima, Peru, is the location where our volunteer group convenes daily to support our community initiatives. Upon arrival, please note that the team shares a room situated directly by the entrance, which serves as our central hub for the day. Each morning, a designated volunteer places a yellow envelope on the long table to signal",
+            "finish_reason": "length",
+            "tensorfold": {
+              "enable_thinking": false,
+              "reasoning_effort": "none",
+              "engine": "lanes",
+              "tokens_per_second": 17.015831782426922,
+              "seconds": 3.702434345,
+              "prefill_seconds": 0.694615765,
+              "prefill_widths": [
+                227
+              ],
+              "prefill_raised": [],
+              "time_to_first_token": 0.697761041,
+              "sampling": "greedy",
+              "drafts": false,
+              "token_sha": "2945161271b3",
+              "token_sha256": "2945161271b34b5738b2e3f4e6ab9f4b7e4d2be328a377cd5c0ae1ec40be82d7",
+              "min_rows": 1
+            },
+            "cached_tokens": 0,
+            "first_s": 0.6992310490459204,
+            "output_span_s": 3.7022163150832057,
+            "request_s": 4.401782326167449,
+            "prefill_tokens_per_s": 326.799378070551,
+            "decode_tokens_per_s": 17.015831782426922,
+            "client_input_tokens_per_ttft_s": 324.6423343324565,
+            "client_decode_tokens_per_s": 17.01683387416656
+          }
+        ],
+        "medians": {
+          "id": "median",
+          "prefill_tokens_per_s": 326.799378070551,
+          "decode_tokens_per_s": 17.012987224851486,
+          "client_input_tokens_per_ttft_s": 324.6423343324565,
+          "client_decode_tokens_per_s": 17.0140502727274
+        }
+      },
+      "llamacpp_q4_k_m": {
+        "additional_server_args": [],
+        "requests": [
+          {
+            "id": "warmup",
+            "input_tokens": 228,
+            "output_tokens": 64,
+            "text": "Lisbon, Portugal, serves as the meeting point for our volunteer group, where a shared room located by the entrance facilitates our daily operations. Each morning, one volunteer places a blue folder on the long table, while another inspects the signs by the stairs to report any changes before the doors open. Our records are",
+            "finish_reason": "length",
+            "timings": {
+              "cache_n": 0,
+              "prompt_n": 228,
+              "prompt_ms": 2504.334,
+              "prompt_per_token_ms": 10.983921052631578,
+              "prompt_per_second": 91.04216929530966,
+              "predicted_n": 64,
+              "predicted_ms": 680.093,
+              "predicted_per_token_ms": 10.795126984126984,
+              "predicted_per_second": 92.63438970846634
+            },
+            "first_s": 2.567431790055707,
+            "output_span_s": 0.6672595150303096,
+            "request_s": 3.235075121978298,
+            "prefill_tokens_per_s": 91.04216929530966,
+            "decode_tokens_per_s": 92.63438970846634,
+            "client_input_tokens_per_ttft_s": 88.8046961493193,
+            "client_decode_tokens_per_s": 94.4160384091912
+          },
+          {
+            "id": "run1",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Kyoto, Japan, serves as the meeting place for our volunteer group, where you will find a shared room located directly by the entrance. Each morning, a volunteer places a red notebook on the long table to record daily activities, while another checks the signs by the stairs to report any changes before the doors open. We",
+            "finish_reason": "length",
+            "timings": {
+              "cache_n": 0,
+              "prompt_n": 227,
+              "prompt_ms": 492.565,
+              "prompt_per_token_ms": 2.16988986784141,
+              "prompt_per_second": 460.85288236070363,
+              "predicted_n": 64,
+              "predicted_ms": 634.434,
+              "predicted_per_token_ms": 10.070380952380951,
+              "predicted_per_second": 99.30110933525
+            },
+            "first_s": 0.5052887168712914,
+            "output_span_s": 0.6342188660055399,
+            "request_s": 1.139847980812192,
+            "prefill_tokens_per_s": 460.8528823607037,
+            "decode_tokens_per_s": 99.30110933525,
+            "client_input_tokens_per_ttft_s": 449.2481079046578,
+            "client_decode_tokens_per_s": 99.33479336051428
+          },
+          {
+            "id": "run2",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lyon, France, serves as the meeting place for our volunteer group, where a shared room located by the entrance facilitates our daily operations. Each morning, a volunteer places a green binder on the long table to organize our work, while another checks the signs by the stairs to report any changes before the doors open. We",
+            "finish_reason": "length",
+            "timings": {
+              "cache_n": 0,
+              "prompt_n": 227,
+              "prompt_ms": 506.292,
+              "prompt_per_token_ms": 2.230361233480176,
+              "prompt_per_second": 448.3578646314775,
+              "predicted_n": 64,
+              "predicted_ms": 635.601,
+              "predicted_per_token_ms": 10.088904761904763,
+              "predicted_per_second": 99.11878678604974
+            },
+            "first_s": 0.5147497169673443,
+            "output_span_s": 0.6353136741090566,
+            "request_s": 1.1503750011324883,
+            "prefill_tokens_per_s": 448.3578646314775,
+            "decode_tokens_per_s": 99.11878678604974,
+            "client_input_tokens_per_ttft_s": 440.9910146961788,
+            "client_decode_tokens_per_s": 99.16361408142076
+          },
+          {
+            "id": "run3",
+            "input_tokens": 227,
+            "output_tokens": 64,
+            "text": "Lima, Peru, serves as the meeting point for our volunteer group, where a shared room located by the entrance facilitates our daily operations. Each morning, a volunteer places a yellow envelope on the long table to initiate the day's workflow, while another checks the signs by the stairs to report any changes before the doors open",
+            "finish_reason": "length",
+            "timings": {
+              "cache_n": 0,
+              "prompt_n": 227,
+              "prompt_ms": 492.996,
+              "prompt_per_token_ms": 2.1717885462555064,
+              "prompt_per_second": 460.44998336700496,
+              "predicted_n": 64,
+              "predicted_ms": 635.744,
+              "predicted_per_token_ms": 10.091174603174604,
+              "predicted_per_second": 99.09649166960286
+            },
+            "first_s": 0.5016649798490107,
+            "output_span_s": 0.6354987691156566,
+            "request_s": 1.1377415689639747,
+            "prefill_tokens_per_s": 460.449983367005,
+            "decode_tokens_per_s": 99.09649166960286,
+            "client_input_tokens_per_ttft_s": 452.4932158276658,
+            "client_decode_tokens_per_s": 99.13473174412147
+          }
+        ],
+        "medians": {
+          "id": "median",
+          "prefill_tokens_per_s": 460.449983367005,
+          "decode_tokens_per_s": 99.11878678604974,
+          "client_input_tokens_per_ttft_s": 449.2481079046578,
+          "client_decode_tokens_per_s": 99.16361408142076
+        }
+      }
+    }
+  }
+}
