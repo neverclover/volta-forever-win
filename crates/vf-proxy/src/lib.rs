@@ -529,12 +529,6 @@ extern "C" fn init() {
     };
     let mut map = HashMap::new();
     #[cfg(windows)]
-    let nvcuda64_handle = {
-        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-        let name_w: Vec<u16> = "nvcuda64.dll\0".encode_utf16().collect();
-        unsafe { GetModuleHandleW(name_w.as_ptr()) }
-    };
-    #[cfg(windows)]
     type FnGetProcAddr =
         unsafe extern "C" fn(*const std::ffi::c_char, *mut *mut c_void, std::ffi::c_int, u64) -> std::ffi::c_int;
     #[cfg(windows)]
@@ -542,6 +536,22 @@ extern "C" fn init() {
         let addr = REALS[idx::cuGetProcAddress].load(Relaxed);
         (addr != 0 && addr != not_supported as *const () as usize && addr != not_initialized as *const () as usize)
             .then(|| unsafe { std::mem::transmute::<usize, FnGetProcAddr>(addr) })
+    };
+    #[cfg(windows)]
+    let nvcuda64_handle = {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let name_w: Vec<u16> = "nvcuda64.dll\0".encode_utf16().collect();
+        let mut h = unsafe { GetModuleHandleW(name_w.as_ptr()) };
+        if h.is_null() {
+            // `System32\nvcuda.dll` may lazy-load `DriverStore\...\nvcuda64.dll` on the first
+            // driver lookup. Querying `cuInit` triggers that load without creating a context.
+            if let Some(gpa) = real_get_proc {
+                let mut pfn: *mut c_void = std::ptr::null_mut();
+                let _ = unsafe { gpa(c"cuInit".as_ptr(), &mut pfn, 2000, 0) };
+                h = unsafe { GetModuleHandleW(name_w.as_ptr()) };
+            }
+        }
+        h
     };
     for hooked in [false, true] {
         let wanted = |i: usize| {
@@ -565,49 +575,18 @@ extern "C" fn init() {
             }
             // On Windows, `System32\nvcuda.dll` is a wrapper whose `GetProcAddress` addresses differ
             // from the underlying `DriverStore\...\nvcuda64.dll` implementation pointers returned by
-            // `cuGetProcAddress`. Register both `nvcuda64.dll` exports and `cuGetProcAddress` results
-            // so `cudart64_13.dll` lookups always resolve to our hooks.
+            // `cuGetProcAddress`. Register each exact `nvcuda64.dll` export 1-to-1 by symbol name so
+            // versioned APIs (e.g. 0-arg `cuCtxSynchronize` vs 1-arg `cuCtxSynchronize_v2`) never
+            // alias onto the wrong arity.
             #[cfg(windows)]
-            {
-                if !nvcuda64_handle.is_null() {
-                    if let Some(f) = unsafe {
-                        windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-                            nvcuda64_handle,
-                            NAMES[i].as_ptr().cast(),
-                        )
-                    } {
-                        map.insert(f as usize, entries[i]);
-                    }
-                }
-                if hooked {
-                    if let Some(gpa) = real_get_proc {
-                        let raw_name = NAMES[i].to_bytes();
-                        // Query base name (without `_v2` / `_ptsz` suffix) across versions/flags.
-                        let base_name = raw_name
-                            .strip_suffix(b"_v2_ptsz")
-                            .or_else(|| raw_name.strip_suffix(b"_ptsz"))
-                            .or_else(|| raw_name.strip_suffix(b"_v2"))
-                            .unwrap_or(raw_name);
-                        let is_ptsz = raw_name.ends_with(b"_ptsz");
-                        let is_v2 = raw_name.ends_with(b"_v2") || raw_name.ends_with(b"_v2_ptsz");
-                        if let Ok(cbase) = std::ffi::CString::new(base_name) {
-                            let flags: u64 = if is_ptsz { 2 } else { 0 };
-                            let versions: &[i32] = if is_v2 {
-                                &[13000, 12000, 11000, 4000, 3020]
-                            } else {
-                                &[13000, 12000, 11000, 2000]
-                            };
-                            for &ver in versions {
-                                let mut pfn: *mut c_void = std::ptr::null_mut();
-                                if unsafe { gpa(cbase.as_ptr(), &mut pfn, ver, flags) } == 0 && !pfn.is_null() {
-                                    // Prefer exact match; avoid overwriting an explicit `_v2` entry with v1.
-                                    if is_v2 || !raw_name.ends_with(b"_v2") {
-                                        map.insert(pfn as usize, entries[i]);
-                                    }
-                                }
-                            }
-                        }
-                    }
+            if !nvcuda64_handle.is_null() {
+                if let Some(f) = unsafe {
+                    windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                        nvcuda64_handle,
+                        NAMES[i].as_ptr().cast(),
+                    )
+                } {
+                    map.insert(f as usize, entries[i]);
                 }
             }
         }

@@ -187,6 +187,40 @@ mod win {
             }
             break;
         }
+        // If the user mapped cuDNN 9 DLLs (e.g. substituting Volta-capable cuDNN 9.10.2 for
+        // cuDNN 9.24.0), preload them in dependency order before PyTorch's 	orch\__init__.py
+        // loads them alphabetically so static PE imports (cudnn_cnn64_9 -> cudnn_ops64_9) bind
+        // to the substituted version instead of mixing 9.10.2 with 9.24.0.
+        const CUDNN_PRELOAD_ORDER: &[&str] = &[
+            "cudnn_ops64_9.dll",
+            "cudnn_graph64_9.dll",
+            "cudnn_cnn64_9.dll",
+            "cudnn_adv64_9.dll",
+            "cudnn_heuristic64_9.dll",
+            "cudnn_engines_precompiled64_9.dll",
+            "cudnn_engines_runtime_compiled64_9.dll",
+            "cudnn64_9.dll",
+        ];
+        for &target_name in CUDNN_PRELOAD_ORDER {
+            if let Some(entry) = st
+                .entries
+                .iter()
+                .find(|e| e.name_lower == target_name && !e.replacement_w.is_empty())
+            {
+                let mut w = entry.replacement_w.clone();
+                w.push(0);
+                let h = unsafe { LoadLibraryW(w.as_ptr()) };
+                if !h.is_null() {
+                    log::info(format_args!(
+                        "preloaded {} -> {}",
+                        entry.name_lower, entry.replacement_str
+                    ));
+                    if st.cudnn_version.is_some() {
+                        maybe_hook_cudnn(h);
+                    }
+                }
+            }
+        }
     }
 
     /// Registers a callback invoked right before `LdrShutdownProcess` runs DLL destructors.
@@ -518,21 +552,25 @@ mod win {
         }
     }
 
-    static CUDNN_HOOKED: AtomicBool = AtomicBool::new(false);
+    static CUDNN_HOOKED_ADDRS: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
     static REAL_CUDNN_PROP: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn hooked_cudnn_get_property(kind: c_int, value: *mut c_int) -> c_int {
-        type Prop = unsafe extern "C" fn(c_int, *mut c_int) -> c_int;
-        let real: Prop = unsafe { std::mem::transmute(REAL_CUDNN_PROP.load(Ordering::Relaxed)) };
-        let status = unsafe { real(kind, value) };
-        if status == 0 && !value.is_null() {
-            if let Some(ver) = state().cudnn_version {
-                if let Some(part) = usize::try_from(kind).ok().and_then(|k| ver.get(k)) {
-                    unsafe { *value = *part };
+        if let Some(ver) = state().cudnn_version {
+            if let Some(&part) = usize::try_from(kind).ok().and_then(|k| ver.get(k)) {
+                if !value.is_null() {
+                    unsafe { *value = part };
                 }
+                return 0;
             }
         }
-        status
+        let real_addr = REAL_CUDNN_PROP.load(Ordering::Relaxed);
+        if real_addr != 0 {
+            type Prop = unsafe extern "C" fn(c_int, *mut c_int) -> c_int;
+            let real: Prop = unsafe { std::mem::transmute(real_addr) };
+            return unsafe { real(kind, value) };
+        }
+        1
     }
 
     unsafe extern "C" fn hooked_cudnn_get_version() -> usize {
@@ -541,20 +579,34 @@ mod win {
     }
 
     fn maybe_hook_cudnn(hmod: HMODULE) {
-        if CUDNN_HOOKED.swap(true, Ordering::SeqCst) {
+        let set = CUDNN_HOOKED_ADDRS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        let Ok(mut hooked) = set.lock() else {
             return;
-        }
+        };
         if let Some(target) = unsafe { GetProcAddress(hmod, c"cudnnGetProperty".as_ptr().cast()) } {
-            let ptr = target as *mut c_void;
-            if let Ok(orig) = unsafe { MinHook::create_hook(ptr, hooked_cudnn_get_property as *mut c_void) } {
-                REAL_CUDNN_PROP.store(orig as usize, Ordering::Relaxed);
-                let _ = unsafe { MinHook::enable_hook(ptr) };
+            let addr = target as usize;
+            if hooked.insert(addr) {
+                let ptr = target as *mut c_void;
+                if let Ok(orig) = unsafe { MinHook::create_hook(ptr, hooked_cudnn_get_property as *mut c_void) } {
+                    let _ = REAL_CUDNN_PROP.compare_exchange(
+                        0,
+                        orig as usize,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                    let _ = unsafe { MinHook::enable_hook(ptr) };
+                    log::info(format_args!("hooked cudnnGetProperty @ {addr:#x}"));
+                }
             }
         }
         if let Some(target) = unsafe { GetProcAddress(hmod, c"cudnnGetVersion".as_ptr().cast()) } {
-            let ptr = target as *mut c_void;
-            if unsafe { MinHook::create_hook(ptr, hooked_cudnn_get_version as *mut c_void) }.is_ok() {
-                let _ = unsafe { MinHook::enable_hook(ptr) };
+            let addr = target as usize;
+            if hooked.insert(addr) {
+                let ptr = target as *mut c_void;
+                if unsafe { MinHook::create_hook(ptr, hooked_cudnn_get_version as *mut c_void) }.is_ok() {
+                    let _ = unsafe { MinHook::enable_hook(ptr) };
+                    log::info(format_args!("hooked cudnnGetVersion @ {addr:#x}"));
+                }
             }
         }
     }
