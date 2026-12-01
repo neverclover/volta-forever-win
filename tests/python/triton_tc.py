@@ -729,15 +729,15 @@ class Decisions(Base):
             r = self.compile(dot(t))
             self.assertTarget(r, 80)
             self.assertIn("Triton kernel k: compiled for sm_80", r[4])
-            self.assertRegex(r[2], r"^ptxas-75-vf-tc3-f16\+bf16\+i8-[^|]+\|3\.99-sources-vf-tc3-f16\+bf16\+i8-")
+            self.assertRegex(r[2], r"^ptxas-75-vf-tc4-f16\+bf16\+i8-[^|]+\|3\.99-sources-vf-tc4-f16\+bf16\+i8-")
         for t in ("f32", "f64"):
             r = self.compile(dot(t))
             self.assertTarget(r, 75)
             self.assertIn("a tl.dot of %s by %s" % (t, t), r[4])
-            self.assertRegex(r[2], r"^ptxas-75-vf-tc3-")  # the mark is on every kernel told 7.5
+            self.assertRegex(r[2], r"^ptxas-75-vf-tc4-")  # the mark is on every kernel told 7.5
         r = self.compile(dot("f16"), env=dict(VF_TRITON_TC="bf16,i8"))
         self.assertTarget(r, 75)
-        self.assertRegex(r[2], r"^ptxas-75-vf-tc3-bf16\+i8-")
+        self.assertRegex(r[2], r"^ptxas-75-vf-tc4-bf16\+i8-")
         r = self.compile(dot("bf16"), env=dict(VF_TRITON_TC="bf16,i8,f32x"))
         self.assertTarget(r, 80)
         self.assertIn("f32x is not one of", r[4])
@@ -752,7 +752,7 @@ class Decisions(Base):
         # Told 8.0: as Triton makes it, and no mark.
         r = self.compile(dot("f16"), arch=80)
         self.assertTarget(r, 80)
-        self.assertRegex(r[2], r"^ptxas-80\|3\.99-sources-vf-tc3-")
+        self.assertRegex(r[2], r"^ptxas-80\|3\.99-sources-vf-tc4-")
         # Instrumentation, an IR given for a stage, the settings that read or replace what a stage
         # makes: Triton's own stages.
         self.assertTarget(self.compile(dot("f16"), instrumentation_mode="consan"), 75)

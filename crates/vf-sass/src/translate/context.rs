@@ -13,12 +13,14 @@ use crate::generated::special::*;
 use crate::rule;
 
 use super::borrowed::Borrowed;
+use super::compact::CompactOverlay;
 use super::liveness::compute_liveness;
 use super::matrix::translate_matrix_load;
 use super::parse::FuncData;
 use super::util::{find_relative, read_announced};
 use super::{
-    ARRIVES, Item, LATE_WRITER_KINDS, MATRIX_SCRATCH, Refused, RegSet, SEQUENCE, regset_set, stall_of, with_stall,
+    ARRIVES, Item, LATE_WRITER_KINDS, MATRIX_SCRATCH, REUSE_A, REUSE_B, Refused, RegSet, SEQUENCE, regset_set,
+    stall_of, with_no_yield, with_stall,
 };
 
 pub(super) struct Ctx<'a> {
@@ -44,6 +46,9 @@ pub(super) struct Ctx<'a> {
     /// The product whose gathering of B the registers kept for that hold: its index and its
     /// register of B (`kept_gathering`).
     pub(super) holds: Option<(usize, u32)>,
+    /// The product whose swapped A (`s + 4..s + 5`) still sits in `scratch`: its index and its
+    /// register pair `ra` (`kept_swapped`). Cleared whenever another sequence writes `scratch`.
+    pub(super) holds_a: Option<(usize, u32)>,
     pub(super) next_register: u32,
     /// The predicates of the function (`stand_ins`).
     pub(super) predicates: &'a Predicates,
@@ -55,8 +60,8 @@ pub(super) struct Ctx<'a> {
     pub(super) rows_at: HashMap<u32, u32>,
     /// {name of a kept value: register}.
     pub(super) kept_rows: HashMap<&'static str, u32>,
-    /// {destination: how many registers of the translation}.
-    pub(super) rows_n: std::collections::BTreeMap<u32, u32>,
+    /// {destination: layout of whole rows across `rd` and `rows_at[rd]`}.
+    pub(super) row_layouts: std::collections::BTreeMap<u32, crate::pairing::RowLayout>,
     /// Whether rows are aligned on 16 bytes.
     pub(super) aligned_rows: bool,
     /// {uniform predicate: register that holds it between the instructions that name it}.
@@ -88,15 +93,35 @@ pub(super) struct Ctx<'a> {
     pub(super) top_again: Option<usize>,
     /// Whether the first instruction sets R1 from c[0x0][0x28] unguarded.
     pub(super) entry_sets_r1: bool,
+    /// Compact occupancy-recovery overlays (SESE parked regions, frame-backed kept_rows,
+    /// region-promoted URs, borrowed save runs), or None.
+    pub(super) compact: Option<&'a CompactOverlay>,
+    /// Direct constant/immediate folding target for the current instruction, if any.
+    pub(super) folded_ur: Option<(u32, super::borrowed::ConstDef)>,
 }
 
 impl Ctx<'_> {
+    pub(super) fn is_remat_elided(&self, i: usize, half: u32) -> bool {
+        self.borrow
+            .as_ref()
+            .and_then(|b| b.remat_def_halves.get(&i))
+            .is_some_and(|&mask| (mask >> half) & 1 != 0)
+    }
+
     pub(super) fn r(&self, u: u32) -> Result<u32, Refused> {
         if u == 63 {
             return Ok(255);
         }
-        // Level 3: a uniform register loaded from the frame has its register here.
+        // Level 3 or pure-constant rematerialization: temporary register loaded for this instruction.
         if let Some(&r) = self.mem_regs.get(&u) {
+            return Ok(r);
+        }
+        // Compact mode: promoted uniform register kept in a region register.
+        if let Some(&r) = self.compact.and_then(|c| c.region_ur_map.get(&(self.at, u))) {
+            return Ok(r);
+        }
+        // Borrowed web home for `(self.at, u)`.
+        if let Some(r) = self.borrow.as_ref().and_then(|b| b.home_at(self.at, u)) {
             return Ok(r);
         }
         self.place.get(&u).copied().ok_or_else(|| no_register(u))
@@ -167,6 +192,25 @@ impl Ctx<'_> {
         }
         Ok(r)
     }
+    /// Try to borrow one specific register `r` at the current instruction if it is completely
+    /// free (`busy | taken | given` all clear and `2 <= r <= top`). Used by `IMAD.HI` to borrow
+    /// only `Rd ^ 1` (1 register instead of an adjacent 2-register pair).
+    pub(super) fn try_take_exact(&mut self, r: u32) -> bool {
+        let Some(ref mut borrow) = self.borrow else {
+            return false;
+        };
+        if r < 2 || r > borrow.top || r >= 255 {
+            return false;
+        }
+        let held = super::regset_or(&super::regset_or(&borrow.busy[self.at], &borrow.taken[self.at]), &self.given);
+        if super::regset_test(&held, r) {
+            return false;
+        }
+        regset_set(&mut self.given, r);
+        self.given_at.entry(self.at).or_default().push((r, 1));
+        borrow.used.insert(r);
+        true
+    }
     /// Where no register holds nothing at the instruction at hand (level 3, VF_BORROW >= 5):
     /// registers that the instruction does not touch (`Borrowed::victims_at`), which
     /// `translate_function` puts in the frame before the sequence and brings back after it.
@@ -228,6 +272,9 @@ impl Ctx<'_> {
     /// The register that holds the lane of the thread (0 to 31): all through the function,
     /// or at level 3 one taken at the instruction.
     pub(super) fn lane(&mut self) -> Result<u32, Refused> {
+        if let Some(r) = self.compact.and_then(|c| c.region_lane_at.get(&self.at)).copied() {
+            return Ok(r);
+        }
         if let Some(r) = self.lane_at {
             return Ok(r);
         }
@@ -244,8 +291,11 @@ impl Ctx<'_> {
         ))
     }
     /// The first of the registers that the sequence of a matrix instruction computes into
-    /// (`MATRIX_SCRATCH` of them). At level 3: that many in a row from an even one.
-    pub(super) fn scratch(&mut self) -> Result<u32, Refused> {
+    /// (`need` of them, rounded up to an even count at level 3).
+    pub(super) fn scratch_n(&mut self, need: u32) -> Result<u32, Refused> {
+        if let Some(r) = self.compact.and_then(|c| c.region_scratch_at.get(&self.at)).copied() {
+            return Ok(r);
+        }
         if let Some(r) = self.scratch_at_reg {
             return Ok(r);
         }
@@ -253,13 +303,19 @@ impl Ctx<'_> {
             if let Some(&r) = self.scratch_taken.get(&self.at) {
                 return Ok(r);
             }
-            let r = self.take(MATRIX_SCRATCH, None)?;
+            let r = self.take(need.next_multiple_of(2).max(2), None)?;
             self.scratch_taken.insert(self.at, r);
             return Ok(r);
         }
         Err(Refused(
             "a sequence that needs registers of its own in a function that was not given them".into(),
         ))
+    }
+    /// The first of the registers that the sequence of a matrix instruction computes into
+    /// (`MATRIX_SCRATCH` of them). At level 3: that many in a row from an even one.
+    #[allow(dead_code)]
+    pub(super) fn scratch(&mut self) -> Result<u32, Refused> {
+        self.scratch_n(MATRIX_SCRATCH)
     }
     /// Base register and byte offset of a uniform value's frame word at instruction `i`.
     /// Use R1 at a known stack depth, or load the frame top when there is no R1-relative address.
@@ -319,22 +375,28 @@ impl Ctx<'_> {
     pub(super) fn in_frame(&self, d: &Decoded) -> (Vec<u32>, Vec<u32>, HashSet<u32>) {
         let borrow = self.borrow.as_ref().unwrap();
         let slots = &borrow.slots;
+        let promoted = |x: u32| {
+            self.compact
+                .is_some_and(|c| c.region_ur_map.contains_key(&(self.at, x)))
+                || borrow.home_at(self.at, x).is_some()
+                || borrow.remat_uses.contains_key(&(self.at, x))
+        };
         let mut read_set: Vec<u32> = Vec::new();
         let mut written_set: Vec<u32> = Vec::new();
         let mut together: HashSet<u32> = HashSet::new();
         for &(letter, x, _) in &d.reads {
-            if letter == LETTER_U && x != 63 && slots.contains_key(&x) && !read_set.contains(&x) {
+            if letter == LETTER_U && x != 63 && slots.contains_key(&x) && !promoted(x) && !read_set.contains(&x) {
                 read_set.push(x);
             }
         }
         for &(letter, x) in &d.writes {
-            if letter == LETTER_U && x != 63 && slots.contains_key(&x) && !written_set.contains(&x) {
+            if letter == LETTER_U && x != 63 && slots.contains_key(&x) && !promoted(x) && !written_set.contains(&x) {
                 written_set.push(x);
             }
         }
         // Detect pairs: check if the instruction takes a pair operand (count=2) with both in slots.
         for (first, count) in crate::decode::uniform_operands(d) {
-            if count == 2 && slots.contains_key(&first) {
+            if count == 2 && slots.contains_key(&first) && !promoted(first) {
                 together.insert(first);
             }
         }
@@ -342,6 +404,114 @@ impl Ctx<'_> {
         written_set.sort();
         (read_set, written_set, together)
     }
+    /// Pure-constant `ULDC`/`UMOV` folding or zero-spill rematerialization before instruction `i`.
+    pub(super) fn remat_before(&mut self, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
+        use super::borrowed::ConstDef;
+        let entries: Vec<(u32, ConstDef, u32)> = {
+            let Some(ref borrow) = self.borrow else {
+                return Ok(Vec::new());
+            };
+            if borrow.remat_uses.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut v: Vec<(u32, ConstDef, u32)> = Vec::new();
+            for &(l, u, _) in &d.reads {
+                if l == LETTER_U
+                    && u < 63
+                    && !v.iter().any(|&(x, _, _)| x == u)
+                    && let Some(&(def, width)) = borrow.remat_uses.get(&(i, u))
+                {
+                    v.push((u, def, width));
+                }
+            }
+            v.sort_by_key(|&(u, _, _)| u);
+            v
+        };
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Zero-register, zero-overhead path: fold a single 32-bit constant/immediate directly.
+        if entries.len() == 1 && entries[0].2 == 1 {
+            let (u, def, _) = entries[0];
+            if let Some(folded) = super::instruction::fold_const_ur_word(d, u, def)
+                && self.dec70.decode(folded).is_some()
+            {
+                self.folded_ur = Some((u, def));
+                return Ok(Vec::new());
+            }
+        }
+        let emit_one = |def: ConstDef, r: u32, items: &mut Vec<Item>| -> Result<(), Refused> {
+            use assemble::OpVal::Int;
+            match def {
+                ConstDef::Umov { imm } => {
+                    let w = assemble::assemble("mov__RuIR_RI", &[("Rd", Int(r)), ("Sb", Int(imm))])
+                        .ok_or_else(|| Refused("cannot assemble MOV imm for remat".into()))?;
+                    items.push(Item::new(w, i, "remat: const", true));
+                }
+                ConstDef::Uldc { sz, bank, addr } => {
+                    let w = assemble::assemble(
+                        "mov__RCR_RC",
+                        &[
+                            ("Rd", Int(r)),
+                            ("Sb_bank", Int(bank)),
+                            ("Sb_addr", Int(addr / 4)),
+                        ],
+                    )
+                    .ok_or_else(|| Refused("cannot assemble MOV const for remat".into()))?;
+                    items.push(Item::new(w, i, "remat: const", true));
+                    if sz < 4 {
+                        let bits = if sz <= 1 { 8 } else { 16 };
+                        let signed = sz == 1 || sz == 3;
+                        let at = addr % 4;
+                        let selector = match (bits, signed) {
+                            (8, false) => 0x4440 | at,
+                            (8, true) => ((8 + at) * 0x1110) | at,
+                            (16, false) => 0x4400 | ((at + 1) << 4) | at,
+                            (16, true) => ((8 + at + 1) * 0x1100) | ((at + 1) << 4) | at,
+                            _ => unreachable!(),
+                        };
+                        let prmt = assemble::assemble(
+                            "prmt__RuIR_RIR",
+                            &[
+                                ("Rd", Int(r)),
+                                ("Ra", Int(r)),
+                                ("Sb", Int(selector)),
+                                ("Rc", Int(255)),
+                            ],
+                        )
+                        .ok_or_else(|| Refused("cannot assemble PRMT for remat".into()))?;
+                        items.push(Item::new(prmt, i, "remat: bytes", true));
+                    }
+                }
+            }
+            Ok(())
+        };
+        let mut items: Vec<Item> = Vec::new();
+        for &(u, def, width) in &entries {
+            if width == 0 || self.mem_regs.contains_key(&u) {
+                continue;
+            }
+            if width == 2 {
+                let def_hi = self
+                    .borrow
+                    .as_ref()
+                    .and_then(|b| b.remat_uses.get(&(i, u + 1)))
+                    .map(|&(d, _)| d)
+                    .ok_or_else(|| Refused(format!("missing upper remat half for UR{} at 0x{:x}", u, 16 * i)))?;
+                let r = self.take(2, None)?;
+                self.mem_regs.insert(u, r);
+                self.mem_regs.insert(u + 1, r + 1);
+                emit_one(def, r, &mut items)?;
+                emit_one(def_hi, r + 1, &mut items)?;
+            } else {
+                let r = self.take(1, None)?;
+                self.mem_regs.insert(u, r);
+                emit_one(def, r, &mut items)?;
+            }
+        }
+        Ok(items)
+    }
+
     /// Level 3: items that load the uniform registers of the frame before instruction `i`.
     pub(super) fn loads_before(&mut self, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
         if self.borrow.is_none() || self.borrow.as_ref().unwrap().slots.is_empty() {
@@ -489,6 +659,29 @@ impl Ctx<'_> {
             .iter()
             .any(|d| d.name.starts_with("call") || d.writes.contains(&(LETTER_R, rb)))
     }
+    /// Whether the product at `i`, on register pair `ra..ra+1` of A, still has its swapped
+    /// halves in `scratch + 4..scratch + 5` from an earlier product with no intervening branch
+    /// target, call, scratch clobber, or write to `ra` / `ra + 1`.
+    pub(super) fn kept_swapped(&self, i: usize, ra: u32) -> bool {
+        if self.borrow.as_ref().is_some_and(|b| b.everything) {
+            return false;
+        }
+        let (Some((prev, held)), Some(entered)) = (self.holds_a, &self.entered) else {
+            return false;
+        };
+        if held != ra || (prev + 1..=i).any(|j| entered.contains(&j)) {
+            return false;
+        }
+        !self.src[prev..i].iter().any(|d| {
+            d.name.starts_with("call")
+                || matches!(
+                    d.name,
+                    "ldsm__sImmOffset" | "ldsm__URsIR" | "movm_" | "imma_8816_8_8_"
+                )
+                || d.writes.contains(&(LETTER_R, ra))
+                || d.writes.contains(&(LETTER_R, ra + 1))
+        })
+    }
     /// What a function with a product computes of the lane when it is entered, into four
     /// registers that nothing else writes: the two lanes that hold what a thread gathers of B
     /// ((lane >> 4) * 8 + thread, and 16 more), all ones in the upper half of each sixteen
@@ -549,7 +742,12 @@ impl Ctx<'_> {
     }
     /// The item that saves predicate `p` in the `k`th register kept for that.
     pub(super) fn saved(&self, k: u32, p: u32, i: usize) -> Result<Item, Refused> {
-        let register = self.save_at.ok_or_else(no_save)? + k;
+        let register = self
+            .compact
+            .and_then(|c| c.save_reg_at.get(&(i, k)).copied())
+            .or_else(|| self.borrow.as_ref().and_then(|b| b.save_regs.get(&(i, k)).copied()))
+            .or_else(|| self.save_at.map(|base| base + k))
+            .ok_or_else(no_save)?;
         let word = assemble::assemble(
             "p2r__RsIR_RIR",
             &[
@@ -565,7 +763,12 @@ impl Ctx<'_> {
     }
     /// The item that gives predicate `p` back from the `k`th register kept for that.
     pub(super) fn given_back(&self, k: u32, p: u32, i: usize) -> Result<Item, Refused> {
-        let register = self.save_at.ok_or_else(no_save)? + k;
+        let register = self
+            .compact
+            .and_then(|c| c.save_reg_at.get(&(i, k)).copied())
+            .or_else(|| self.borrow.as_ref().and_then(|b| b.save_regs.get(&(i, k)).copied()))
+            .or_else(|| self.save_at.map(|base| base + k))
+            .ok_or_else(no_save)?;
         let word = assemble::assemble(
             "r2p__RIR",
             &[
@@ -623,21 +826,393 @@ impl Ctx<'_> {
     // ---- Pairs of products on whole rows ----
 
     /// The first of the two registers that hold half `half` of k of the row of fragment or
-    /// pair `q` of the whole-row loads with destination `rd`.
+    /// First of the two registers holding `half` (`0` or `1`) of pair `q` of the whole-row
+    /// loads with destination `rd`.
     fn half_row(&self, rd: u32, q: u32, half: u32) -> Result<u32, Refused> {
         let rows_at_rd = self
-            .rows_at
-            .get(&rd)
+            .compact
+            .and_then(|c| c.region_rows_at.get(&(self.at, rd)))
+            .or_else(|| self.rows_at.get(&rd))
             .ok_or_else(|| Refused("rows of a load in a function that was not given registers for them".into()))?;
-        let n = self.rows_n.get(&rd).copied().unwrap_or(4);
-        if n == 4 {
-            if half == 0 {
-                Ok(rd + 2 * q)
-            } else {
-                Ok(rows_at_rd + 2 * q)
+        match self
+            .row_layouts
+            .get(&rd)
+            .copied()
+            .unwrap_or(crate::pairing::RowLayout::Pair4)
+        {
+            crate::pairing::RowLayout::Half2 => Ok(if half == 0 { rd } else { *rows_at_rd }),
+            crate::pairing::RowLayout::Pair4 => Ok(if q == 0 { rd + 2 * half } else { rows_at_rd + 2 * half }),
+            crate::pairing::RowLayout::Pair4Half => Ok(if half == 0 { rd + 2 * q } else { rows_at_rd + 2 * q }),
+            crate::pairing::RowLayout::Copy4 => Ok(rows_at_rd + 2 * half),
+            crate::pairing::RowLayout::Copy8 => Ok(rows_at_rd + 4 * q + 2 * half),
+        }
+    }
+
+    fn kept_row(&self, name: &'static str) -> Result<u32, Refused> {
+        self.compact
+            .and_then(|c| c.region_kept_rows.get(&(self.at, name)))
+            .or_else(|| self.kept_rows.get(name))
+            .copied()
+            .ok_or_else(|| Refused(format!("missing {name}")))
+    }
+
+    /// Compact mode: compute all `kept_rows` values at `i == 0` (right after `R1 -= frame`)
+    /// using `scratch..scratch+3` and store them into their `R1`-relative frame slots.
+    pub(super) fn kept_for_rows_to_frame(&mut self) -> Result<Vec<Item>, Refused> {
+        use assemble::OpVal::{Int, Str};
+        let asm = assemble::assemble;
+        let Some(compact) = self.compact else {
+            return Ok(Vec::new());
+        };
+        if compact.kept_frame_slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let s = self.scratch_n(3)?;
+        let (r, t, lane) = (s, s + 1, s + 2);
+        let q = self.q.ok_or_else(|| Refused("kept_for_rows without a plan".into()))?;
+        let plan_kept = q.kept();
+
+        let err = || Refused("cannot assemble kept_for_rows_to_frame".into());
+        let r_ = |w: Option<u128>| w.ok_or_else(err);
+        let shf = |rd: u32, ra: u32, sb: u32, rc: u32, dir: &str, hilo: &str| {
+            asm(
+                "shf__RuIR_RIR",
+                &[
+                    ("Rd", Int(rd)),
+                    ("Ra", Int(ra)),
+                    ("Sb", Int(sb)),
+                    ("Rc", Int(rc)),
+                    ("dir", Str(dir)),
+                    ("hilo", Str(hilo)),
+                    ("fmt", Str("U32")),
+                ],
+            )
+        };
+        let right = |to: u32, x: u32, n: u32| shf(to, 255, n, x, "R", "HI");
+        let left = |to: u32, x: u32, n: u32| shf(to, x, n, 255, "L", "LO");
+        let masked = |to: u32, x: u32, m: u32| {
+            asm(
+                "lop3_lut__RuIR_RIR",
+                &[
+                    ("Pu", Int(7)),
+                    ("Pp", Int(7)),
+                    ("Pp_not", Int(1)),
+                    ("Rd", Int(to)),
+                    ("Ra", Int(x)),
+                    ("Sb", Int(m)),
+                    ("Rc", Int(255)),
+                    ("imm8", Int(0xc0)),
+                ],
+            )
+        };
+        let both = |to: u32, a: u32, b: u32| {
+            asm(
+                "lop3_lut__RRR_RRR",
+                &[
+                    ("Pu", Int(7)),
+                    ("Pp", Int(7)),
+                    ("Pp_not", Int(1)),
+                    ("imm8", Int(0xfc)),
+                    ("Rd", Int(to)),
+                    ("Ra", Int(a)),
+                    ("Rb", Int(b)),
+                    ("Rc", Int(255)),
+                ],
+            )
+        };
+        let with_low = |to: u32, x: u32, m: u32| {
+            asm(
+                "lop3_lut__RuIR_RIR",
+                &[
+                    ("Pu", Int(7)),
+                    ("Pp", Int(7)),
+                    ("Pp_not", Int(1)),
+                    ("Rd", Int(to)),
+                    ("Ra", Int(x)),
+                    ("Sb", Int(m)),
+                    ("Rc", Int(lane)),
+                    ("imm8", Int(0xf8)),
+                ],
+            )
+        };
+        let store_r = |slot_word: u32, name: &'static str| -> Result<Item, Refused> {
+            let word = asm(
+                "stl__sImmOffset",
+                &[
+                    ("Ra", Int(1)),
+                    ("Rb", Int(r)),
+                    ("Ra_offset", Int(4 * slot_word)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble STL for kept_rows".into()))?;
+            let word = read_announced("stl__sImmOffset", word & !REUSE, 0)?;
+            let mut item = Item::new(word, 0, "kept", true);
+            item.what_detail = Some(format!("kept: store {name}"));
+            item.late = true;
+            Ok(item)
+        };
+
+        let mut out: Vec<Item> = Vec::new();
+        let lane_word = asm(
+            "s2r_",
+            &[
+                ("Rd", Int(lane)),
+                ("SRa", Str("SR_LANEID")),
+                ("dst_wr_sb", Int(SEQUENCE)),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble S2R for lane".into()))?;
+        let mut lane_item = Item::new(lane_word, 0, "lane", true);
+        lane_item.then = Some(SEQUENCE);
+        out.push(lane_item);
+        if let Some(&lane_slot) = compact.kept_frame_slots.get("lane") {
+            let word = asm(
+                "stl__sImmOffset",
+                &[
+                    ("Ra", Int(1)),
+                    ("Rb", Int(lane)),
+                    ("Ra_offset", Int(4 * lane_slot)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble STL for lane".into()))?;
+            let word = read_announced("stl__sImmOffset", word & !REUSE, 0)?;
+            let mut item = Item::new(word, 0, "kept", true);
+            item.what_detail = Some("kept: store lane".into());
+            item.late = true;
+            out.push(item);
+        }
+
+        // Emit in ROW_KEPT order so kA2 immediately follows kA (and kB2 immediately follows kB)
+        // while `r` still holds kA / kB!
+        for &name in crate::pairing::ROW_KEPT {
+            let Some(&slot_w) = compact.kept_frame_slots.get(name) else {
+                continue;
+            };
+            if !plan_kept.contains(name) {
+                continue;
             }
+            let mut words: Vec<u128> = Vec::new();
+            match name {
+                "kA" => {
+                    for w in [
+                        left(r, lane, 2),
+                        masked(r, r, 8),
+                        right(t, lane, 1),
+                        masked(t, t, 4),
+                        both(r, r, t),
+                        right(t, lane, 3),
+                        masked(t, t, 2),
+                        both(r, r, t),
+                        with_low(r, r, 1),
+                    ] {
+                        words.push(r_(w)?);
+                    }
+                }
+                "kB" | "kBT" => {
+                    let mask = if name == "kB" { 7 } else { 3 };
+                    for w in [right(r, lane, 1), masked(r, r, 8), with_low(r, r, mask)] {
+                        words.push(r_(w)?);
+                    }
+                }
+                "kA2" | "kB2" => {
+                    // `r` already holds kA (or kB) from the immediately preceding iteration.
+                    words.push(r_(asm(
+                        "lop3_lut__RuIR_RIR",
+                        &[
+                            ("Pu", Int(7)),
+                            ("Pp", Int(7)),
+                            ("Pp_not", Int(1)),
+                            ("Rd", Int(r)),
+                            ("Ra", Int(r)),
+                            ("Sb", Int(16)),
+                            ("Rc", Int(255)),
+                            ("imm8", Int(0xfc)),
+                        ],
+                    ))?);
+                }
+                "cB" => {
+                    for w in [left(r, lane, 1), masked(r, r, 8)] {
+                        words.push(r_(w)?);
+                    }
+                }
+                "pi" => {
+                    for w in [
+                        right(r, lane, 1),
+                        masked(r, r, 0xb),
+                        left(t, lane, 1),
+                        masked(t, t, 16),
+                        both(r, r, t),
+                        left(t, lane, 2),
+                        masked(t, t, 4),
+                        both(r, r, t),
+                    ] {
+                        words.push(r_(w)?);
+                    }
+                }
+                "inv" => {
+                    for w in [
+                        left(r, lane, 1),
+                        masked(r, r, 0x16),
+                        right(t, lane, 1),
+                        masked(t, t, 8),
+                        both(r, r, t),
+                        right(t, lane, 2),
+                        masked(t, t, 1),
+                        both(r, r, t),
+                    ] {
+                        words.push(r_(w)?);
+                    }
+                }
+                _ => {}
+            }
+            for w in words {
+                out.push(Item::new(w, 0, "kept", true));
+            }
+            out.push(store_r(slot_w, name)?);
+        }
+        Ok(out)
+    }
+
+    /// Emit SESE region epilogue(s) at `exit` instruction `i` (before `i` executes):
+    /// store dirty promoted URs back to `R1` frame, then restore all parked 4-blocks via `LDL.128`.
+    pub(super) fn emit_region_epilogue(&self, i: usize) -> Result<Vec<Item>, Refused> {
+        use assemble::OpVal::{Int, Str};
+        let Some(compact) = self.compact else {
+            return Ok(Vec::new());
+        };
+        let Some(reg_ids) = compact.regions_by_exit.get(&i) else {
+            return Ok(Vec::new());
+        };
+        let borrow = self.borrow.as_ref().unwrap();
+        let depth = borrow.depth[i].ok_or_else(|| Refused("unknown R1 depth at region exit".into()))?;
+        let mut out: Vec<Item> = Vec::new();
+        for &rid in reg_ids {
+            let reg = &compact.regions[rid];
+            let mut seg: Vec<Item> = Vec::new();
+            // 1. Store dirty promoted URs back to their frame slots.
+            for &(slot_w, r, u) in &reg.ur_stores {
+                let off = (depth + 4 * slot_w as i32) as u32;
+                let w = assemble::assemble(
+                    "stl__sImmOffset",
+                    &[("Ra", Int(1)), ("Rb", Int(r)), ("Ra_offset", Int(off))],
+                )
+                .ok_or_else(|| Refused("cannot assemble STL for region UR writeback".into()))?;
+                let w = read_announced("stl__sImmOffset", w & !REUSE, i)?;
+                let mut item = Item::new(w, i, "mem: store", true);
+                item.what_detail = Some(format!("region: store UR{u}"));
+                seg.push(item);
+            }
+            if !reg.ur_stores.is_empty() {
+                seg.last_mut().unwrap().late = true;
+            }
+            // 2. Restore parked 4-aligned blocks via LDL.128.
+            for blk in &reg.parked {
+                let off = (depth + 4 * blk.slot_word as i32) as u32;
+                let w = assemble::assemble(
+                    "ldl__sImmOffset",
+                    &[
+                        ("sz", Str("128")),
+                        ("Rd", Int(blk.reg)),
+                        ("Ra", Int(1)),
+                        ("Ra_offset", Int(off)),
+                        ("dst_wr_sb", Int(ARRIVES)),
+                    ],
+                )
+                .ok_or_else(|| Refused("cannot assemble LDL.128 for region restore".into()))?;
+                let mut item = Item::new(w, i, "room: back", true);
+                item.what_detail = Some(format!("region: R{}..R{} back", blk.reg, blk.reg + 3));
+                seg.push(item);
+            }
+            if !reg.parked.is_empty() {
+                seg.last_mut().unwrap().then = Some(ARRIVES);
+            }
+            if let Some(first) = seg.first_mut() {
+                first.word |= 63u128 << WAIT;
+            }
+            out.extend(seg);
+        }
+        Ok(out)
+    }
+
+    /// Emit SESE region prologue at `entry` instruction `i` (before `i` executes):
+    /// save parked 4-blocks via `STL.128`, then load region `kept_rows` and live-in promoted URs.
+    /// Returns `(items, needs_wait_on_entry_first)` where the bool is true when `items` is empty
+    /// yet the region uses dead registers that still need a `WAIT(63)` drain at entry.
+    pub(super) fn emit_region_prologue(&self, i: usize) -> Result<(Vec<Item>, bool), Refused> {
+        use assemble::OpVal::{Int, Str};
+        let Some(compact) = self.compact else {
+            return Ok((Vec::new(), false));
+        };
+        let Some(&rid) = compact.regions_by_entry.get(&i) else {
+            return Ok((Vec::new(), false));
+        };
+        let reg = &compact.regions[rid];
+        let borrow = self.borrow.as_ref().unwrap();
+        let depth = borrow.depth[i].ok_or_else(|| Refused("unknown R1 depth at region entry".into()))?;
+        let mut out: Vec<Item> = Vec::new();
+        // 1. Save parked 4-aligned blocks via STL.128.
+        for blk in &reg.parked {
+            let off = (depth + 4 * blk.slot_word as i32) as u32;
+            let w = assemble::assemble(
+                "stl__sImmOffset",
+                &[
+                    ("sz", Str("128")),
+                    ("Ra", Int(1)),
+                    ("Rb", Int(blk.reg)),
+                    ("Ra_offset", Int(off)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble STL.128 for region park".into()))?;
+            let w = read_announced("stl__sImmOffset", w & !REUSE, i)?;
+            let mut item = Item::new(w, i, "room: away", true);
+            item.what_detail = Some(format!("region: R{}..R{} away", blk.reg, blk.reg + 3));
+            out.push(item);
+        }
+        if !reg.parked.is_empty() {
+            out.last_mut().unwrap().late = true;
+        }
+        // 2. Load region `kept_rows` and live-in promoted URs from the R1 frame.
+        let loads_start = out.len();
+        for &(slot_w, r, name) in &reg.kept_loads {
+            let off = (depth + 4 * slot_w as i32) as u32;
+            let w = assemble::assemble(
+                "ldl__sImmOffset",
+                &[
+                    ("Rd", Int(r)),
+                    ("Ra", Int(1)),
+                    ("Ra_offset", Int(off)),
+                    ("dst_wr_sb", Int(ARRIVES)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble LDL for region kept_rows".into()))?;
+            let mut item = Item::new(w, i, "kept", true);
+            item.what_detail = Some(format!("region: load {name}"));
+            out.push(item);
+        }
+        for &(slot_w, r, u) in &reg.ur_loads {
+            let off = (depth + 4 * slot_w as i32) as u32;
+            let w = assemble::assemble(
+                "ldl__sImmOffset",
+                &[
+                    ("Rd", Int(r)),
+                    ("Ra", Int(1)),
+                    ("Ra_offset", Int(off)),
+                    ("dst_wr_sb", Int(ARRIVES)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble LDL for region UR load".into()))?;
+            let mut item = Item::new(w, i, "mem: load", true);
+            item.what_detail = Some(format!("region: load UR{u}"));
+            out.push(item);
+        }
+        if out.len() > loads_start {
+            out.last_mut().unwrap().then = Some(ARRIVES);
+        }
+        if let Some(first) = out.first_mut() {
+            first.word |= 63u128 << WAIT;
+            Ok((out, false))
         } else {
-            Ok(rows_at_rd + 2 * q + 4 * half)
+            Ok((out, reg.needs_entry_wait))
         }
     }
 
@@ -646,7 +1221,7 @@ impl Ctx<'_> {
         use assemble::OpVal::Int;
         let asm = assemble::assemble;
         let lane = self.lane()?;
-        let t = self.scratch()?;
+        let t = self.scratch_n(2)?;
         let q = self.q.ok_or_else(|| Refused("kept_for_rows without a plan".into()))?;
         let plan_kept = q.kept();
 
@@ -814,13 +1389,14 @@ impl Ctx<'_> {
             .ok_or_else(|| Refused("whole_rows for a non-load".into()))?;
         let role = load.role;
         let rd = load.rd;
+        let load_count = load.count;
         let also = load.also;
         let ra = d.op_or(OP_RA, 255);
         let offset = d.op_or(OP_RA_OFFSET, 0);
         let result = d.op_or(OP_DST_WR_SB, 7);
         let w = d.word;
 
-        if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_SZ, 0) != 0 || d.op_or(OP_NUM, 0) != 2 {
+        if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_SZ, 0) != 0 || !matches!(d.op_or(OP_NUM, 0), 1 | 2) {
             return Err(Refused(format!("this form of LDSM for whole rows at 0x{:x}", 16 * i)));
         }
 
@@ -831,7 +1407,21 @@ impl Ctx<'_> {
             None
         };
 
-        let s = self.scratch()?;
+        let q_count = if load_count == 2 { 1u32 } else { 2 };
+        let scratch_need = match role {
+            crate::pairing::LoadRole::A | crate::pairing::LoadRole::B => 2,
+            crate::pairing::LoadRole::BT => {
+                if load_count == 2 {
+                    if uniform.is_some() { 4 } else { 2 }
+                } else if uniform.is_some() {
+                    6
+                } else {
+                    4
+                }
+            }
+        };
+        let s = self.scratch_n(scratch_need)?;
+        self.holds_a = None;
         // The scoreboard for shuffles and loads: not the one the products use.
         let board = if result == ARRIVES { SEQUENCE } else { ARRIVES };
         let mut new: Vec<Item> = Vec::new();
@@ -851,20 +1441,19 @@ impl Ctx<'_> {
         }
         let rows = match role {
             crate::pairing::LoadRole::A | crate::pairing::LoadRole::B => {
-                let (k0, k1) = if role == crate::pairing::LoadRole::A {
-                    (
-                        *self.kept_rows.get("kA").ok_or_else(|| Refused("missing kA".into()))?,
-                        *self.kept_rows.get("kA2").ok_or_else(|| Refused("missing kA2".into()))?,
-                    )
+                let (k0_name, k1_name) = if role == crate::pairing::LoadRole::A {
+                    ("kA", "kA2")
                 } else {
-                    (
-                        *self.kept_rows.get("kB").ok_or_else(|| Refused("missing kB".into()))?,
-                        *self.kept_rows.get("kB2").ok_or_else(|| Refused("missing kB2".into()))?,
-                    )
+                    ("kB", "kB2")
                 };
-                let keys = [k0, k1];
+                let k0 = self.kept_row(k0_name)?;
+                let mut keys = vec![k0];
+                if q_count == 2 {
+                    let k1 = self.kept_row(k1_name)?;
+                    keys.push(k1);
+                }
                 let mut rows = Vec::new();
-                for q_idx in 0..2u32 {
+                for q_idx in 0..q_count {
                     rows.push(Row {
                         at: s + q_idx,
                         key: keys[q_idx as usize],
@@ -875,9 +1464,9 @@ impl Ctx<'_> {
                 rows
             }
             crate::pairing::LoadRole::BT => {
-                let kbt = *self.kept_rows.get("kBT").ok_or_else(|| Refused("missing kBT".into()))?;
+                let kbt = self.kept_row("kBT")?;
                 let mut rows = Vec::new();
-                for q_idx in 0..2u32 {
+                for q_idx in 0..q_count {
                     for half in 0..2u32 {
                         rows.push(Row {
                             at: s + 2 * q_idx + half,
@@ -891,8 +1480,9 @@ impl Ctx<'_> {
             }
         };
 
-        // Lane indices: for rows with further>0, compute key+further into spare registers.
-        let mut spare = s + 4;
+        // Lane indices: for rows with further>0, compute key+further directly into row.at
+        // (SHFL reads Rb before writing Rd, matching translate_matrix_load), keeping BT
+        // scratch compact (2/4 regs for x2, 4/6 regs for x4).
         let mut lanes: Vec<u32> = Vec::new();
         for row in &rows {
             if row.further != 0 {
@@ -900,7 +1490,7 @@ impl Ctx<'_> {
                     asm(
                         "iadd3_imm__RsIR_RIR",
                         &[
-                            ("Rd", Int(spare)),
+                            ("Rd", Int(row.at)),
                             ("Ra", Int(row.key)),
                             ("Sb", Int(row.further)),
                             ("Rc", Int(255)),
@@ -910,8 +1500,7 @@ impl Ctx<'_> {
                     "whole row: lane",
                     false,
                 );
-                lanes.push(spare);
-                spare += 1;
+                lanes.push(row.at);
             } else {
                 lanes.push(row.key);
             }
@@ -919,9 +1508,9 @@ impl Ctx<'_> {
 
         // For BT: compute the "more" value (cB, or uniform+cB).
         let more: Option<u32> = if role == crate::pairing::LoadRole::BT {
-            let cb = *self.kept_rows.get("cB").ok_or_else(|| Refused("missing cB".into()))?;
+            let cb = self.kept_row("cB")?;
             if let Some(uniform_r) = uniform {
-                let m = s + 7;
+                let m = s + rows.len() as u32;
                 add(
                     asm(
                         "iadd3_noimm__RRR_RRR",
@@ -990,26 +1579,50 @@ impl Ctx<'_> {
         // The loads.
         let aligned = self.aligned_rows;
         for row in &rows {
-            for &(to, byte) in &row.words {
-                for k in 0..if aligned { 1u32 } else { 2 } {
-                    let sz = if aligned { "U.64" } else { "U.32" };
-                    let rd_load = to + k;
-                    let off = offset + byte + 4 * k;
-                    let sb = if result == 7 { SEQUENCE } else { result };
-                    let word = asm(
-                        "lds__sImmOffset",
-                        &[
-                            ("sz", Str(sz)),
-                            ("Rd", Int(rd_load)),
-                            ("Ra", Int(row.at)),
-                            ("Ra_offset", Int(off)),
-                            ("dst_wr_sb", Int(sb)),
-                            ("src_rel_sb", Int(board)),
-                        ],
-                    )
-                    .ok_or_else(|| Refused("cannot assemble LDS for whole rows".into()))?;
-                    add(word & !REUSE, "whole row", first);
-                    first = false;
+            let wide_row = aligned
+                && matches!(role, crate::pairing::LoadRole::A | crate::pairing::LoadRole::B)
+                && row.words.len() == 2
+                && row.words[0].0.is_multiple_of(4)
+                && row.words[1] == (row.words[0].0 + 2, 8);
+            if wide_row {
+                let to = row.words[0].0;
+                let sb = if result == 7 { SEQUENCE } else { result };
+                let word = asm(
+                    "lds__sImmOffset",
+                    &[
+                        ("sz", Str("U.128")),
+                        ("Rd", Int(to)),
+                        ("Ra", Int(row.at)),
+                        ("Ra_offset", Int(offset)),
+                        ("dst_wr_sb", Int(sb)),
+                        ("src_rel_sb", Int(board)),
+                    ],
+                )
+                .ok_or_else(|| Refused("cannot assemble LDS.U.128 for whole rows".into()))?;
+                add(word & !REUSE, "whole row", first);
+                first = false;
+            } else {
+                for &(to, byte) in &row.words {
+                    for k in 0..if aligned { 1u32 } else { 2 } {
+                        let sz = if aligned { "U.64" } else { "U.32" };
+                        let rd_load = to + k;
+                        let off = offset + byte + 4 * k;
+                        let sb = if result == 7 { SEQUENCE } else { result };
+                        let word = asm(
+                            "lds__sImmOffset",
+                            &[
+                                ("sz", Str(sz)),
+                                ("Rd", Int(rd_load)),
+                                ("Ra", Int(row.at)),
+                                ("Ra_offset", Int(off)),
+                                ("dst_wr_sb", Int(sb)),
+                                ("src_rel_sb", Int(board)),
+                            ],
+                        )
+                        .ok_or_else(|| Refused("cannot assemble LDS for whole rows".into()))?;
+                        add(word & !REUSE, "whole row", first);
+                        first = false;
+                    }
                 }
             }
         }
@@ -1092,22 +1705,37 @@ impl Ctx<'_> {
             let word = asm("hmma__884_f32", &ops).ok_or_else(|| Refused("cannot assemble HMMA for pair".into()))?;
             // The program's waits and the wait for the products before: on the first step only.
             let waits = if n == 0 { wait | (1u128 << (WAIT + SEQUENCE)) } else { 0 };
-            let mut item = Item::new(with_stall(word, 2, false) | waits, i, "half of a pair", true);
-            item.covered = n < 3;
+            let reuse = if n < 3 {
+                (if to[n as usize] != a { REUSE_A } else { 0 }) | (if to[n as usize] != b { REUSE_B } else { 0 })
+            } else {
+                0
+            };
+            let mut item = Item::new(with_no_yield(word, 2, reuse) | waits, i, "half of a pair", true);
+            item.covered = true;
             new.push(item);
         }
         // What follows an instruction is as late after it as in the original: the four steps
         // take eight cycles, and the last one more when the original's stall was longer than that.
         {
             let last = new.last_mut().unwrap();
-            last.word = with_stall(last.word, stall_of(w).saturating_sub(6).max(2), false);
+            let tail_stall = stall_of(w).saturating_sub(6).max(2);
+            last.word = if tail_stall <= 4 {
+                with_no_yield(last.word, tail_stall, 0)
+            } else {
+                with_stall(last.word & !(16u128 << USCHED), tail_stall, true)
+            };
         }
         Ok(new)
     }
 
     /// Accumulator registers shuffled to change state (before or after instruction i).
+    ///
+    /// Replaces the old global `NOP stall=15 | WAIT(63)` drain with targeted scoreboard wait
+    /// bits on the first `SHFL` (`SEQUENCE` for `from pairs`, and only scoreboards that actually
+    /// write the converted registers in `self.src` for `to pairs`). `schedule.rs` enforces the
+    /// Volta §7 8-cycle HMMA floor and fixed-latency RAW distances automatically.
     pub(super) fn converted(
-        &self,
+        &mut self,
         i: usize,
         plan: &std::collections::BTreeMap<usize, Vec<crate::pairing::Conversion>>,
     ) -> Result<Vec<Item>, Refused> {
@@ -1117,18 +1745,66 @@ impl Ctx<'_> {
             Some(cs) if !cs.is_empty() => cs,
             _ => return Ok(Vec::new()),
         };
-        let mut out = vec![Item::new(
-            with_stall(NOP, 15, false) | (63u128 << WAIT),
-            i,
-            "settled",
-            true,
-        )];
+        let mut init_wait: u128 = 0;
+        let mut need_pi = false;
+        let mut need_inv = false;
+        for &(r, to) in wanted {
+            if to == crate::pairing::State::T {
+                need_inv = true;
+                // `from pairs`: written by `half_of_pair` on scoreboard SEQUENCE.
+                init_wait |= 1u128 << (WAIT + SEQUENCE);
+            } else {
+                need_pi = true;
+                // `to pairs`: wait only on scoreboards that can write `r` in this function.
+                for d in self.src {
+                    if d.writes.contains(&(LETTER_R, r)) {
+                        let wb = ((d.word >> WRITE_BARRIER) & 7) as u32;
+                        if wb < 6 {
+                            init_wait |= 1u128 << (WAIT + wb);
+                        } else if matches!(d.name, "ldsm__sImmOffset" | "ldsm__URsIR") {
+                            init_wait |= 1u128 << (WAIT + SEQUENCE);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(wanted.len() + 2);
+        // Resolve `pi` and `inv` from permanent `kept_rows`, or load from R1 frame into `scratch`.
+        let mut pi_reg = self.kept_rows.get("pi").copied();
+        let mut inv_reg = self.kept_rows.get("inv").copied();
+        let load_pi = need_pi && pi_reg.is_none();
+        let load_inv = need_inv && inv_reg.is_none();
+        if load_pi || load_inv {
+            let s = self.scratch_n(2)?;
+            self.holds_a = None;
+            let mut loads = 0usize;
+            for (needed, name, dst, reg_out) in [
+                (load_pi, "pi", s, &mut pi_reg),
+                (load_inv, "inv", s + 1, &mut inv_reg),
+            ] {
+                if !needed {
+                    continue;
+                }
+                let slot_w = self
+                    .compact
+                    .and_then(|c| c.kept_frame_slots.get(name))
+                    .copied()
+                    .ok_or_else(|| Refused(format!("missing {name} for conversion")))?;
+                self.load_frame_word(slot_w, dst, i, format!("kept: load {name}"), &mut out)?;
+                *reg_out = Some(dst);
+                loads += 1;
+            }
+            if loads > 0 {
+                out.last_mut().unwrap().then = Some(ARRIVES);
+            }
+        }
         for (k, &(r, to)) in wanted.iter().enumerate() {
-            let key_name = if to == crate::pairing::State::Q { "pi" } else { "inv" };
-            let key = *self
-                .kept_rows
-                .get(key_name)
-                .ok_or_else(|| Refused("missing pi/inv for conversion".into()))?;
+            let key = if to == crate::pairing::State::Q {
+                pi_reg
+            } else {
+                inv_reg
+            }
+            .ok_or_else(|| Refused("missing pi/inv for conversion".into()))?;
             let word = asm(
                 "shfl__RRI",
                 &[
@@ -1142,7 +1818,9 @@ impl Ctx<'_> {
                 ],
             )
             .ok_or_else(|| Refused("cannot assemble SHFL for conversion".into()))?;
-            let wait_bits = if k > 0 && k % 8 == 0 {
+            let wait_bits = if k == 0 {
+                init_wait
+            } else if k % 8 == 0 {
                 1u128 << (WAIT + SEQUENCE)
             } else {
                 0
@@ -1202,6 +1880,8 @@ pub(super) struct Predicates {
     pub(super) restores: HashMap<usize, Vec<(u32, u32)>>,
     /// How many registers that needs to save predicates in.
     pub(super) save_slots: u32,
+    /// Every straight-line predicate save run `(i0, i1, k)` allocated in `stand_ins`.
+    pub(super) save_runs: Vec<(usize, usize, u32)>,
     /// The uniform predicates held in a register: for each instruction that names one,
     /// (uniform predicate, ordinary predicate, read back before, written after).
     pub(super) held: HashMap<usize, Vec<(u32, u32, bool, bool)>>,
@@ -1287,6 +1967,7 @@ pub(super) fn stand_ins(fd: &FuncData) -> Result<Predicates, Refused> {
         saves: HashMap::new(),
         restores: HashMap::new(),
         save_slots: 0,
+        save_runs: Vec::new(),
         held: HashMap::new(),
         held_lives: Vec::new(),
         lives: Vec::new(),
@@ -1455,7 +2136,16 @@ pub(super) fn stand_ins(fd: &FuncData) -> Result<Predicates, Refused> {
         s
     };
     for (i, d) in fd.src.iter().enumerate() {
-        if d.name.starts_with("imnmx__") {
+        let ampere_needs_pred = fd.ampere_ops.get(&i).is_some_and(|op| match op {
+            super::ampere::Operation::GlobalToSharedExt { ps, ps_not, .. } => {
+                let pg = d.op_or(OP_PG, 7);
+                let pg_not = d.op_or(OP_PG_AT_NOT, 0);
+                (pg != 7 || pg_not != 0) && (*ps != 7 || *ps_not != 0)
+            }
+            super::ampere::Operation::Redux { op, .. } => matches!(*op, 4 | 5),
+            _ => false,
+        });
+        if d.name.starts_with("imnmx__") || matches!(d.mnemonic, "I2IP" | "I2I") || ampere_needs_pred {
             // One that holds nothing alive after it, is not one of its own, and does not stand for
             // a uniform predicate alive there; or else one it does not touch, saved.
             let taken = (busy[i] as u32 & 0x7f) | taken_at[i];
@@ -1478,6 +2168,7 @@ pub(super) fn stand_ins(fd: &FuncData) -> Result<Predicates, Refused> {
         }
     }
     out.save_slots = runs.iter().map(|&(_, _, k)| k + 1).max().unwrap_or(0);
+    out.save_runs = runs;
     out.delayed = delayed;
     Ok(out)
 }
@@ -1502,7 +2193,7 @@ pub(super) fn entries(fd: &FuncData) -> Option<HashSet<usize>> {
             // Through a register: where its table says, or anywhere.
             let table = fd.tables.iter().find(|(branch, _)| *branch == 16 * i as u64);
             match table {
-                Some((_, places)) if d.name == "brx_" => {
+                Some((_, places)) if matches!(d.name, "brx_" | "brxu_") => {
                     out.extend(places.iter().filter(|&&t| within(t as i64)).map(|&t| (t / 16) as usize))
                 }
                 _ => return None,

@@ -13,7 +13,8 @@
 //!   symbols and MASM reserved words work cleanly without collisions.
 //! - Compiles and links with MSVC (`ml64.exe`, `cl.exe`, `link.exe`).
 
-use std::collections::BTreeSet;
+use crate::bf16;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -295,6 +296,16 @@ void *vf_slots[VF_NSLOTS + 1];
 
 static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 static HMODULE g_real = NULL;
+static volatile LONG g_shutdown_reg = 0;
+
+#if VF_NICPT > 0
+void *vf_icpt[VF_NICPT + 1];
+extern const char *const vf_icpt_names[];
+extern const unsigned int vf_icpt_slots[];
+static INIT_ONCE g_rt_once = INIT_ONCE_STATIC_INIT;
+static HMODULE g_rt = NULL;
+static int g_rt_ok = 0;
+#endif
 
 typedef void (*vf_bypass_fn)(void);
 typedef void (*vf_on_shutdown_reg_fn)(void (*cb)(void));
@@ -311,6 +322,11 @@ static void vf_on_process_shutdown(void) {
     for (unsigned int i = 0; i < VF_NSLOTS; ++i) {
         InterlockedExchangePointer(&vf_slots[i], (void *)vf_shutdown_noop_stub);
     }
+#if VF_NICPT > 0
+    for (unsigned int j = 0; j < VF_NICPT; ++j) {
+        InterlockedExchangePointer(&vf_icpt[j], (void *)vf_shutdown_noop_stub);
+    }
+#endif
 }
 
 static HMODULE load_with_bypass(const wchar_t *path) {
@@ -324,6 +340,7 @@ static HMODULE load_with_bypass(const wchar_t *path) {
 }
 
 static void register_shutdown_guard(void) {
+    if (InterlockedCompareExchange(&g_shutdown_reg, 1, 0) != 0) return;
     HMODULE inj = GetModuleHandleW(L"vf_inject.dll");
     if (!inj) return;
     vf_on_shutdown_reg_fn reg = (vf_on_shutdown_reg_fn)GetProcAddress(inj, "vf_inject_on_shutdown");
@@ -372,6 +389,80 @@ void *vf_fwd_resolve(unsigned int idx) {
     InterlockedExchangePointer(&vf_slots[idx], (void *)p);
     return (void *)p;
 }
+
+#if VF_NICPT > 0
+static int env_switch_on(const wchar_t *name) {
+    wchar_t buf[32];
+    DWORD n = GetEnvironmentVariableW(name, buf, 32);
+    return n > 0 && n < 32 && !(n == 1 && buf[0] == L'0');
+}
+
+static int env_eq_w(const wchar_t *name, const wchar_t *val) {
+    wchar_t buf[32];
+    DWORD n = GetEnvironmentVariableW(name, buf, 32);
+    return n > 0 && n < 32 && wcscmp(buf, val) == 0;
+}
+
+static BOOL CALLBACK init_bf16_runtime(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    int is_safe = env_eq_w(L"VF_SAFE", L"1");
+    int fp8_on = !is_safe && !env_eq_w(L"VF_CUBLAS_FP8", L"0");
+    if (!env_switch_on(L"VF_CUBLAS_BF16_TC") && !env_switch_on(L"VF_CUBLAS_BF16_TC_FAST") &&
+        !env_switch_on(L"VF_CUBLAS_BF16_SKINNY") &&
+        !env_switch_on(L"VF_CUBLAS_INT8_TC") && !env_switch_on(L"VF_CUBLAS_INT8_TC_FAST") &&
+        !env_switch_on(L"VF_CUBLAS_FP16_ACC") && !fp8_on) {
+        return TRUE;
+    }
+    HMODULE self = NULL;
+    wchar_t path[4096];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(void *)init_bf16_runtime, &self) ||
+        !self) {
+        return TRUE;
+    }
+    DWORD n = GetModuleFileNameW(self, path, 4096);
+    if (n == 0 || n >= 4096) return TRUE;
+    wchar_t *slash = wcsrchr(path, L'\\');
+    wchar_t *fslash = wcsrchr(path, L'/');
+    if (fslash && (!slash || fslash > slash)) slash = fslash;
+    if (!slash) return TRUE;
+    slash[1] = L'\0';
+    if ((size_t)(slash - path) + 32 >= 4096) return TRUE;
+    wcscat_s(path, 4096, L"vf_cublas_bf16.dll");
+    HMODULE h = load_with_bypass(path);
+    if (!h) {
+        fprintf(stderr, "[volta-forever] %s: cannot load sibling vf_cublas_bf16.dll (error %lu); forwarding to %s\n",
+                VF_LIB, (unsigned long)GetLastError(), VF_TARGET);
+        return TRUE;
+    }
+    typedef int (*init_fn_t)(void);
+    init_fn_t init_fn = (init_fn_t)GetProcAddress(h, "vf_bf16_init");
+    if (init_fn && init_fn()) {
+        g_rt = h;
+        g_rt_ok = 1;
+        register_shutdown_guard();
+    }
+    return TRUE;
+}
+
+void *vf_icpt_resolve(unsigned int j) {
+    InitOnceExecuteOnce(&g_rt_once, init_bf16_runtime, NULL, NULL);
+    void *p = NULL;
+    if (g_rt_ok && j < VF_NICPT) {
+        p = (void *)GetProcAddress(g_rt, vf_icpt_names[j]);
+    }
+    if (!p && j < VF_NICPT) {
+        p = vf_fwd_resolve(vf_icpt_slots[j]);
+    }
+    if (!p) {
+        p = (void *)vf_not_supported_stub;
+    }
+    if (j < VF_NICPT) {
+        InterlockedExchangePointer(&vf_icpt[j], p);
+    }
+    return p;
+}
+#endif
 
 void vf_unsupported(volatile LONG *said, const char *name) {
     if (InterlockedCompareExchange(said, 1, 0) == 0) {
@@ -456,6 +547,24 @@ fn build_one(
         }
     }
 
+    // Check if this library has bf16tc / int8tc inline intercept slots (cublas, cublasLt).
+    let mut icpt_of: BTreeMap<usize, usize> = BTreeMap::new(); // forward_slot_idx -> icpt_idx
+    let mut icpt_names: Vec<String> = Vec::new();
+    let mut icpt_slots: Vec<usize> = Vec::new();
+    if let Some(variant) = bf16::variant_of(spec.key) {
+        for &icpt_export in variant.intercepts {
+            if let Some(slot_idx) = forwards
+                .iter()
+                .position(|(exp, tgt)| exp == icpt_export && tgt == icpt_export)
+            {
+                let j = icpt_names.len();
+                icpt_of.insert(slot_idx, j);
+                icpt_names.push(bf16::runtime_symbol(icpt_export));
+                icpt_slots.push(slot_idx);
+            }
+        }
+    }
+
     let work = gen_root.join(spec.key);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
@@ -464,8 +573,12 @@ fn build_one(
     let mut asm = String::new();
     asm.push_str("; Generated by vf-fwdgen win\n");
     asm.push_str("EXTERN vf_fwd_resolve:PROC\n");
-    asm.push_str("EXTERN vf_slots:QWORD\n\n");
-    asm.push_str(".code\n\n");
+    asm.push_str("EXTERN vf_slots:QWORD\n");
+    if !icpt_names.is_empty() {
+        asm.push_str("EXTERN vf_icpt_resolve:PROC\n");
+        asm.push_str("EXTERN vf_icpt:QWORD\n");
+    }
+    asm.push_str("\n.code\n\n");
     asm.push_str(
         "vf_fwd_slow PROC FRAME\n\
          \tsub rsp, 152\n\
@@ -495,23 +608,72 @@ fn build_one(
          \tjmp rax\n\
          vf_fwd_slow ENDP\n\n",
     );
+    if !icpt_names.is_empty() {
+        asm.push_str(
+            "vf_icpt_slow PROC FRAME\n\
+             \tsub rsp, 152\n\
+             \t.allocstack 152\n\
+             \t.endprolog\n\
+             \tmov qword ptr [rsp + 32], rcx\n\
+             \tmov qword ptr [rsp + 40], rdx\n\
+             \tmov qword ptr [rsp + 48], r8\n\
+             \tmov qword ptr [rsp + 56], r9\n\
+             \tmov qword ptr [rsp + 64], r10\n\
+             \tmovaps xmmword ptr [rsp + 80], xmm0\n\
+             \tmovaps xmmword ptr [rsp + 96], xmm1\n\
+             \tmovaps xmmword ptr [rsp + 112], xmm2\n\
+             \tmovaps xmmword ptr [rsp + 128], xmm3\n\
+             \tmov ecx, r11d\n\
+             \tcall vf_icpt_resolve\n\
+             \tmov rcx, qword ptr [rsp + 32]\n\
+             \tmov rdx, qword ptr [rsp + 40]\n\
+             \tmov r8, qword ptr [rsp + 48]\n\
+             \tmov r9, qword ptr [rsp + 56]\n\
+             \tmov r10, qword ptr [rsp + 64]\n\
+             \tmovaps xmm0, xmmword ptr [rsp + 80]\n\
+             \tmovaps xmm1, xmmword ptr [rsp + 96]\n\
+             \tmovaps xmm2, xmmword ptr [rsp + 112]\n\
+             \tmovaps xmm3, xmmword ptr [rsp + 128]\n\
+             \tadd rsp, 152\n\
+             \tjmp rax\n\
+             vf_icpt_slow ENDP\n\n",
+        );
+    }
 
     for i in 0..forwards.len() {
-        let off = 8 * i;
-        writeln!(
-            asm,
-            "PUBLIC vf_fn_{i}\n\
-             vf_fn_{i} PROC\n\
-             \tmov rax, qword ptr [vf_slots + {off}]\n\
-             \ttest rax, rax\n\
-             \tjz L_s_{i}\n\
-             \tjmp rax\n\
-             L_s_{i}:\n\
-             \tmov r11d, {i}\n\
-             \tjmp vf_fwd_slow\n\
-             vf_fn_{i} ENDP"
-        )
-        .unwrap();
+        if let Some(&j) = icpt_of.get(&i) {
+            let off = 8 * j;
+            writeln!(
+                asm,
+                "PUBLIC vf_fn_{i}\n\
+                 vf_fn_{i} PROC\n\
+                 \tmov rax, qword ptr [vf_icpt + {off}]\n\
+                 \ttest rax, rax\n\
+                 \tjz L_s_{i}\n\
+                 \tjmp rax\n\
+                 L_s_{i}:\n\
+                 \tmov r11d, {j}\n\
+                 \tjmp vf_icpt_slow\n\
+                 vf_fn_{i} ENDP"
+            )
+            .unwrap();
+        } else {
+            let off = 8 * i;
+            writeln!(
+                asm,
+                "PUBLIC vf_fn_{i}\n\
+                 vf_fn_{i} PROC\n\
+                 \tmov rax, qword ptr [vf_slots + {off}]\n\
+                 \ttest rax, rax\n\
+                 \tjz L_s_{i}\n\
+                 \tjmp rax\n\
+                 L_s_{i}:\n\
+                 \tmov r11d, {i}\n\
+                 \tjmp vf_fwd_slow\n\
+                 vf_fn_{i} ENDP"
+            )
+            .unwrap();
+        }
     }
     asm.push_str("\nEND\n");
     std::fs::write(work.join("fwd.asm"), &asm).map_err(|e| e.to_string())?;
@@ -524,6 +686,7 @@ fn build_one(
     writeln!(c, "#define VF_TARGET_W L{}", c_escape(spec.old_name)).unwrap();
     writeln!(c, "#define VF_ENV_W L{}", c_escape(&env_name)).unwrap();
     writeln!(c, "#define VF_NSLOTS {}", forwards.len()).unwrap();
+    writeln!(c, "#define VF_NICPT {}", icpt_names.len()).unwrap();
     writeln!(c, "#define VF_STATUS_NS {}", spec.not_supported).unwrap();
     c.push_str(RUNTIME_WIN_C);
     c.push_str("\nconst char *const vf_targets[VF_NSLOTS + 1] = {\n");
@@ -531,6 +694,17 @@ fn build_one(
         writeln!(c, "    {},", c_escape(target)).unwrap();
     }
     c.push_str("    NULL\n};\n");
+    if !icpt_names.is_empty() {
+        c.push_str("const char *const vf_icpt_names[VF_NICPT + 1] = {\n");
+        for name in &icpt_names {
+            writeln!(c, "    {},", c_escape(name)).unwrap();
+        }
+        c.push_str("    NULL\n};\nconst unsigned int vf_icpt_slots[VF_NICPT + 1] = {\n");
+        for &slot in &icpt_slots {
+            writeln!(c, "    {slot},").unwrap();
+        }
+        c.push_str("    0\n};\n");
+    }
     for (j, name) in stubs.iter().enumerate() {
         writeln!(
             c,
@@ -613,6 +787,147 @@ fn build_one(
     Ok((forwards.len(), stubs.len()))
 }
 
+/// Emit a minimal x86_64 COFF `.obj` holding `data` verbatim in a 64-byte-aligned `.rdata`
+/// section under external symbol `sym_name`. Because the bytes sit verbatim in `.rdata`,
+/// `vf-proxy`'s PE scanner (`callers.rs`) discovers `vf_fatbin::MAGIC` and classifies the DLL
+/// as `Caller::Native` (compute capability 7.0).
+fn write_fatbin_coff_obj(path: &Path, sym_name: &str, data: &[u8]) -> Result<(), String> {
+    let mut obj = Vec::with_capacity(60 + data.len() + 64);
+    let sym_table_off = (20 + 40 + data.len()) as u32;
+    // COFF File Header (20 bytes)
+    obj.extend_from_slice(&0x8664u16.to_le_bytes()); // Machine: AMD64
+    obj.extend_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+    obj.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    obj.extend_from_slice(&sym_table_off.to_le_bytes()); // PointerToSymbolTable
+    obj.extend_from_slice(&1u32.to_le_bytes()); // NumberOfSymbols
+    obj.extend_from_slice(&0u16.to_le_bytes()); // SizeOfOptionalHeader
+    obj.extend_from_slice(&0u16.to_le_bytes()); // Characteristics
+    // Section Header: .rdata (40 bytes)
+    obj.extend_from_slice(b".rdata\0\0");
+    obj.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
+    obj.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
+    obj.extend_from_slice(&(data.len() as u32).to_le_bytes()); // SizeOfRawData
+    obj.extend_from_slice(&60u32.to_le_bytes()); // PointerToRawData
+    obj.extend_from_slice(&0u32.to_le_bytes()); // PointerToRelocations
+    obj.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
+    obj.extend_from_slice(&0u16.to_le_bytes()); // NumberOfRelocations
+    obj.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
+    // IMAGE_SCN_CNT_INITIALIZED_DATA (0x40) | IMAGE_SCN_MEM_READ (0x40000000) | IMAGE_SCN_ALIGN_64BYTES (0x00700000)
+    obj.extend_from_slice(&0x4070_0040u32.to_le_bytes());
+    // Raw section data
+    obj.extend_from_slice(data);
+    // Symbol Table (18 bytes) - external symbol at offset 0 of section 1
+    obj.extend_from_slice(&0u32.to_le_bytes()); // Zeroes -> long name in string table
+    obj.extend_from_slice(&4u32.to_le_bytes()); // Offset in string table (right after 4-byte size)
+    obj.extend_from_slice(&0u32.to_le_bytes()); // Value
+    obj.extend_from_slice(&1i16.to_le_bytes()); // SectionNumber (1-based)
+    obj.extend_from_slice(&0u16.to_le_bytes()); // Type
+    obj.push(2u8); // StorageClass: IMAGE_SYM_CLASS_EXTERNAL
+    obj.push(0u8); // NumberOfAuxSymbols
+    // String Table
+    let str_len = (4 + sym_name.len() + 1) as u32;
+    obj.extend_from_slice(&str_len.to_le_bytes());
+    obj.extend_from_slice(sym_name.as_bytes());
+    obj.push(0u8);
+    std::fs::write(path, &obj).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn build_bf16_runtime_win(out_dir: &Path, gen_root: &Path, msvc: &MsvcEnv) -> Result<PathBuf, String> {
+    let problems = bf16::check_kernels();
+    if !problems.is_empty() {
+        return Err(format!("bf16 kernels check failed: {}", problems.join("; ")));
+    }
+    let work = gen_root.join("bf16tc-runtime");
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    std::fs::write(work.join("runtime.c"), bf16::RT_C).map_err(|e| e.to_string())?;
+    std::fs::write(work.join("decls.h"), bf16::RT_DECLS).map_err(|e| e.to_string())?;
+    std::fs::write(work.join("abi.h"), bf16::RT_ABI).map_err(|e| e.to_string())?;
+
+    let obj_fatbin = work.join("kernels_fatbin.obj");
+    write_fatbin_coff_obj(&obj_fatbin, "vf_bf16_fatbin", bf16::FATBIN)?;
+
+    let mut def = String::from("LIBRARY vf_cublas_bf16.dll\nEXPORTS\n    vf_bf16_init\n");
+    for v in bf16::VARIANTS {
+        for &name in v.intercepts {
+            writeln!(def, "    {}", bf16::runtime_symbol(name)).unwrap();
+        }
+    }
+    let def_path = work.join("vf_cublas_bf16.def");
+    std::fs::write(&def_path, &def).map_err(|e| e.to_string())?;
+
+    let obj_rt = work.join("runtime.obj");
+    let src_rt = work.join("runtime.c");
+    let out_dll = out_dir.join("vf_cublas_bf16.dll");
+
+    let run_tool = |exe: &str, args: &[String]| -> Result<(), String> {
+        let out = Command::new(msvc.bin_dir.join(exe))
+            .args(args)
+            .env("INCLUDE", &msvc.include)
+            .env("LIB", &msvc.lib)
+            .output()
+            .map_err(|e| format!("{exe}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{exe} failed for vf_cublas_bf16.dll:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    };
+
+    run_tool(
+        "cl.exe",
+        &[
+            "/nologo".into(),
+            "/O2".into(),
+            "/MT".into(),
+            "/W3".into(),
+            "/std:c11".into(),
+            "/D_CRT_SECURE_NO_WARNINGS".into(),
+            "/wd4200".into(),
+            "/c".into(),
+            format!("/I{}", work.display()),
+            format!("/Fo{}", obj_rt.display()),
+            src_rt.display().to_string(),
+        ],
+    )?;
+    run_tool(
+        "link.exe",
+        &[
+            "/nologo".into(),
+            "/DLL".into(),
+            format!("/DEF:{}", def_path.display()),
+            format!("/OUT:{}", out_dll.display()),
+            obj_rt.display().to_string(),
+            obj_fatbin.display().to_string(),
+            "kernel32.lib".into(),
+        ],
+    )?;
+
+    // Self-verify exports and embedded sm_70 fatbin bytes.
+    let exports = parse_pe_exports(&out_dll)?;
+    let exp_set: BTreeSet<String> = exports.into_iter().collect();
+    let mut want: BTreeSet<String> = BTreeSet::new();
+    want.insert("vf_bf16_init".into());
+    for v in bf16::VARIANTS {
+        for &n in v.intercepts {
+            want.insert(bf16::runtime_symbol(n));
+        }
+    }
+    if exp_set != want {
+        return Err(format!(
+            "vf_cublas_bf16.dll exports mismatch: got {:?}, want {:?}",
+            exp_set, want
+        ));
+    }
+    let dll_bytes = std::fs::read(&out_dll).map_err(|e| e.to_string())?;
+    if !dll_bytes.windows(bf16::FATBIN.len()).any(|w| w == bf16::FATBIN) {
+        return Err("vf_cublas_bf16.dll is missing embedded sm_70 kernels.fatbin".into());
+    }
+    Ok(out_dll)
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let (mut old, mut new, mut out, mut only) = (None, None, None, None);
     let mut it = args.iter();
@@ -646,13 +961,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let mut total_fwd = 0usize;
     let mut total_stub = 0usize;
+    let mut need_bf16_rt = false;
     for spec in selected {
+        if bf16::variant_of(spec.key).is_some() {
+            need_bf16_rt = true;
+        }
         let (nf, ns) = build_one(spec, &old, new.as_deref(), &out, &gen_root, &msvc)?;
         total_fwd += nf;
         total_stub += ns;
         println!(
             "built {:<26} ({nf} forwards, {ns} stubs) -> {}",
             spec.new_name, spec.old_name
+        );
+    }
+    if need_bf16_rt {
+        let rt = build_bf16_runtime_win(&out, &gen_root, &msvc)?;
+        let n_exports = 1 + bf16::VARIANTS.iter().map(|v| v.intercepts.len()).sum::<usize>();
+        println!(
+            "built {:<26} ({n_exports} exports, embedded sm_70 fatbin {} B)",
+            rt.file_name().unwrap().to_string_lossy(),
+            bf16::FATBIN.len()
         );
     }
     println!(

@@ -40,16 +40,66 @@ pub(super) enum Form {
     /// For the products of a pair: the column of B a lane gives, from x's B register where `h` is
     /// clear and from y's where it is set (sources: x's register, y's register; 4 registers).
     QCols,
+    /// For the products of a pair with transposed B: row k of cols 0..3 / 4..7 from x's B register
+    /// where `h` is clear and y's where `h` is set (4 registers: k 0..3 then k 4..7).
+    QTransCols,
+    /// A 32-bit register permuted from Turing's layout into the pair arrangement (`pi(lane)`),
+    /// for in-place Q-layout elementwise ALU updates on paired accumulators (1 register).
+    QForward,
     /// The four `e4m3` bytes of a register as halves: bytes 0 and 1, then bytes 2 and 3 (2 registers).
     E4m3,
     /// The four `e5m2` bytes of a register, likewise.
     E5m2,
+    /// The four `s8` bytes of a register as halves: bytes 0 and 1, then bytes 2 and 3 (2 registers).
+    S8,
+    /// The four `u8` bytes of a register as halves: bytes 0 and 1, then bytes 2 and 3 (2 registers).
+    U8,
+    /// The eight `s4` nibbles of a register unpacked into two `s8x4` registers `[even, odd]`.
+    S4,
+    /// The eight `u4` nibbles of a register unpacked into two `u8x4` registers `[even, odd]`.
+    U4,
+    /// Packed 32-bit bytes of A gathered from Turing registers into Q-layout rows (4 u32 registers: k 0..15).
+    RegQRows,
+    /// Packed 32-bit bytes of B pair gathered from Turing registers into Q-layout cols (4 u32 registers: k 0..15).
+    RegQCols,
+    /// Decoded FP16x2 Q-layout rows for byte-matrix pairs (8 f16x2 registers: k 0..15).
+    QRowsByte(ByteElement),
+    /// Decoded FP16x2 Q-layout cols for byte-matrix pairs (8 f16x2 registers: k 0..15).
+    QColsByte(ByteElement),
     /// The two bf16 elements of a register as f32 (2 registers).
     Bf16,
     /// A scalar BF16 register holding the exact negative zero bit pattern.
     Bf16NegativeZero,
     /// A tf32 operand as a product takes it: without the 13 low bits of its mantissa (1 register).
     Tf32,
+}
+
+/// An 8-bit matrix operand type whose values all fit exactly in IEEE-754 binary16 (FP16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ByteElement {
+    S8,
+    U8,
+    E4m3,
+    E5m2,
+}
+
+impl ByteElement {
+    pub(super) fn from_fp8(kind: Fp8) -> Self {
+        match kind {
+            Fp8::E4m3 => ByteElement::E4m3,
+            Fp8::E5m2 => ByteElement::E5m2,
+        }
+    }
+
+    pub(super) fn from_dp4a_types(types: &str) -> (Self, Self) {
+        match types {
+            "s32.s32" => (ByteElement::S8, ByteElement::S8),
+            "s32.u32" => (ByteElement::S8, ByteElement::U8),
+            "u32.s32" => (ByteElement::U8, ByteElement::S8),
+            "u32.u32" => (ByteElement::U8, ByteElement::U8),
+            _ => unreachable!("unexpected dp4a types: {types}"),
+        }
+    }
 }
 
 /// The FP8 formats whose values a half holds exactly.

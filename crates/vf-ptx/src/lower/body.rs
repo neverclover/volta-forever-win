@@ -56,6 +56,8 @@ pub(super) struct Body<'a> {
     pub(super) partial_copies: u32,
     /// Atomic compare-and-swap loops so far (each has its label).
     pub(super) atomic_loops: u32,
+    /// Guarded BF16 Tensor Core fast/slow branch pairs so far.
+    pub(super) bf16_guards: u32,
     /// Something else used the scratch predicate `%vf_n`.
     pub(super) scratch_predicate: bool,
     /// Registers that hold all ones since an unguarded `mov` of the current basic block.
@@ -67,6 +69,14 @@ pub(super) struct Body<'a> {
     /// For the A operands that the plan has every product load: the register that holds the address
     /// of the thread's row since the `ldmatrix`.
     pub(super) row_at: HashMap<String, String>,
+    /// For the B operands of integer products that the plan has every product load: the two
+    /// registers holding the addresses of columns `2 * thread` and `2 * thread + 1` since `ldmatrix`.
+    pub(super) col_pair_at: HashMap<String, [String; 2]>,
+    /// Persistent `ldmatrix` start-address slots for multi-def integer operands, keyed by group.
+    pub(super) multi_start: HashMap<String, String>,
+    /// For deferred `ldmatrix` operand loads: canonical destination register ->
+    /// `(ldmatrix_item_index, shared_start_addr_reg, matrix_index)` within the current epoch.
+    pub(super) deferred_addr: HashMap<String, (usize, String, u32)>,
     pub(super) options: Options,
     pub(super) forward_bf16: bool,
     pub(super) counts: Counts,
@@ -152,6 +162,17 @@ impl<'a> Body<'a> {
         let row = self.shuffle(start, lane);
         known.push((lane, row.clone()));
         row
+    }
+
+    /// Persistent `ldmatrix` start-address slot for a group of multi-def integer operands,
+    /// shared across all defining `ldmatrix` sites and consuming integer `mma` sites.
+    pub(super) fn multi_start_slot(&mut self, group: &str) -> String {
+        if let Some(slot) = self.multi_start.get(group) {
+            return slot.clone();
+        }
+        let slot = self.fresh();
+        self.multi_start.insert(group.to_string(), slot.clone());
+        slot
     }
 
     /// Load the 16 bytes at each address into four registers: with one instruction each if every
@@ -251,6 +272,7 @@ impl<'a> Body<'a> {
         self.dependents.clear();
         self.all_ones.clear();
         self.zeros.clear();
+        self.deferred_addr.clear();
         self.shuffles = 0;
     }
 
@@ -397,6 +419,32 @@ impl<'a> Body<'a> {
             emit!(self, "mov.b32 {dst}, {};", pair[lane]);
             return Ok(());
         }
+        if let Some(alu) = self.plan.pairs.q_alu.get(&self.current_index).cloned() {
+            if !alu.sources.iter().any(|(_, permute)| *permute) {
+                return self.other(guarded, opcode, operands);
+            }
+            self.out.push_str(&self.text[self.copied..range.start]);
+            self.copied = range.end;
+            self.first_line = true;
+            let mut mapped: Vec<String> = Vec::with_capacity(alu.sources.len());
+            for &(src, permute) in &alu.sources {
+                if permute {
+                    if let Some(found) = self.recall(Form::QForward, &[src]) {
+                        mapped.push(found[0].clone());
+                    } else {
+                        let reg = self.shuffle(src, Lane::QForward);
+                        self.remember(Form::QForward, &[src], std::slice::from_ref(&reg));
+                        self.split();
+                        mapped.push(reg);
+                    }
+                } else {
+                    mapped.push(src.to_string());
+                }
+            }
+            emit!(self, "{opcode} {}, {};", alu.dst, mapped.join(", "));
+            self.written(alu.dst);
+            return Ok(());
+        }
         if is_plain(opcode) || three_input_bound {
             return self.plain(range, opcode, operands, followed);
         }
@@ -427,8 +475,14 @@ impl<'a> Body<'a> {
                 self.nothing(followed);
                 return Ok(());
             }
-            Some(Tensor::Copy { size, to, from, amount }) => {
-                self.copy(&guard, size, to, from, amount, followed)?;
+            Some(Tensor::Copy {
+                size,
+                cg,
+                to,
+                from,
+                amount,
+            }) => {
+                self.copy(&guard, size, cg, to, from, amount, followed)?;
                 self.counts.other += 1;
                 return Ok(());
             }
@@ -457,7 +511,7 @@ impl<'a> Body<'a> {
             return Ok(());
         }
         if self.plan.pairs.second.contains_key(&self.current_index) {
-            self.mma_pair();
+            self.mma_pair(followed);
             self.counts.tensor += 1;
             return Ok(());
         }
@@ -468,10 +522,11 @@ impl<'a> Body<'a> {
             }
             Some(Tensor::Product { half, d, a, b, c }) if half => self.mma_f16(&d, &a, &b, &c),
             Some(Tensor::Product { d, a, b, c, .. }) if self.plan.chain_products.contains(&self.current_index) => {
-                // Single-instruction chain form: one m8n8k4 per m16n8k8.
-                assert_eq!(a.len(), 2, "chain product must be a single m16n8k8");
-                assert_eq!(b.len(), 1, "chain product must have one B register");
-                self.mma_f32_chain(&d, &a, b[0], &c);
+                // Single-instruction chain form: one m8n8k4 per m16n8k8 (two per m16n8k16).
+                assert_eq!(a.len(), 2 * b.len(), "chain product must have two A registers per B register");
+                for (a_half, &b_reg) in a.chunks(2).zip(&b) {
+                    self.mma_f32_chain(&d, a_half, b_reg, &c);
+                }
             }
             Some(Tensor::Product { d, a, b, c, .. }) => self.mma_f32(&d, &a, &b, &c),
             Some(Tensor::Bytes {
@@ -490,6 +545,16 @@ impl<'a> Body<'a> {
                 b,
                 c,
             }) => self.mma_ampere_bytes(&types, satfinite, &d, &a, &b, &c)?,
+            Some(Tensor::Nibbles {
+                a_signed,
+                b_signed,
+                satfinite,
+                d,
+                a,
+                b,
+                c,
+            }) => self.mma_nibbles(a_signed, b_signed, satfinite, &d, &a, &b, &c),
+            Some(Tensor::Wmma { kind, d, a, b, c }) => self.wmma_mma(kind, &d, &a, &b, &c, followed)?,
             Some(Tensor::Fp8Product {
                 half,
                 a_type,
@@ -499,7 +564,7 @@ impl<'a> Body<'a> {
                 b,
                 c,
             }) => self.mma_fp8(half, a_type, b_type, &d, &a, &b, &c),
-            Some(Tensor::Sums { element, d, a, b, c }) => self.mma_sums(element, &d, &a, &b, &c),
+            Some(Tensor::Sums { element, d, a, b, c }) => self.mma_sums(element, &d, &a, &b, &c, followed),
             Some(Tensor::BlockScaled {
                 kind,
                 d,
@@ -532,6 +597,9 @@ impl<'a> Body<'a> {
                 base,
                 offset,
             }) => self.ldmatrix(opcode, transposed, shared, &r, base, offset, followed)?,
+            Some(Tensor::LoadM16B8 { shared, r, base, offset }) => {
+                self.ldmatrix_m16n16_trans_b8(opcode, shared, &r, base, offset)?;
+            }
             Some(Tensor::Store {
                 transposed,
                 src,

@@ -461,18 +461,92 @@ fn ptx_kernels(text: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Per-link refusal state: directly refused kernels plus an incremental cross-unit PTX call graph
+/// so a kernel in one `nvJitLinkAddData` unit calling a trapped helper in another unit is still
+/// named in the linked cubin's ELF note (`marked_cubin`).
+struct LinkMarks {
+    refused: Vec<vf_adapt::Refused>,
+    graph: Option<vf_ptx::deps::LinkedDependencies>,
+    check_external_traps: bool,
+}
+
+impl Default for LinkMarks {
+    fn default() -> Self {
+        Self {
+            refused: Vec::new(),
+            graph: Some(vf_ptx::deps::LinkedDependencies::default()),
+            check_external_traps: false,
+        }
+    }
+}
+
 /// The kernels that trap in the inputs of each link, by its handle: the cubin that the link makes
 /// names them (`marked_cubin`).
-static MARKS: LazyLock<Mutex<HashMap<usize, Vec<vf_adapt::Refused>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static MARKS: LazyLock<Mutex<HashMap<usize, LinkMarks>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn marks() -> std::sync::MutexGuard<'static, HashMap<usize, Vec<vf_adapt::Refused>>> {
+fn marks() -> std::sync::MutexGuard<'static, HashMap<usize, LinkMarks>> {
     MARKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// An input of the link `handle`, in which the kernels `refused` trap, was added.
 fn mark(handle: HandlePtr, refused: Vec<vf_adapt::Refused>) {
     if !refused.is_empty() {
-        marks().entry(handle as usize).or_default().extend(refused);
+        marks().entry(handle as usize).or_default().refused.extend(refused);
+    }
+}
+
+/// Feed a PTX or fatbin input (adapted or native) into the link's cross-unit dependency graph.
+fn mark_ptx(
+    handle: HandlePtr,
+    refused: Vec<vf_adapt::Refused>,
+    trapped: &[vf_adapt::Trapped],
+    image: &[u8],
+) {
+    let mut map = marks();
+    let entry = map.entry(handle as usize).or_default();
+    entry.check_external_traps |= trapped
+        .iter()
+        .any(|t| !refused.iter().any(|r| r.kernel == t.function));
+    entry.refused.extend(refused);
+    let Some(graph) = entry.graph.as_mut() else {
+        return;
+    };
+    if image.starts_with(&vf_fatbin::MAGIC.to_le_bytes()) {
+        let Ok(fat) = vf_fatbin::parse(image) else {
+            return;
+        };
+        let policy = jitlink_policy();
+        for fe in fat.entries.iter().filter(|e| policy.usable(e) && e.kind() == vf_fatbin::KIND_PTX) {
+            let Ok(text) = fe.payload() else {
+                entry.graph = None;
+                return;
+            };
+            let trimmed = &text[..text.len() - text.iter().rev().take_while(|&&b| b == 0).count()];
+            if !graph.add(trimmed, trapped) {
+                entry.graph = None;
+                return;
+            }
+        }
+    } else if !vf_fatbin::is_elf(image) {
+        let trimmed = &image[..image.len() - image.iter().rev().take_while(|&&b| b == 0).count()];
+        if vf_ptx::header(trimmed).is_some() && !graph.add(trimmed, trapped) {
+            entry.graph = None;
+        }
+    }
+}
+
+/// Resolve any cross-unit calls into trapped helpers when `nvJitLinkComplete` finishes.
+fn finalize_link_marks(handle: HandlePtr) {
+    let mut map = marks();
+    let Some(entry) = map.get_mut(&(handle as usize)) else {
+        return;
+    };
+    if entry.check_external_traps
+        && let Some(graph) = entry.graph.take()
+    {
+        entry.refused.extend(graph.refused());
+        entry.refused.sort_by(|a, b| a.kernel.cmp(&b.kernel));
+        entry.refused.dedup_by(|a, b| a.kernel == b.kernel);
     }
 }
 
@@ -481,7 +555,8 @@ fn mark(handle: HandlePtr, refused: Vec<vf_adapt::Refused>) {
 /// program asks for them, wherever the cubin is loaded. `Ok(None)`: there are none.
 fn marked_cubin(lib: &RealLib, handle: HandlePtr) -> Result<Option<Vec<u8>>, c_int> {
     let refused: Vec<vf_fatbin::RefusedKernel> = match marks().get(&(handle as usize)) {
-        Some(refused) => refused
+        Some(entry) if !entry.refused.is_empty() => entry
+            .refused
             .iter()
             .map(|r| vf_fatbin::RefusedKernel {
                 kernel: r.kernel.clone(),
@@ -489,7 +564,7 @@ fn marked_cubin(lib: &RealLib, handle: HandlePtr) -> Result<Option<Vec<u8>>, c_i
                 reason: r.reason.clone(),
             })
             .collect(),
-        None => return Ok(None),
+        _ => return Ok(None),
     };
     let mut size = 0usize;
     let result = unsafe { (lib.get_linked_cubin_size)(handle, &mut size) };
@@ -573,9 +648,9 @@ fn refuses_compilation(
 }
 
 /// Adapt PTX data using the jitlink policy (ptx_max 8.8, sm 70).
-/// Returns Ok(adapted_bytes, the kernels that trap in them) on success, Err(error_code) if the PTX
-/// cannot be used on sm_70.
-fn adapt_ptx_data(data: &[u8]) -> Result<(Vec<u8>, Vec<vf_adapt::Refused>), c_int> {
+/// Returns Ok(adapted_bytes, refused kernels, trapped functions) on success, Err(error_code) if
+/// the PTX cannot be used on sm_70.
+fn adapt_ptx_data(data: &[u8]) -> Result<(Vec<u8>, Vec<vf_adapt::Refused>, Vec<vf_adapt::Trapped>), c_int> {
     dump_input(data);
     let policy = jitlink_policy();
     let adapted = policy.adapt_ptx(data);
@@ -600,7 +675,7 @@ fn adapt_ptx_data(data: &[u8]) -> Result<(Vec<u8>, Vec<vf_adapt::Refused>), c_in
         vf_adapt::Outcome::Native => {
             log::info(format_args!("PTX already native for sm_70"));
             // Native PTX still needs null-termination for 12.9.2.
-            return Ok((ensure_null_terminated(data.to_vec()), Vec::new()));
+            return Ok((ensure_null_terminated(data.to_vec()), Vec::new(), Vec::new()));
         }
         vf_adapt::Outcome::NeedsTranslation { lowest_sm } => {
             log::error(format_args!(
@@ -615,13 +690,13 @@ fn adapt_ptx_data(data: &[u8]) -> Result<(Vec<u8>, Vec<vf_adapt::Refused>), c_in
             return Err(NVJITLINK_ERROR_INVALID_INPUT);
         }
     }
-    let refused = match adapted.outcome {
-        vf_adapt::Outcome::Retargeted { refused, .. } => refused,
-        _ => Vec::new(),
+    let (refused, trapped) = match adapted.outcome {
+        vf_adapt::Outcome::Retargeted { refused, trapped, .. } => (refused, trapped),
+        _ => (Vec::new(), Vec::new()),
     };
     match adapted.image {
-        Some(img) => Ok((ensure_null_terminated(img), refused)),
-        None => Ok((ensure_null_terminated(data.to_vec()), refused)),
+        Some(img) => Ok((ensure_null_terminated(img), refused, trapped)),
+        None => Ok((ensure_null_terminated(data.to_vec()), refused, trapped)),
     }
 }
 
@@ -649,9 +724,9 @@ fn fatbin_kernels(image: &[u8], kind: u16, sm: u32) -> Vec<String> {
     kernels
 }
 
-/// Try to adapt a fat binary for sm_70: the image to link in its place, if there is one, and the
-/// kernels that trap in what the linker takes of it.
-fn check_fatbin_data(data: &[u8]) -> Result<(Option<Vec<u8>>, Vec<vf_adapt::Refused>), c_int> {
+/// Try to adapt a fat binary for sm_70: the image to link in its place, if there is one, the
+/// kernels that trap, and any trapped PTX functions for cross-unit propagation.
+fn check_fatbin_data(data: &[u8]) -> Result<(Option<Vec<u8>>, Vec<vf_adapt::Refused>, Vec<vf_adapt::Trapped>), c_int> {
     let policy = jitlink_policy();
     if let Ok(fat) = vf_fatbin::parse(data) {
         match policy.adapt_fatbin(&fat) {
@@ -715,24 +790,23 @@ fn check_fatbin_data(data: &[u8]) -> Result<(Option<Vec<u8>>, Vec<vf_adapt::Refu
                             .filter_map(|entry| entry.payload().ok())
                             .flat_map(|cubin| marked_kernels(&cubin))
                             .collect();
-                        return Ok((None, refused));
+                        return Ok((None, refused, Vec::new()));
                     }
                     vf_adapt::Outcome::Unknown => {}
                 }
-                let refused = match adapted.outcome {
-                    vf_adapt::Outcome::Retargeted { refused, .. } | vf_adapt::Outcome::Translated { refused, .. } => {
-                        refused
-                    }
-                    _ => Vec::new(),
+                let (refused, trapped) = match adapted.outcome {
+                    vf_adapt::Outcome::Retargeted { refused, trapped, .. } => (refused, trapped),
+                    vf_adapt::Outcome::Translated { refused, .. } => (refused, Vec::new()),
+                    _ => (Vec::new(), Vec::new()),
                 };
-                return Ok((adapted.image, refused));
+                return Ok((adapted.image, refused, trapped));
             }
             Err(e) => {
                 log::warn(format_args!("fatbin parse error during adapt: {e:?}"));
             }
         }
     }
-    Ok((None, Vec::new()))
+    Ok((None, Vec::new(), Vec::new()))
 }
 
 /// The kernels that the note of a cubin made by a link through this library names
@@ -848,22 +922,26 @@ fn do_add_data(handle: HandlePtr, input_type: c_int, data: *const c_void, size: 
     // Safety: data points to `size` bytes.
     let raw = unsafe { std::slice::from_raw_parts(data as *const u8, size) };
 
-    // Add what was made of the input, and note its kernels that trap for the cubin of the link.
-    let added = |input_type: c_int, image: Option<&[u8]>, refused: Vec<vf_adapt::Refused>| {
+    // Add what was made of the input, and note its kernels/helpers that trap for the cubin of the link.
+    let added = |input_type: c_int,
+                 image: Option<&[u8]>,
+                 refused: Vec<vf_adapt::Refused>,
+                 trapped: Vec<vf_adapt::Trapped>| {
+        let bytes = image.unwrap_or(raw);
         let (data, size) = image.map_or((data, size), |image| (image.as_ptr().cast(), image.len()));
         let result = unsafe { (lib.add_data)(handle, input_type, data, size, name) };
         if result == NVJITLINK_SUCCESS {
-            mark(handle, refused);
+            mark_ptx(handle, refused, &trapped, bytes);
         }
         result
     };
     match input_type {
         NVJITLINK_INPUT_PTX => match adapt_ptx_data(raw) {
-            Ok((adapted, refused)) => added(input_type, Some(&adapted), refused),
+            Ok((adapted, refused, trapped)) => added(input_type, Some(&adapted), refused, trapped),
             Err(e) => e,
         },
         NVJITLINK_INPUT_FATBIN => match check_fatbin_data(raw) {
-            Ok((adapted, refused)) => added(input_type, adapted.as_deref(), refused),
+            Ok((adapted, refused, trapped)) => added(input_type, adapted.as_deref(), refused, trapped),
             Err(e) => e,
         },
         NVJITLINK_INPUT_OBJECT | NVJITLINK_INPUT_LIBRARY => {
@@ -882,7 +960,7 @@ fn do_add_data(handle: HandlePtr, input_type: c_int, data: *const c_void, size: 
             // Auto-detect. Try PTX first (text with a header).
             if vf_ptx::header(raw).is_some() {
                 return match adapt_ptx_data(raw) {
-                    Ok((adapted, refused)) => added(NVJITLINK_INPUT_PTX, Some(&adapted), refused),
+                    Ok((adapted, refused, trapped)) => added(NVJITLINK_INPUT_PTX, Some(&adapted), refused, trapped),
                     Err(e) => e,
                 };
             }
@@ -891,7 +969,9 @@ fn do_add_data(handle: HandlePtr, input_type: c_int, data: *const c_void, size: 
                 let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
                 if magic == vf_fatbin::MAGIC {
                     return match check_fatbin_data(raw) {
-                        Ok((adapted, refused)) => added(NVJITLINK_INPUT_FATBIN, adapted.as_deref(), refused),
+                        Ok((adapted, refused, trapped)) => {
+                            added(NVJITLINK_INPUT_FATBIN, adapted.as_deref(), refused, trapped)
+                        }
                         Err(e) => e,
                     };
                 }
@@ -968,7 +1048,11 @@ fn do_complete(handle: HandlePtr) -> c_int {
         Ok(l) => l,
         Err(e) => return e,
     };
-    unsafe { (lib.complete)(handle) }
+    let result = unsafe { (lib.complete)(handle) };
+    if result == NVJITLINK_SUCCESS {
+        finalize_link_marks(handle);
+    }
+    result
 }
 
 fn do_get_linked_cubin_size(handle: HandlePtr, size: *mut usize) -> c_int {
@@ -1483,13 +1567,35 @@ mod tests {
             // The kernel that traps is given back, for the note of the cubin that the link makes.
             let names = |refused: &[vf_adapt::Refused]| refused.iter().map(|r| r.kernel.clone()).collect::<Vec<_>>();
             assert_eq!(names(&adapt_ptx_data(half.as_bytes()).unwrap().1), ["bad"]);
-            let (adapted, refused) = check_fatbin_data(&ptx_fatbin(half.as_bytes(), sm)).unwrap();
+            let (adapted, refused, _trapped) = check_fatbin_data(&ptx_fatbin(half.as_bytes(), sm)).unwrap();
             assert_eq!(
                 fatbin_kernels(&adapted.unwrap(), vf_fatbin::KIND_PTX, 70),
                 ["bad", "good"]
             );
             assert_eq!(names(&refused), ["bad"]);
         }
+    }
+
+    #[test]
+    fn cross_unit_ptx_calls_into_trapped_helper_are_refused() {
+        let helper_ptx = b".version 8.8\n.target sm_90\n.address_size 64\n\
+            .visible .func bad_helper() {\n barrier.cluster.arrive;\n ret;\n}\n\
+            .visible .entry ok_entry() {\n ret;\n}\n";
+        let caller_ptx = b".version 8.8\n.target sm_70\n.address_size 64\n\
+            .extern .func bad_helper();\n\
+            .visible .entry cross_caller() {\n call bad_helper, ();\n ret;\n}\n\
+            .visible .entry independent_caller() {\n ret;\n}\n";
+        let (adapted_helper, refused1, trapped1) = adapt_ptx_data(helper_ptx).unwrap();
+        assert!(refused1.is_empty(), "helper itself is not an entry: {refused1:?}");
+        assert_eq!(trapped1.len(), 1);
+        let fake_handle = 0xdead_beefusize as HandlePtr;
+        marks().remove(&(fake_handle as usize));
+        mark_ptx(fake_handle, refused1, &trapped1, &adapted_helper);
+        mark_ptx(fake_handle, Vec::new(), &[], caller_ptx);
+        finalize_link_marks(fake_handle);
+        let entry = marks().remove(&(fake_handle as usize)).unwrap();
+        let names: Vec<_> = entry.refused.iter().map(|r| r.kernel.as_str()).collect();
+        assert_eq!(names, ["cross_caller"]);
     }
 
     #[cfg(unix)]

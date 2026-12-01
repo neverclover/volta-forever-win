@@ -23,7 +23,13 @@ static int runtime_open(void) {
         s = 2;
         Dl_info info;
         char path[4096];
-        if (!switch_set("VF_CUBLAS_BF16_TC") && !switch_set("VF_CUBLAS_BF16_SKINNY")) {
+        const char *safe_v = getenv("VF_SAFE");
+        const int is_safe = safe_v && strcmp(safe_v, "1") == 0;
+        const char *fp8_v = getenv("VF_CUBLAS_FP8");
+        const int fp8_on = !is_safe && !(fp8_v && strcmp(fp8_v, "0") == 0);
+        if (!switch_set("VF_CUBLAS_BF16_TC") && !switch_set("VF_CUBLAS_BF16_TC_FAST") &&
+            !switch_set("VF_CUBLAS_BF16_SKINNY") && !switch_set("VF_CUBLAS_INT8_TC") &&
+            !switch_set("VF_CUBLAS_INT8_TC_FAST") && !switch_set("VF_CUBLAS_FP16_ACC") && !fp8_on) {
             // No switch: nothing to load.
         } else if (!dladdr((void *)&runtime_open, &info) || !info.dli_fname) {
             fprintf(stderr, "[volta-forever] %s: cannot find its own file; every function is forwarded to CUDA 12.9\n",

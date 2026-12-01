@@ -39,8 +39,9 @@ pub(super) fn return_addresses(
         if d_name == "brx_"
             && let Some(places) = fd.table_at(16 * origin as u64)
         {
-            // Its table is constants of the function (bank 2), read into the register by the LDC
-            // before it: where that reads, the places are to be moved with the code.
+            // Its table is constants of the function (bank 2), read into the register by an LDC
+            // before it: first try a straight-line backward scan, then fall back to exact
+            // forward reaching-definitions dataflow across intervening control-flow diamonds.
             let register = items[k].d.as_ref().unwrap().op_or(OP_RA, 255);
             let define = (0..k).rev().find(|&j| {
                 let writes = &items[j].d.as_ref().unwrap().writes;
@@ -56,13 +57,18 @@ pub(super) fn return_addresses(
                         || (between.kind == Kind::BRU && !matches!(between.mnemonic, "BSSY" | "BMOV"))
                 })
             });
-            let Some(load) = load.filter(|_| straight) else {
+            let base = if let Some(load) = load.filter(|_| straight) {
+                Some(load.op_or(OP_RA_OFFSET, 0))
+            } else {
+                prove_brx_table_offset(items, fd, k, register)
+            };
+            let Some(base) = base else {
                 return Err(Refused(format!(
                     "BRX at 0x{:x}: its table is not read by an LDC before it",
                     16 * origin
                 )));
             };
-            relocate.push((load.op_or(OP_RA_OFFSET, 0), places.clone()));
+            relocate.push((base, places.clone()));
         } else if d_name.starts_with("call_rel")
             || d_name.starts_with("jmp")
             || matches!(d_mnemonic, "BRX" | "JMX" | "JMP")
@@ -76,27 +82,58 @@ pub(super) fn return_addresses(
             }
             let back = (16 * origin + 16) as u32;
             let found: Vec<usize> = movs.get(&back).cloned().unwrap_or_default();
-            if found.len() != 1 || found[0] > k {
+            if found.is_empty() {
                 return Err(Refused(format!(
                     "the return address of the call at 0x{:x} is not given by exactly one MOV",
                     16 * origin
                 )));
             }
-            let j = found[0];
-            let register = items[j].d.as_ref().unwrap().op_or(OP_RD, 255);
-            for between in &items[j + 1..k] {
-                let bd = between.d.as_ref().unwrap();
-                if bd.writes.iter().any(|&(l, r)| l == LETTER_R && r == register)
-                    || (between.first && targets.contains(&(16 * between.origin as u64)))
-                    || bd.kind == Kind::BRU
-                {
+            let straight_to_k = |j: usize| -> bool {
+                if j >= k {
+                    return false;
+                }
+                let register = items[j].d.as_ref().unwrap().op_or(OP_RD, 255);
+                !items[j + 1..k].iter().any(|between| {
+                    let bd = between.d.as_ref().unwrap();
+                    bd.writes.iter().any(|&(l, r)| l == LETTER_R && r == register)
+                        || (between.first && targets.contains(&(16 * between.origin as u64)))
+                        || bd.kind == Kind::BRU
+                })
+            };
+            let chosen = if found.len() == 1 {
+                let j = found[0];
+                if j > k {
+                    return Err(Refused(format!(
+                        "the return address of the call at 0x{:x} is not given by exactly one MOV",
+                        16 * origin
+                    )));
+                }
+                if !straight_to_k(j) {
                     return Err(Refused(format!(
                         "the return address of the call at 0x{:x} does not reach it in a straight line",
                         16 * origin
                     )));
                 }
-            }
-            fixups.push((j, (16 * origin + 16) as u64));
+                j
+            } else {
+                // Another instruction elsewhere in the function happens to load the same numeric
+                // constant (e.g., 0x7fc0 = BF16 quiet NaN). Disambiguate using straight-line
+                // reachability to this call and, if needed, the callee's RET.REL register.
+                let mut candidates: Vec<usize> = found.into_iter().filter(|&j| straight_to_k(j)).collect();
+                if candidates.len() > 1
+                    && let Some(ret_reg) = callee_return_register(items, items[k].target)
+                {
+                    candidates.retain(|&j| items[j].d.as_ref().unwrap().op_or(OP_RD, 255) == ret_reg);
+                }
+                if candidates.len() != 1 {
+                    return Err(Refused(format!(
+                        "the return address of the call at 0x{:x} is not given by exactly one MOV",
+                        16 * origin
+                    )));
+                }
+                candidates[0]
+            };
+            fixups.push((chosen, (16 * origin + 16) as u64));
         } else if d_name.starts_with("call_abs") {
             // Through a register: LEPC + IADD3 + two MOVs
             let lepc = (k.saturating_sub(15)..k)
@@ -219,4 +256,267 @@ fn immediate_of(item: &Item) -> Option<u32> {
         return d.op(OP_SB);
     }
     None
+}
+
+/// Forward reaching-definitions proof that `register` at `brx_idx` ALWAYS holds a 32-bit value
+/// loaded from constant bank 2 at a single fixed offset `base` (`LDC R, c[0x2][...+base]`),
+/// even across intervening guarded branches / `BSYNC` diamonds that do not overwrite `register`.
+fn prove_brx_table_offset(items: &[Item], fd: &FuncData, brx_idx: usize, register: u32) -> Option<u32> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Def {
+        Uninit,
+        Ldc(u32),
+        Top,
+    }
+    fn join(a: Def, b: Def) -> Def {
+        match (a, b) {
+            (Def::Uninit, x) | (x, Def::Uninit) => x,
+            (Def::Ldc(x), Def::Ldc(y)) if x == y => Def::Ldc(x),
+            _ => Def::Top,
+        }
+    }
+
+    let n = items.len();
+    let mut first_by_origin: HashMap<u64, usize> = HashMap::new();
+    for (j, item) in items.iter().enumerate() {
+        if item.first {
+            first_by_origin.insert(16 * item.origin as u64, j);
+        }
+    }
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (j, item) in items.iter().enumerate() {
+        let d = item.d.as_ref()?;
+        let unguarded = d.op_or(OP_PG, 7) == 7 && d.op_or(OP_PG_AT_NOT, 0) == 0;
+        let next = (j + 1 < n).then_some(j + 1);
+        match d.mnemonic {
+            "EXIT" => {
+                if !unguarded && let Some(nx) = next {
+                    succs[j].push(nx);
+                }
+            }
+            "BRA" => {
+                if let Some(t) = item.target
+                    && let Some(&ti) = first_by_origin.get(&t)
+                {
+                    succs[j].push(ti);
+                }
+                let always = unguarded
+                    && d.op_or(OP_PP, 7) == 7
+                    && d.op_or(OP_PP_AT_NOT, 0) == 0
+                    && matches!(d.op_or(OP_COND, 0), 0 | 1);
+                if !always && let Some(nx) = next {
+                    succs[j].push(nx);
+                }
+            }
+            "BSSY" | "SSY" | "PBK" | "PCNT" => {
+                // BSSY/SSY/PBK/PCNT only push/set a convergence target and fall straight through;
+                // control only transfers to their target on a matching BREAK (tracked below).
+                if let Some(nx) = next {
+                    succs[j].push(nx);
+                }
+            }
+            "BREAK" => {
+                // Handled dynamically in the forward worklist using reaching BSSY targets per barrier.
+                if !unguarded && let Some(nx) = next {
+                    succs[j].push(nx);
+                }
+            }
+            "BRX" => {
+                if let Some(places) = fd.table_at(16 * item.origin as u64) {
+                    for &p in places {
+                        if let Some(&ti) = first_by_origin.get(&p) {
+                            succs[j].push(ti);
+                        }
+                    }
+                }
+                if !unguarded && let Some(nx) = next {
+                    succs[j].push(nx);
+                }
+            }
+            "RET" => {
+                if !unguarded && let Some(nx) = next {
+                    succs[j].push(nx);
+                }
+            }
+            _ => {
+                if let Some(nx) = next {
+                    succs[j].push(nx);
+                }
+            }
+        }
+    }
+
+    // Collect all BSSY/SSY/PBK/PCNT targets per barrier id (0..16) so BREAK can accurately
+    // propagate state only to the reaching convergence target of its barrier.
+    let mut all_bssy_targets: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
+    let mut has_break = false;
+    for item in items.iter() {
+        let d = item.d.as_ref()?;
+        if matches!(d.mnemonic, "BSSY" | "SSY" | "PBK" | "PCNT")
+            && let Some(t) = item.target
+            && let Some(&ti) = first_by_origin.get(&t)
+        {
+            let bid = d.op_or_name("Bd", d.op_or_name("Ba", 0)) as usize;
+            if bid < 16 && !all_bssy_targets[bid].contains(&ti) {
+                all_bssy_targets[bid].push(ti);
+            }
+        } else if d.mnemonic == "BREAK" {
+            has_break = true;
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BssyTarget {
+        Uninit,
+        One(usize),
+        Many,
+    }
+    fn join_bssy(a: BssyTarget, b: BssyTarget) -> BssyTarget {
+        match (a, b) {
+            (BssyTarget::Uninit, x) | (x, BssyTarget::Uninit) => x,
+            (BssyTarget::One(x), BssyTarget::One(y)) if x == y => BssyTarget::One(x),
+            _ => BssyTarget::Many,
+        }
+    }
+
+    let mut in_state = vec![Def::Uninit; n];
+    let mut in_bssy = if has_break {
+        vec![[BssyTarget::Uninit; 16]; n]
+    } else {
+        Vec::new()
+    };
+    in_state[0] = Def::Top;
+    let mut work = vec![0usize];
+    while let Some(j) = work.pop() {
+        let d = items[j].d.as_ref()?;
+        let unguarded = d.op_or(OP_PG, 7) == 7 && d.op_or(OP_PG_AT_NOT, 0) == 0;
+        let out = if d.mnemonic == "CALL" {
+            Def::Top
+        } else if d.writes.iter().any(|&(l, r)| l == LETTER_R && r == register) {
+            if unguarded
+                && d.name.starts_with("ldc__")
+                && d.op(OP_SA_BANK) == Some(2)
+                && d.op(OP_SZ) == Some(4)
+            {
+                Def::Ldc(d.op_or(OP_RA_OFFSET, 0))
+            } else {
+                Def::Top
+            }
+        } else {
+            in_state[j]
+        };
+
+        let mut out_bssy = if has_break {
+            in_bssy[j]
+        } else {
+            [BssyTarget::Uninit; 16]
+        };
+        if has_break
+            && matches!(d.mnemonic, "BSSY" | "SSY" | "PBK" | "PCNT")
+            && let Some(t) = items[j].target
+            && let Some(&ti) = first_by_origin.get(&t)
+        {
+            let bid = d.op_or_name("Bd", d.op_or_name("Ba", 0)) as usize;
+            if bid < 16 {
+                out_bssy[bid] = if unguarded {
+                    BssyTarget::One(ti)
+                } else {
+                    join_bssy(out_bssy[bid], BssyTarget::One(ti))
+                };
+            }
+        }
+
+        let mut extra_succs: Vec<usize> = Vec::new();
+        if has_break && d.mnemonic == "BREAK" {
+            let bid = d.op_or_name("Ba", d.op_or_name("Bd", 0)) as usize;
+            if bid < 16 {
+                match out_bssy[bid] {
+                    BssyTarget::One(ti) => extra_succs.push(ti),
+                    BssyTarget::Many => extra_succs.extend_from_slice(&all_bssy_targets[bid]),
+                    BssyTarget::Uninit => {}
+                }
+            }
+        }
+
+        for &s in succs[j].iter().chain(extra_succs.iter()) {
+            let mut changed = false;
+            let joined = join(in_state[s], out);
+            if joined != in_state[s] {
+                in_state[s] = joined;
+                changed = true;
+            }
+            if has_break {
+                for b in 0..16 {
+                    let jb = join_bssy(in_bssy[s][b], out_bssy[b]);
+                    if jb != in_bssy[s][b] {
+                        in_bssy[s][b] = jb;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                work.push(s);
+            }
+        }
+    }
+    match in_state[brx_idx] {
+        Def::Ldc(base) => Some(base),
+        _ => None,
+    }
+}
+
+/// If a relative callee's reachable `RET.REL` instructions all return through the same
+/// register `Ra`, return that register to disambiguate colliding return-address constants.
+fn callee_return_register(items: &[Item], target: Option<u64>) -> Option<u32> {
+    let target = target?;
+    let mut first_by_origin: HashMap<u64, usize> = HashMap::new();
+    for (j, item) in items.iter().enumerate() {
+        if item.first {
+            first_by_origin.insert(16 * item.origin as u64, j);
+        }
+    }
+    let start = *first_by_origin.get(&target)?;
+    let n = items.len();
+    let mut seen = vec![false; n];
+    let mut work = vec![start];
+    let mut ret_reg: Option<u32> = None;
+    while let Some(j) = work.pop() {
+        if seen[j] {
+            continue;
+        }
+        seen[j] = true;
+        let d = items[j].d.as_ref()?;
+        if d.name == "ret__REL" {
+            let r = d.op(OP_RA)?;
+            match ret_reg {
+                None => ret_reg = Some(r),
+                Some(prev) if prev != r => return None,
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(d.mnemonic, "EXIT" | "RET" | "BRX" | "JMX" | "JMP") {
+            continue;
+        }
+        if let Some(t) = item_target(items, j)
+            && let Some(&ti) = first_by_origin.get(&t)
+            && d.mnemonic != "CALL"
+        {
+            work.push(ti);
+        }
+        let unguarded = d.op_or(OP_PG, 7) == 7 && d.op_or(OP_PG_AT_NOT, 0) == 0;
+        let always_bra = d.mnemonic == "BRA"
+            && unguarded
+            && d.op_or(OP_PP, 7) == 7
+            && d.op_or(OP_PP_AT_NOT, 0) == 0
+            && matches!(d.op_or(OP_COND, 0), 0 | 1);
+        if !always_bra && j + 1 < n {
+            work.push(j + 1);
+        }
+    }
+    ret_reg
+}
+
+fn item_target(items: &[Item], j: usize) -> Option<u64> {
+    items[j].target
 }

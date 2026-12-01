@@ -105,4 +105,151 @@ typedef struct {
     long long n;
 } VfCopyArgs;
 
+/* Exact INT8 -> FP16 conversion (one segment per operand A/B, combined in one launch).
+ * Element l of vector v is src[v * vstride + l * lstride] (signed int8).
+ * Written as exact fp16 at dst[v * dvstride + l * dlstride] for l < k, zero for k <= l < kp. */
+typedef struct {
+    const signed char *src;
+    long long vstride, lstride;
+    unsigned short *dst;
+    long long dvstride, dlstride;
+    int R;       /* number of vectors (0: segment absent) */
+    int contig;  /* lstride == 1: contiguous along k */
+    int vec;     /* contig and 16-byte aligned src & vstride % 16 == 0 */
+    int nblocks; /* blocks in the combined launch serving this segment */
+} VfI8Seg;
+
+typedef struct {
+    VfI8Seg seg[2];
+    int k, kp;
+} VfI8ConvArgs;
+
+/* Exact INT8 epilogue: sums ns FP32 k-slices (each slice <= 1024, so every partial is an exact integer
+ * in [-2^24, +2^24]) into int32_t with exact two's-complement wraparound, then applies alpha/beta/C/bias. */
+typedef struct {
+    const float *cp;
+    long long cpstride;
+    const void *C;
+    long long ldc;
+    void *D;
+    long long ldd;
+    const void *bias;
+    const void *alpha_p, *beta_p;
+    float alpha_f, beta_f;
+    int alpha_i, beta_i;
+    int ns, mc, n;
+    int out_dtype;  /* 0: int32, 1: fp32, 2: fp16, 3: bf16 */
+    int scale_i32;  /* 1: CUDA_R_32I alpha/beta, 0: CUDA_R_32F alpha/beta */
+    int beta_mode;  /* 0: host beta == 0, 1: host beta != 0, 2: device pointer */
+    int btype;      /* -1: none, 0: fp32, 1: bf16, 2: fp16 */
+    int pad_;
+} VfI8EpiArgs;
+
+/* Batched BF16 fast scale (gridDim.y == batch): supports arbitrary strideA/strideB (including 0 broadcast). */
+typedef struct {
+    VfScaleArgs base;
+    long long stride_src[2];
+    long long stride_dst[2];
+    long long stride_e[2];
+    int batch, pad_;
+} VfScaleBatchArgs;
+
+/* Batched / FP16-partial BF16 epilogue (gridDim.z == batch): supports fp16_cp for VF_CUBLAS_FP16_ACC=1. */
+typedef struct {
+    VfEpiArgs base;
+    long long stride_cp;
+    long long stride_eA, stride_eB;
+    long long stride_C, stride_D;
+    int batch;
+    int fp16_cp; /* 0: cp is float*, 1: cp is unsigned short* (fp16) */
+} VfEpiBatchArgs;
+
+/* Batched INT8 -> FP16 conversion (gridDim.y == batch). */
+typedef struct {
+    VfI8ConvArgs base;
+    long long stride_src[2];
+    long long stride_dst[2];
+    int batch, pad_;
+} VfI8ConvBatchArgs;
+
+/* Batched INT8 epilogue (gridDim.z == batch). */
+typedef struct {
+    VfI8EpiArgs base;
+    long long stride_cp;
+    long long stride_C, stride_D;
+    int batch, pad_;
+} VfI8EpiBatchArgs;
+
+/* Native FP8 (E4M3 / E5M2) -> FP16 conversion (single or batched, contiguous or strided). */
+typedef struct {
+    const unsigned char *src;
+    long long vstride, lstride;
+    unsigned short *dst;
+    long long dvstride, dlstride;
+    long long stride_src, stride_dst;
+    int R;
+    int contig;
+    int vec;
+    int is_e5m2; /* 0: E4M3fn, 1: E5M2 */
+    int nblocks;
+    int pad_;
+} VfFp8Seg;
+
+typedef struct {
+    VfFp8Seg seg[2];
+    int k, kp, batch, pad_;
+} VfFp8ConvArgs;
+
+/* Native FP8 epilogue: supports scalar & outer-vec scale_a/scale_b, scale_d, amax_d, bias, ReLU/GELU,
+ * fp16_cp (for VF_CUBLAS_FP16_ACC=1), batched output, and f32/f16/bf16/e4m3/e5m2 output dtypes. */
+typedef struct {
+    const void *cp;
+    long long stride_cp;
+    const void *C;
+    long long ldc, stride_C;
+    void *D;
+    long long ldd, stride_D;
+    const void *bias;
+    const float *scale_a;
+    const float *scale_b;
+    const float *scale_d;
+    float *amax_d;
+    const float *alpha_p, *beta_p;
+    float alpha, beta;
+    int mc, n, batch;
+    int out_dtype;    /* 0: f32, 1: f16, 2: bf16, 3: e4m3, 4: e5m2 */
+    int btype;        /* -1: none, 0: f32, 1: bf16, 2: f16 */
+    int a_scale_mode; /* 0: none, 1: scalar_32f, 2: outer_vec_32f (len m) */
+    int b_scale_mode; /* 0: none, 1: scalar_32f, 2: outer_vec_32f (len n) */
+    int beta_mode;    /* 0: host 0, 1: host nonzero, 2: device */
+    int act;          /* 0: none, 1: relu, 2: gelu */
+    int fp16_cp;      /* 0: cp is float*, 1: cp is unsigned short* (fp16) */
+} VfFp8EpiArgs;
+
+/* Native sm_70 zero-workspace fused SMEM-convert HMMA.884 GEMM (TN layout: A and B contiguous along K).
+ * mode: 0 = INT8 (s8 x s8), 1 = FP8 E4M3 x E4M3, 2 = FP8 E5M2 x E5M2, 3 = E4M3 x E5M2, 4 = E5M2 x E4M3. */
+#define VF_FUSED_8BIT_SMEM (40 * 1024)
+typedef struct {
+    const unsigned char *A, *B;
+    long long lda, ldb;
+    const void *C;
+    long long ldc;
+    void *D;
+    long long ldd;
+    const void *bias;
+    const float *scale_a, *scale_b, *scale_d;
+    const void *alpha_p, *beta_p;
+    float alpha_f, beta_f;
+    int alpha_i, beta_i;
+    int m, n, k;
+    int mode;         /* 0: s8xs8, 1: e4m3xe4m3, 2: e5m2xe5m2, 3: e4m3xe5m2, 4: e5m2xe4m3 */
+    int out_dtype;    /* mode==0: 0=i32,1=f32,2=f16,3=bf16; mode>0: 0=f32,1=f16,2=bf16,3=e4m3,4=e5m2 */
+    int scale_i32;    /* mode==0 only: 1=i32 alpha/beta, 0=f32 */
+    int btype;        /* -1: none, 0: f32, 1: bf16, 2: f16 */
+    int a_scale_mode; /* 0: none, 1: scalar_32f, 2: outer_vec_32f */
+    int b_scale_mode; /* 0: none, 1: scalar_32f, 2: outer_vec_32f */
+    int beta_mode;    /* 0: host 0, 1: host nonzero, 2: device */
+    int act;          /* 0: none, 1: relu, 2: gelu */
+} VfFused8BitArgs;
+
 #endif

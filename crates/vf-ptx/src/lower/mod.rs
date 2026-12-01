@@ -169,6 +169,9 @@ pub(crate) const REWRITTEN: &[&str] = &[
     "max.ftz.f32",
     "min.f16",
     "max.f16",
+    "min.ftz.f16",
+    "max.ftz.f16",
+    ".xorsign.",
     ".bf16",
     ".tf32",
     "redux.sync",
@@ -188,6 +191,7 @@ pub(crate) const REWRITTEN: &[&str] = &[
     ".ue4m3",
     "block_scale",
     "f32x2",
+    "cvt.pack.",
     // Refused: see `later_only`.
     "::cluster",
     "mapa.",
@@ -199,7 +203,6 @@ pub(crate) const REWRITTEN: &[&str] = &[
     "multimem.",
     "fence.proxy.",
     "fence.mbarrier_init",
-    "cvt.pack.",
     "wmma.",
     "%cluster_",
     "%is_explicit_cluster",
@@ -225,8 +228,6 @@ const LATER_PREFIXES: &[&str] = &[
     "barrier.cluster.",
     "fence.proxy.async",
     "fence.proxy.tensormap",
-    "fence.mbarrier_init",
-    "cvt.pack.",
 ];
 
 /// Element types of `wmma` instructions that Volta's tensor cores do not take.
@@ -238,10 +239,13 @@ const LATER_REGISTERS: &[&str] = &["%cluster_", "%is_explicit_cluster", "%reserv
 /// Why the statement cannot be compiled for Volta, when it is one of those lists.
 fn later_only(opcode: &str, operands: &str) -> Option<String> {
     let first = opcode.split('.').next().unwrap_or(opcode);
+    let wmma_refused = first == "wmma"
+        && !opcode.starts_with("wmma.mma.sync.aligned.")
+        && opcode.split('.').any(|word| LATER_WMMA_TYPES.contains(&word));
     let instruction = LATER_OPCODES.contains(&first)
         || LATER_PREFIXES.iter().any(|prefix| opcode.starts_with(prefix))
         || LATER_PARTS.iter().any(|part| opcode.contains(part))
-        || (first == "wmma" && opcode.split('.').any(|word| LATER_WMMA_TYPES.contains(&word)));
+        || wmma_refused;
     if instruction {
         return Some(format!("{opcode}: no Volta sequence for this form"));
     }
@@ -364,6 +368,22 @@ pub struct Options {
     /// products per half of k each instead of four, where the plan proves it gives the same bits
     /// (`pairs`, `docs/pairs.md` section 13). Needs `aligned_rows`.
     pub pairs: bool,
+    /// Allow FP16-to-FP32 products whose B operand comes from `ldmatrix.trans` to enter `pairs`
+    /// (and `find_chains`) using Volta's `mma.m8n8k4.row.row` (summing the halves of k instead of
+    /// even/odd k, which may differ in the last ULP). Needs `pairs` and `aligned_rows`.
+    pub pair_trans_b: bool,
+    /// On `.satfinite` 8-bit integer MMAs (`s8`/`u8` to `s32`), accumulate directly into `c` via
+    /// `dp4a` instead of starting from zero and adding `c` with `add.sat.s32`. Exact whenever the
+    /// s32 accumulator does not overflow (|sum| < 2^31); disables saturation for `VF_SAFE=0`.
+    pub fast_int8_sat: bool,
+    /// Lower 8-bit integer MMAs (`m8n8k16`, `m16n8k16`, `m16n8k32` on `s8`/`u8` to `s32`) onto
+    /// Volta FP16 Tensor Cores (`mma.m8n8k4.f32.f16.f16.f32`) with exact integer conversion and
+    /// FP32-to-INT32 accumulation. Every `s8`/`u8` operand and single-MMA dot product is exact.
+    pub int8_tc: bool,
+    /// Lower BF16 `mma.m16n8k16` and `mma.m16n8k8` via a warp-vote FP16 Tensor Core fast path
+    /// integrated with `ldmatrix` sinking and paired `mma.m8n8k4.row.col`, keeping exact scalar
+    /// `fma.rn.f32` fallback when any operand fails normal-FP16 representability.
+    pub bf16_ptx_tc: bool,
     /// Replace each instruction of a form that `reported_trap_form` accepts by a reported trap,
     /// instead of making its whole function trap: a call of `__assertfail` with a message that
     /// names the form (the driver writes it, with the function, the block and the thread, when it is
@@ -430,7 +450,7 @@ pub fn body_reporting(
     address_bits: u32,
     options: Options,
 ) -> Result<(String, Counts, Vec<String>), Unsupported> {
-    body_reporting_shared(text, outside, &HashMap::new(), address_bits, options)
+    body_reporting_shared(text, outside, &HashMap::new(), address_bits, options, false)
 }
 
 pub(crate) fn body_reporting_shared(
@@ -439,6 +459,7 @@ pub(crate) fn body_reporting_shared(
     shared_aligned: &HashMap<String, u64>,
     address_bits: u32,
     options: Options,
+    whole_entry: bool,
 ) -> Result<(String, Counts, Vec<String>), Unsupported> {
     // Comments go first. Everything below reads statements as text (the names that a
     // directive declares, the operands of an instruction), and a comment inside a statement
@@ -485,12 +506,21 @@ pub(crate) fn body_reporting_shared(
         ),
         None => (text, items, Counts::default()),
     };
-    let grouped = if options.bf16_tc_groups
-        || options.bf16_tc_tiles
-        || options.bf16_column != Bf16Column::Off
-        || options.bf16_row != Bf16Row::Off
+    let group_options = if options.bf16_ptx_tc {
+        Options {
+            bf16_tc_groups: false,
+            bf16_tc_tiles: false,
+            ..options
+        }
+    } else {
+        options
+    };
+    let grouped = if group_options.bf16_tc_groups
+        || group_options.bf16_tc_tiles
+        || group_options.bf16_column != Bf16Column::Off
+        || group_options.bf16_row != Bf16Row::Off
     {
-        bf16_groups::rewrite(text, &items, outside, options)
+        bf16_groups::rewrite(text, &items, outside, group_options)
     } else {
         None
     };
@@ -503,6 +533,20 @@ pub(crate) fn body_reporting_shared(
         ),
         None => (text, items, 0),
     };
+    let fused_i8 = if options.int8_tc {
+        matrix::fuse_m8n8k16(text, &items)
+    } else {
+        None
+    };
+    let (text, items, fused_i8_count) = match &fused_i8 {
+        Some((text, fused)) => (
+            text.as_str(),
+            scan::items(text.as_bytes(), 0..text.len())
+                .ok_or_else(|| Unsupported("fused integer mma statements not recognised".to_string()))?,
+            *fused,
+        ),
+        None => (text, items, 0),
+    };
     let mut body = Body {
         text,
         out: String::with_capacity(text.len() + text.len() / 2),
@@ -512,7 +556,7 @@ pub(crate) fn body_reporting_shared(
         wide_registers: 0,
         half_registers: 0,
         lane: Vec::new(),
-        plan: Plan::new(text, &items, options, shared_aligned),
+        plan: Plan::new(text, &items, options, shared_aligned, whole_entry),
         loaded: HashMap::new(),
         filled: HashSet::new(),
         remembered: HashMap::new(),
@@ -525,10 +569,14 @@ pub(crate) fn body_reporting_shared(
         checks: 0,
         partial_copies: 0,
         atomic_loops: 0,
+        bf16_guards: 0,
         scratch_predicate: false,
         all_ones: HashSet::new(),
         zeros: HashSet::new(),
         row_at: HashMap::new(),
+        col_pair_at: HashMap::new(),
+        multi_start: HashMap::new(),
+        deferred_addr: HashMap::new(),
         options,
         counts: Counts::default(),
         forward_bf16: grouped.is_some()
@@ -617,7 +665,7 @@ pub(crate) fn body_reporting_shared(
     }
     body.out.push_str(&text[body.copied..]);
     // The fast and fallback paths implement the same group of source operations.
-    body.counts.tensor -= added_products + extra.tensor;
+    body.counts.tensor = body.counts.tensor + fused_i8_count - (added_products + extra.tensor);
     body.counts.other -= extra.other;
     let prologue = body.prologue();
     let lowered = format!("{{{prologue}{}", body.out);

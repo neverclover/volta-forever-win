@@ -2150,15 +2150,20 @@ unsafe fn link_add_data(
     size: usize,
     call: impl Fn(c_int, *mut c_void, usize) -> CUresult,
 ) -> CUresult {
+    let for_this = link_for_this_gpu(state);
     let replacement = match input {
-        _ if !link_for_this_gpu(state) => None,
+        _ if !for_this => None,
         // (Read within the size given, which is the length of the input, as the header has it: of
         // no bytes, nothing is read, and the input goes to the driver as it is.)
         INPUT_CUBIN | INPUT_PTX | INPUT_FATBINARY => unsafe { images::adapt(who, data, Some(size)) },
         _ => None,
     };
     let Some(replacement) = replacement else {
-        return call(input, data, size);
+        let result = call(input, data, size);
+        if result == CUDA_SUCCESS && for_this && matches!(input, INPUT_PTX | INPUT_FATBINARY) {
+            unsafe { images::link_passthrough_input(state as usize, data, size) };
+        }
+        return result;
     };
     unsafe {
         link_add_replacement(

@@ -43,8 +43,7 @@ pub(super) fn multiplicand_bounds(out: &mut String, r: &str, w: &str, mode: Bf16
             writeln!(
                 out,
                 "add.u32 {r}y,{r}x,0x7fff7fff; add.u32 {r}z,{r}x,0x50805080;\n\
-                     sub.u32 {r}x,0xcf7fcf7f,{r}x; and.b32 {r}x,{r}x,{r}z;\n\
-                     not.b32 {r}x,{r}x; and.b32 {r}x,{r}x,{r}y;"
+                     sub.u32 {r}x,0xcf7fcf7f,{r}x; lop3.b32 {r}x,{r}x,{r}z,{r}y,0x2a;"
             )
             .unwrap();
         }

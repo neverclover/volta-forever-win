@@ -9,18 +9,20 @@ use crate::field;
 use crate::generated::special::*;
 
 use super::borrowed::Borrowed;
+use super::compact::CompactOverlay;
 use super::context::{Ctx, Predicates, entries};
 use super::finish::finish;
 use super::instruction::translate_one;
 use super::parse::FuncData;
 use super::return_addr::return_addresses;
-use super::schedule::schedule;
+use super::schedule::schedule_with_options;
 use super::util::{find_relative, read_announced, unmarked};
 use super::{
     AROUND, ARRIVES, HALVES, Item, Refused, Relocation, SEQUENCE, TransResult, hex, regset_empty, regset_test,
     stack_top, unannounced, with_stall,
 };
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn translate_function(
     dec70: &mut Decoder,
@@ -41,13 +43,64 @@ pub(super) fn translate_function(
     has_product_non_pair: bool,
     hold_at: &HashMap<u32, u32>,
     borrow: Option<&mut Borrowed>,
+    compact: Option<&CompactOverlay>,
+) -> Result<TransResult, Refused> {
+    let empty = HashSet::new();
+    translate_function_with_options(
+        dec70,
+        fd,
+        predicates,
+        place,
+        pool,
+        save,
+        lane,
+        kept,
+        gathered,
+        scratch,
+        free,
+        q,
+        rows_at,
+        kept_rows,
+        aligned_rows,
+        has_product_non_pair,
+        hold_at,
+        borrow,
+        compact,
+        false,
+        &empty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn translate_function_with_options(
+    dec70: &mut Decoder,
+    fd: &FuncData,
+    predicates: &Predicates,
+    place: &HashMap<u32, u32>,
+    pool: Option<u32>,
+    save: Option<u32>,
+    lane: Option<u32>,
+    kept: Option<u32>,
+    gathered: Option<u32>,
+    scratch: Option<u32>,
+    free: u32,
+    q: Option<&crate::pairing::Plan>,
+    rows_at: HashMap<u32, u32>,
+    kept_rows: HashMap<&'static str, u32>,
+    aligned_rows: bool,
+    has_product_non_pair: bool,
+    hold_at: &HashMap<u32, u32>,
+    borrow: Option<&mut Borrowed>,
+    compact: Option<&CompactOverlay>,
+    list_schedule: bool,
+    reloc_origins: &HashSet<usize>,
 ) -> Result<TransResult, Refused> {
     if fd.needs_lane && fd.entered_inside {
         return Err(Refused(
             "matrix instructions in a function that can be entered elsewhere than at its start".into(),
         ));
     }
-    let rows_n = q.map_or_else(Default::default, |p| p.rows());
+    let row_layouts = q.map_or_else(Default::default, |p| p.layouts.clone());
     let mut ctx = Ctx {
         dec70,
         place,
@@ -64,13 +117,14 @@ pub(super) fn translate_function(
             None
         },
         holds: None,
+        holds_a: None,
         next_register: free,
         predicates,
         at: 0,
         q,
         rows_at,
         kept_rows,
-        rows_n,
+        row_layouts,
         aligned_rows,
         hold_at,
         borrow,
@@ -86,6 +140,8 @@ pub(super) fn translate_function(
         lower_item_idx: None,
         top_again: None,
         entry_sets_r1: false,
+        compact,
+        folded_ur: None,
     };
 
     let frame = ctx.borrow.as_ref().map_or(0, |b| b.frame_bytes);
@@ -97,6 +153,7 @@ pub(super) fn translate_function(
         ctx.given = regset_empty();
         ctx.mem_regs.clear();
         ctx.base_reg = None;
+        ctx.folded_ur = None;
         if i == 0 {
             ctx.entry_sets_r1 = stack_top(d) && d.writes == [(LETTER_R, 1)] && crate::pairing::unguarded(d);
         } else if stack_top(d) && ctx.top_again.is_none() {
@@ -121,6 +178,8 @@ pub(super) fn translate_function(
         }
         // Level 3: load from memory before the instruction.
         let before_mem = ctx.loads_before(i, d)?;
+        // Pure-constant ULDC/UMOV folding or zero-spill rematerialization.
+        let before_remat = ctx.remat_before(i, d)?;
         let mut new_items = if let Some(op) = fd.ampere_ops.get(&i) {
             super::ampere::emit(&mut ctx, i, d, op)?
         } else {
@@ -171,6 +230,7 @@ pub(super) fn translate_function(
         let after_mem = ctx.stores_after(i, d)?;
         {
             let mut combined = before_mem;
+            combined.extend(before_remat);
             combined.extend(frame_before);
             combined.extend(new_items);
             combined.extend(frame_after);
@@ -265,11 +325,46 @@ pub(super) fn translate_function(
         // The predicates saved for a life that starts here, and given back after one that ends here.
         let mut around: Vec<Item> = Vec::new();
         for &(k, p) in predicates.saves.get(&i).into_iter().flatten() {
-            around.push(ctx.saved(k, p, i)?);
+            if let Some(slot) = ctx
+                .borrow
+                .as_ref()
+                .and_then(|b| b.save_frame_slots.get(&k))
+                .copied()
+                .filter(|_| !ctx.borrow.as_ref().is_some_and(|b| b.save_regs.contains_key(&(i, k))))
+            {
+                let r = ctx.take(1, None)?;
+                around.push(ctx.written_down(r, p, i)?);
+                ctx.store_frame_word(slot, r, i, format!("mem: save P{p}"), &mut around)?;
+            } else {
+                around.push(ctx.saved(k, p, i)?);
+            }
         }
         around.extend(new_items);
         for &(k, p) in predicates.restores.get(&i).into_iter().flatten() {
-            around.push(ctx.given_back(k, p, i)?);
+            if let Some(slot) = ctx
+                .borrow
+                .as_ref()
+                .and_then(|b| b.save_frame_slots.get(&k))
+                .copied()
+                .filter(|_| !ctx.borrow.as_ref().is_some_and(|b| b.save_regs.contains_key(&(i, k))))
+            {
+                let r = ctx.take(1, None)?;
+                ctx.load_frame_word(slot, r, i, format!("mem: restore P{p}"), &mut around)?;
+                around.last_mut().unwrap().then = Some(ARRIVES);
+                let word = assemble::assemble(
+                    "r2p__RIR",
+                    &[
+                        ("Ra", assemble::OpVal::Int(r)),
+                        ("Sb", assemble::OpVal::Int(1 << p)),
+                    ],
+                )
+                .ok_or_else(|| Refused("cannot assemble R2P for frame restore".into()))?;
+                let mut item = Item::new(word, i, "restore", true);
+                item.more_writes.push((crate::decode::LETTER_P, p));
+                around.push(item);
+            } else {
+                around.push(ctx.given_back(k, p, i)?);
+            }
         }
         // The accumulators of pairs brought to the state the instruction, or what follows it, takes them in.
         if let Some(plan) = ctx.q {
@@ -278,10 +373,26 @@ pub(super) fn translate_function(
             around.splice(0..0, before);
             around.extend(after);
         }
+        // Compact mode: SESE region epilogues (at `exit`) and prologues (at `entry`), prepended
+        // before instruction `i` so branches targeting `entry`/`exit` land on them.
+        let mut prefix_len = 0usize;
+        if compact.is_some() {
+            let mut prefix = ctx.emit_region_epilogue(i)?;
+            let (prologue, entry_needs_wait) = ctx.emit_region_prologue(i)?;
+            prefix.extend(prologue);
+            prefix_len = prefix.len();
+            if prefix_len > 0 {
+                around.splice(0..0, prefix);
+            }
+            if entry_needs_wait {
+                around[prefix_len].word |= 63u128 << WAIT;
+            }
+        }
         // The lane read is the first item of instruction 0: offset 0 stays where it was (a return
         // within the section counts from there), and a branch to offset 0 reads the lane again.
         // Level 3: the stack pointer starts under the frame. With room to be made, how large
         // the frame is is known at the end: `lower_item_idx`.
+        let kept_in_frame = compact.is_some_and(|c| !c.kept_frame_slots.is_empty());
         if i == 0 && (frame > 0 || (has_room && ctx.entry_sets_r1)) {
             let lower_frame = frame.max(16);
             let iadd = assemble::assemble(
@@ -298,6 +409,9 @@ pub(super) fn translate_function(
             r1_item.what_detail = Some(format!("mem: R1 -= {}", lower_frame));
             around.push(r1_item);
             ctx.lower_item_idx = Some(items.len() + around.len() - 1);
+            if kept_in_frame {
+                around.extend(ctx.kept_for_rows_to_frame()?);
+            }
         }
         if i == 0 && fd.needs_lane && ctx.lane_at.is_some() {
             let lane_reg = ctx.lane()?;
@@ -316,7 +430,7 @@ pub(super) fn translate_function(
             if has_product_non_pair {
                 first.extend(ctx.kept()?);
             }
-            if ctx.q.is_some() {
+            if ctx.q.is_some() && !kept_in_frame {
                 first.extend(ctx.kept_for_rows()?);
             }
             around.splice(0..0, first);
@@ -344,6 +458,7 @@ pub(super) fn translate_function(
                 ));
                 remaining = remaining.saturating_sub(15);
             }
+            prefix_len += nothing.len();
             around.splice(0..0, nothing);
         }
         // What the instruction waited for, the first instruction of what it became waits for: a
@@ -362,7 +477,35 @@ pub(super) fn translate_function(
                 at_instr.insert(r);
             }
         }
+        if let Some(c) = compact {
+            for &(k, _) in predicates.saves.get(&i).into_iter().flatten() {
+                if c.save_needs_wait.contains(&(i, k))
+                    && let Some(&sr) = c.save_reg_at.get(&(i, k))
+                {
+                    at_instr.insert(sr);
+                }
+            }
+            if let Some(&(_, Some(k))) = predicates.scratch_at.get(&i)
+                && c.save_needs_wait.contains(&(i, k))
+                && let Some(&sr) = c.save_reg_at.get(&(i, k))
+            {
+                at_instr.insert(sr);
+            }
+        }
         if let Some(ref borrow) = ctx.borrow {
+            for &(k, _) in predicates.saves.get(&i).into_iter().flatten() {
+                if borrow.save_needs_wait.contains(&(i, k))
+                    && let Some(&sr) = borrow.save_regs.get(&(i, k))
+                {
+                    at_instr.insert(sr);
+                }
+            }
+            if let Some(&(_, Some(k))) = predicates.scratch_at.get(&i)
+                && borrow.save_needs_wait.contains(&(i, k))
+                && let Some(&sr) = borrow.save_regs.get(&(i, k))
+            {
+                at_instr.insert(sr);
+            }
             // A held uniform predicate's register, where it is written and that register is
             // one of the program's (not above).
             for &(q, _p, _reads, writes) in predicates.held.get(&i).into_iter().flatten() {
@@ -376,21 +519,34 @@ pub(super) fn translate_function(
         }
         if let Some(ref borrow) = ctx.borrow {
             let mut mine: HashSet<u32> = HashSet::new();
+            let mut needs_wait = false;
+            let wait_free = borrow.homed_wait_free.get(i).copied().unwrap_or(0);
             for &(l, u) in &d.writes {
                 if l == LETTER_U
-                    && let Some(&r) = borrow.homes.get(&u)
+                    && let Some(r) = borrow.home_at(i, u)
                 {
                     mine.insert(r);
+                    if u >= 63 || (wait_free >> u) & 1 == 0 {
+                        needs_wait = true;
+                    }
                 }
             }
             if let Some(&pool_r) = ctx.pool_taken.get(&i) {
                 mine.insert(pool_r);
-                mine.insert(pool_r + 1);
+                if ctx.pool_width.get(&i).copied().unwrap_or(2) > 1 {
+                    mine.insert(pool_r + 1);
+                }
+                needs_wait = true;
             }
-            mine.extend(&at_instr);
+            if !at_instr.is_empty() {
+                mine.extend(&at_instr);
+                needs_wait = true;
+            }
             if !mine.is_empty() {
-                around[0].word |= 63u128 << WAIT;
-                for item in &mut around {
+                if needs_wait {
+                    around[prefix_len].word |= 63u128 << WAIT;
+                }
+                for item in &mut around[prefix_len..] {
                     item.borrows.clone_from(&mine);
                 }
             }
@@ -438,7 +594,7 @@ pub(super) fn translate_function(
     }
     for (branch, places) in &fd.tables {
         let within = |offset: u64| offset.is_multiple_of(16) && offset < 16 * fd.src.len() as u64;
-        if !within(*branch) || fd.src[(*branch / 16) as usize].name != "brx_" {
+        if !within(*branch) || !matches!(fd.src[(*branch / 16) as usize].name, "brx_" | "brxu_") {
             return Err(Refused(format!(
                 "a jump table for 0x{:x}, which is not a branch through a register",
                 branch
@@ -467,7 +623,7 @@ pub(super) fn translate_function(
                 .filter(|&&(l, _)| l == LETTER_R)
                 .map(|&(_, r)| r)
                 .collect();
-            if !written.is_disjoint(used) && unannounced(d70) && !item.covered {
+            if item.changed && !written.is_disjoint(&item.borrows) && unannounced(d70) && !item.covered {
                 // Borrowed leaves out the registers the program writes so; this is for
                 // what the translation made of an instruction. A covered instruction is
                 // part of a sequence whose later instruction says when the result is there,
@@ -531,8 +687,17 @@ pub(super) fn translate_function(
     }
 
     let relocate = return_addresses(&mut items, &targets, fd)?;
-    schedule(&mut items, &targets)?;
-    let (code, new_of, count) = finish(&mut items, &fd.src, ctx.next_register, ctx.dec70)?;
+    schedule_with_options(&mut items, &targets, &fd.tables, list_schedule, reloc_origins)?;
+    let final_next = ctx.next_register.max(
+        ctx.borrow
+            .as_ref()
+            .and_then(|b| b.used.iter().copied().max())
+            .map_or(0, |r| r + 1),
+    );
+    if final_next > 253 && final_next > fd.highest + 1 {
+        return Err(Refused("more registers than there are".into()));
+    }
+    let (code, new_of, count) = finish(&mut items, &fd.src, final_next, ctx.dec70)?;
     let frame_bytes = ctx.borrow.as_ref().map_or(0, |b| b.frame_bytes);
     let lives = lives(predicates, hold_at, ctx.borrow.as_deref(), &ctx.given_at, &ctx.spilled);
     Ok(TransResult {
@@ -585,6 +750,15 @@ fn lives(
         for (u, r) in homes {
             let span = b.spans.get(&u).map_or_else(Vec::new, |span| offsets(span));
             lives.push((i64::from(u), i64::from(r), "home", span));
+        }
+        let mut wl: Vec<(u32, u32, &[usize])> = b
+            .web_lives
+            .iter()
+            .map(|(u, r, s)| (*u, *r, s.as_slice()))
+            .collect();
+        wl.sort_by_key(|&(u, r, s)| (u, s.first().copied().unwrap_or(0), r));
+        for (u, r, span) in wl {
+            lives.push((i64::from(u), i64::from(r), "home", offsets(span)));
         }
         let mut given: Vec<_> = given_at.iter().collect();
         given.sort_unstable();

@@ -6,14 +6,14 @@ use std::fmt::Write as _;
 
 use super::body::Body;
 use super::lane::Lane;
-use super::types::{Fp8, ScaledKind};
+use super::types::{ByteElement, Form, Fp8, ScaledKind};
 
 impl<'a> Body<'a> {
     /// FP8 `mma.m16n8k32` with f16 (`half == true`) or f32 accumulators, on Volta's tensor cores.
     /// A thread holds, in each register of A and of B, four consecutive k of its row or column
-    /// (and the same k in both). Their halves two by two are the operands of an FP16 `mma.m16n8k8`,
-    /// whose layout gives a thread two k: four such products in a row, for bytes 0-1 and 2-3 of
-    /// the first sixteen k and of the last sixteen.
+    /// (and the same k in both). When operands come from plain `ldmatrix` with `aligned_rows`,
+    /// uses direct 16-byte row/column loads (`mma.m8n8k4.row.col`, zero data shuffles); otherwise
+    /// decodes in place and runs four FP16 `mma.m16n8k8` products.
     pub(super) fn mma_fp8(
         &mut self,
         half: bool,
@@ -24,6 +24,67 @@ impl<'a> Body<'a> {
         b: &[&str],
         c: &[&str],
     ) {
+        if !half
+            && self.options.aligned_rows
+            && a.chunks(2).zip(b).any(|(a_pair, &b_reg)| self.plan.in_halves(a_pair, b_reg))
+        {
+            let a_elem = ByteElement::from_fp8(a_type);
+            let b_elem = ByteElement::from_fp8(b_type);
+            let mut result: Vec<String> = self.recall(Form::Wide, c).unwrap_or_else(|| {
+                c.iter().chain(c).map(|name| name.to_string()).collect()
+            });
+            for (a_pair, &b_reg) in a.chunks(2).zip(b) {
+                if self.plan.in_halves(a_pair, b_reg) {
+                    let a0 = self.plan.origin_reg(a_pair[0]).to_string();
+                    let a1 = self.plan.origin_reg(a_pair[1]).to_string();
+                    let bc = self.plan.origin_reg(b_reg).to_string();
+                    let a_words = self.load_rows(&a0, &a1);
+                    let b_words = self.load_cols(&bc);
+                    let (a_c64, a_const) = self.byte_elem_consts(a_elem);
+                    let (b_c64, b_const) = if b_elem == a_elem {
+                        (a_c64.clone(), a_const.clone())
+                    } else {
+                        self.byte_elem_consts(b_elem)
+                    };
+                    for step in 0..4 {
+                        let [af0, af1] =
+                            self.byte_word_to_f16x2(a_elem, &a_words[step], a_c64.as_deref(), a_const.as_deref());
+                        let [bf0, bf1] =
+                            self.byte_word_to_f16x2(b_elem, &b_words[step], b_c64.as_deref(), b_const.as_deref());
+                        let next: [String; 8] = self.fresh_n();
+                        emit!(
+                            self,
+                            "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {{{}}}, {{{af0}, {af1}}}, {{{bf0}, {bf1}}}, {{{}}};",
+                            next.join(", "),
+                            result.join(", "),
+                        );
+                        result = next.to_vec();
+                    }
+                } else {
+                    let upper = self.fp8_halves(a_type, a_pair[0]);
+                    let lower = self.fp8_halves(a_type, a_pair[1]);
+                    let bh = self.fp8_halves(b_type, b_reg);
+                    for part in 0..2 {
+                        result = self
+                            .volta_pair::<8>("f32.f16.f16.f32", &[&upper[part], &lower[part]], &bh[part], &result)
+                            .to_vec();
+                    }
+                }
+            }
+            let odd = self.lane(Lane::Has(1));
+            for name in d {
+                self.written(name);
+            }
+            for (at, name) in d.iter().enumerate() {
+                if *name != "_" {
+                    emit!(self, "selp.b32 {name}, {}, {}, {odd};", result[4 + at], result[at]);
+                }
+            }
+            if !d.contains(&"_") {
+                self.remember(Form::Wide, d, &result);
+            }
+            return;
+        }
         let mut of_a = Vec::new();
         for rows in a.chunks(2) {
             let (upper, lower) = (self.fp8_halves(a_type, rows[0]), self.fp8_halves(a_type, rows[1]));
@@ -153,16 +214,10 @@ impl<'a> Body<'a> {
             self.scratch_predicate = true;
             emit!(self, "add.u32 {exp}, {byte}, 896;");
             emit!(self, "shl.b32 {hi}, {exp}, 20;"); // bits 30:20 of hi word = exponent bits 10:0
+            emit!(self, "setp.eq.u32 %vf_n, {byte}, 0xff;");
+            emit!(self, "selp.b32 {hi}, 0x7ff80000, {hi}, %vf_n;");
             emit!(self, "mov.b32 {lo}, 0;");
             emit!(self, "mov.b64 {result}, {{{lo}, {hi}}};");
-            // Byte 0xff: set NaN.
-            let nan = self.fresh_wide();
-            emit!(self, "setp.eq.u32 %vf_n, {byte}, 0xff;");
-            let [nan_hi2, nan_lo2]: [String; 2] = self.fresh_n();
-            emit!(self, "mov.b32 {nan_hi2}, 0x7ff80000;");
-            emit!(self, "mov.b32 {nan_lo2}, 0;");
-            emit!(self, "mov.b64 {nan}, {{{nan_lo2}, {nan_hi2}}};");
-            emit!(self, "selp.b64 {result}, {nan}, {result}, %vf_n;");
             result
         }
     }
@@ -275,9 +330,7 @@ impl<'a> Body<'a> {
         for i in 0..4 {
             let f64_sum = self.fresh_wide();
             emit!(self, "cvt.f64.f32 {f64_sum}, {};", block_sums[i]);
-            let scaled = self.fresh_wide();
-            emit!(self, "mul.f64 {scaled}, {f64_sum}, {};", combined_f64[i]);
-            emit!(self, "add.f64 {}, {}, {scaled};", sums[i], sums[i]);
+            emit!(self, "fma.rn.f64 {}, {f64_sum}, {}, {};", sums[i], combined_f64[i], sums[i]);
         }
 
         for name in d {
@@ -454,9 +507,7 @@ impl<'a> Body<'a> {
                     emit!(self, "mul.f64 {comb}, {sa_f64}, {sb_f64};");
                     let f64_sum = self.fresh_wide();
                     emit!(self, "cvt.f64.f32 {f64_sum}, {};", block_sums[i]);
-                    let scaled = self.fresh_wide();
-                    emit!(self, "mul.f64 {scaled}, {f64_sum}, {comb};");
-                    emit!(self, "add.f64 {}, {}, {scaled};", sums[i], sums[i]);
+                    emit!(self, "fma.rn.f64 {}, {f64_sum}, {comb}, {};", sums[i], sums[i]);
                 }
             }
             self.split();

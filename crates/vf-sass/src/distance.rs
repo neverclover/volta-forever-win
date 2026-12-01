@@ -33,8 +33,19 @@ fn least_in_tables(letter: u8, role: u8, writer: &Decoded, reader_kind: Kind) ->
         }
     }
 
-    // Then try by kind
-    let writer_kind_str = writer.kind.name();
+    // Then try by kind. `IDP` executes on the IMAD/FMAI pipe on sm_70 (4c to IMAD/IDP,
+    // 5c to FXU) even though its class table kind is FXU.
+    let writer_kind_str = if letter == 0 && writer.mnemonic == "IDP" {
+        "IMAD"
+    } else {
+        writer.kind.name()
+    };
+    let reader_str = if letter == 0 && writer.mnemonic == "IDP" && reader_kind == Kind::FXU {
+        // Note: if reader is also IDP (which has kind FXU), IMAD->FXU gives 5c (conservative >= 4c).
+        reader_str
+    } else {
+        reader_str
+    };
     for &(l, r, w, rk, d) in DISTANCES.iter() {
         if l == letter_str && r == role_str && w == writer_kind_str && rk == reader_str {
             return d as u32;
@@ -60,6 +71,12 @@ fn least_in_tables(letter: u8, role: u8, writer: &Decoded, reader_kind: Kind) ->
 /// of the same pipe, 9 to any other; a predicate of DSETP 15 as a guard or to a branch), where
 /// code for sm_80 has 6 and 14 (docs/validation.md, section 8). Port of `Machine.waited`.
 pub fn waited(letter: u8, role: u8, writer: &Decoded, reader_kind: Kind) -> Option<u32> {
+    if writer.kind == Kind::HMMA && letter == 0 && reader_kind != Kind::HMMA {
+        // Volta §7: HMMA.884 last step must be >= 8 cycles (F32) or >= 13 cycles (F16)
+        // before any non-HMMA reader of the product's accumulators.
+        let is_f16 = writer.op_or(crate::generated::fields::OP_DSTFMT, 1) == 0;
+        return Some(if is_f16 { 13 } else { 8 });
+    }
     if !matches!(writer.mnemonic, "DADD" | "DMUL" | "DFMA" | "DSETP") {
         return None;
     }
@@ -73,6 +90,10 @@ pub fn waited(letter: u8, role: u8, writer: &Decoded, reader_kind: Kind) -> Opti
 /// the reader is not seen (it may be the first instruction of a branch's target). Port of
 /// `Machine.waited_longest`.
 pub fn waited_longest(letter: u8, writer: &Decoded) -> Option<u32> {
+    if writer.kind == Kind::HMMA && letter == 0 {
+        let is_f16 = writer.op_or(crate::generated::fields::OP_DSTFMT, 1) == 0;
+        return Some(if is_f16 { 13 } else { 8 });
+    }
     if !matches!(writer.mnemonic, "DADD" | "DMUL" | "DFMA" | "DSETP") {
         return None;
     }

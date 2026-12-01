@@ -6,7 +6,29 @@ use std::collections::HashMap;
 use crate::scan;
 
 use super::types::{Element, Fp8, ScaledKind, address, integer, place_of, type_width};
-use super::{LATER_TYPES, Unsupported};
+use super::{LATER_TYPES, LATER_WMMA_TYPES, Unsupported};
+
+/// Shape and element kind of a non-Volta `wmma.mma.sync.aligned` instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WmmaKind {
+    Int8 {
+        types: String,
+        satfinite: bool,
+        shape: WmmaShape,
+    },
+    Bf16 {
+        shape: WmmaShape,
+    },
+    Tf32,
+    F64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WmmaShape {
+    M16N16K16,
+    M32N8K16,
+    M8N32K16,
+}
 
 /// A tensor-core instruction this module rewrites, with its operands.
 pub(super) enum Tensor<'a> {
@@ -40,6 +62,33 @@ pub(super) enum Tensor<'a> {
         a: Vec<&'a str>,
         b: Vec<&'a str>,
         c: Vec<&'a str>,
+    },
+    /// 4-bit integer MMA (`m8n8k32`, `m16n8k32`, `m16n8k64` on `s4`/`u4` to `s32`): unpacks
+    /// nibbles to 8-bit bytes and accumulates with `dp4a`.
+    Nibbles {
+        a_signed: bool,
+        b_signed: bool,
+        satfinite: bool,
+        d: Vec<&'a str>,
+        a: Vec<&'a str>,
+        b: Vec<&'a str>,
+        c: Vec<&'a str>,
+    },
+    /// Non-Volta `wmma.mma.sync.aligned` (`s8`/`u8`, `bf16`, `tf32`, `f64`).
+    Wmma {
+        kind: WmmaKind,
+        d: Vec<&'a str>,
+        a: Vec<&'a str>,
+        b: Vec<&'a str>,
+        c: Vec<&'a str>,
+    },
+    /// `ldmatrix.sync.aligned.m16n16.{x1,x2}.trans{.shared,.shared::cta}.b8`: 16x16 transposed
+    /// byte matrices (2 destination registers per matrix).
+    LoadM16B8 {
+        shared: bool,
+        r: Vec<&'a str>,
+        base: &'a str,
+        offset: Option<&'a str>,
     },
     /// FP8 `mma.m16n8k32` with f16 (`half == true`) or f32 accumulators: four A registers and two B registers of four bytes.
     Fp8Product {
@@ -100,6 +149,7 @@ pub(super) enum Tensor<'a> {
     /// (the rest is zeros), or, if it is a predicate, that the source is ignored.
     Copy {
         size: u32,
+        cg: bool,
         to: (&'a str, u32),
         from: (&'a str, u32),
         amount: Option<&'a str>,
@@ -126,10 +176,13 @@ pub(super) enum Tensor<'a> {
 /// The opcode is a tensor-core instruction that Volta lacks.
 pub(super) fn is_tensor(opcode: &str) -> bool {
     let volta = opcode.starts_with("mma.sync.aligned.m8n8k4.") && !opcode.contains(".f64");
-    !volta
-        && ["mma.", "ldmatrix.", "movmatrix.", "stmatrix."]
-            .iter()
-            .any(|prefix| opcode.starts_with(prefix))
+    let later_wmma = opcode.starts_with("wmma.mma.sync.aligned.")
+        && opcode.split('.').any(|word| LATER_WMMA_TYPES.contains(&word));
+    later_wmma
+        || (!volta
+            && ["mma.", "ldmatrix.", "movmatrix.", "stmatrix."]
+                .iter()
+                .any(|prefix| opcode.starts_with(prefix)))
 }
 
 /// The opcode is another instruction this module rewrites: an asynchronous copy, a conversion to
@@ -145,6 +198,42 @@ pub(super) fn is_branch(opcode: &str) -> bool {
     matches!(opcode.split('.').next(), Some("bra" | "brx"))
 }
 
+/// Parse `min`/`max` float bound modifiers:
+/// `{min,max}{.ftz}{.NaN}{.xorsign.abs}.{f16,f16x2,bf16,bf16x2,f32}`.
+/// Returns `(op, ftz, nan, xorsign_abs, ty)`.
+pub(super) fn parse_bound<'a>(words: &[&'a str]) -> Option<(&'a str, bool, bool, bool, &'a str)> {
+    let (&op, rest) = words.split_first()?;
+    if !matches!(op, "min" | "max") {
+        return None;
+    }
+    let (&ty, mut mid) = rest.split_last()?;
+    if !matches!(ty, "f16" | "f16x2" | "bf16" | "bf16x2" | "f32") {
+        return None;
+    }
+    let mut ftz = false;
+    let mut nan = false;
+    let mut xorsign_abs = false;
+    if let Some((&"ftz", tail)) = mid.split_first() {
+        if matches!(ty, "bf16" | "bf16x2") {
+            return None;
+        }
+        ftz = true;
+        mid = tail;
+    }
+    if let Some((&"NaN", tail)) = mid.split_first() {
+        nan = true;
+        mid = tail;
+    }
+    if let ["xorsign", "abs"] = mid {
+        xorsign_abs = true;
+        mid = &[];
+    }
+    if !mid.is_empty() {
+        return None;
+    }
+    Some((op, ftz, nan, xorsign_abs, ty))
+}
+
 /// The opcode is an instruction of a later target with a plain equivalent on Volta, or with none of
 /// these forms and then refused: see `Body::plain`.
 pub(super) fn is_plain(opcode: &str) -> bool {
@@ -154,23 +243,23 @@ pub(super) fn is_plain(opcode: &str) -> bool {
     }
     opcode.starts_with("mbarrier.")
         || opcode.starts_with("cp.async.mbarrier.")
+        || opcode.starts_with("fence.mbarrier_init")
+        || opcode.starts_with("cvt.pack.")
         || opcode.starts_with("griddepcontrol.")
         || opcode.starts_with("redux.sync.")
         || opcode.starts_with("createpolicy.")
         || opcode.contains(".relu.")
         || opcode.ends_with(".f32x2")
         || half_bound(&words)
+        || parse_bound(&words).is_some_and(|(_, _, _, xorsign_abs, ty)| ty == "f32" && xorsign_abs)
         || LATER_TYPES.iter().any(|kind| opcode.contains(kind))
         || (matches!(words[0], "ld" | "st")
             && (opcode.contains(".L2::") || opcode.contains(".volatile.local") || wide(&words).is_some()))
 }
 
-/// `min` or `max` of halves, with or without `.NaN`: instructions from sm_80 on.
+/// `min` or `max` of halves, with optional `.ftz`, `.NaN`, `.xorsign.abs`: instructions from sm_80 on.
 pub(super) fn half_bound(words: &[&str]) -> bool {
-    matches!(
-        words,
-        ["min" | "max", "f16" | "f16x2"] | ["min" | "max", "NaN", "f16" | "f16x2"]
-    )
+    parse_bound(words).is_some_and(|(_, _, _, _, ty)| matches!(ty, "f16" | "f16x2"))
 }
 
 /// For a load or store of more than 128 bits: the number of registers and the bytes of each.
@@ -425,13 +514,31 @@ pub(super) fn parse<'a>(
             // `satfinite` taken out: see `integer_form`.
             _ => {
                 let (form, satfinite) = integer_form(&qualifiers);
+                let [shape, "row", "col", "s32", a_type, b_type, "s32"] = form[..] else {
+                    return Err(unsupported("no Volta sequence for this form"));
+                };
+                if matches!(a_type, "s4" | "u4") && matches!(b_type, "s4" | "u4") {
+                    let valid = matches!(
+                        (shape, lengths),
+                        ("m8n8k32", [2, 1, 1, 2]) | ("m16n8k32", [4, 2, 1, 4]) | ("m16n8k64", [4, 4, 2, 4])
+                    );
+                    if !valid {
+                        return Err(unsupported("no Volta sequence for this form"));
+                    }
+                    return Ok(Tensor::Nibbles {
+                        a_signed: a_type == "s4",
+                        b_signed: b_type == "s4",
+                        satfinite,
+                        d: d.clone(),
+                        a: a.clone(),
+                        b: b.clone(),
+                        c: c.clone(),
+                    });
+                }
                 let dot = |element: &str| match element {
                     "s8" => Some("s32"),
                     "u8" => Some("u32"),
                     _ => None,
-                };
-                let [shape, "row", "col", "s32", a_type, b_type, "s32"] = form[..] else {
-                    return Err(unsupported("no Volta sequence for this form"));
                 };
                 let ampere = match (shape, lengths) {
                     ("m8n8k16", [2, 1, 1, 2]) => false,
@@ -463,6 +570,62 @@ pub(super) fn parse<'a>(
                 })
             }
         }
+    } else if opcode.starts_with("wmma.mma.sync.aligned.") {
+        // wmma.mma.sync.aligned.{row,col}.{row,col}.{shape}.{types...}{.satfinite}
+        let wquals: Vec<&str> = opcode.split('.').skip(4).collect();
+        let vectors: Option<Vec<Vec<&str>>> = parts.iter().map(|part| scan::vector(part)).collect();
+        let (d, a, b, c) = match vectors.as_deref() {
+            Some([d, a, b, c]) => (d, a, b, c),
+            _ => return Err(unsupported("operands not recognised")),
+        };
+        let lengths = [d.len(), a.len(), b.len(), c.len()];
+        let (alayout, blayout, rest) = match wquals[..] {
+            [al @ ("row" | "col"), bl @ ("row" | "col"), ref rest @ ..] => (al, bl, rest),
+            _ => return Err(unsupported("no Volta sequence for this form")),
+        };
+        let _ = (alayout, blayout);
+        // Strip optional `.satfinite` from end or before dtype.
+        let (core, satfinite) = match rest {
+            [shape, "satfinite", tail @ ..] => ([&[*shape], tail].concat(), true),
+            [head @ .., "satfinite"] => (head.to_vec(), true),
+            _ => (rest.to_vec(), false),
+        };
+        let kind = match core[..] {
+            ["m8n8k4", "f64", "f64", "f64", "f64"] if !satfinite && lengths == [2, 1, 1, 2] => WmmaKind::F64,
+            ["m16n16k8", "f32", "tf32", "tf32", "f32"] if !satfinite && lengths == [8, 4, 4, 8] => WmmaKind::Tf32,
+            ["m16n16k16", "f32", "bf16", "bf16", "f32"] if !satfinite && lengths == [8, 4, 4, 8] => WmmaKind::Bf16 {
+                shape: WmmaShape::M16N16K16,
+            },
+            ["m32n8k16", "f32", "bf16", "bf16", "f32"] if !satfinite && lengths == [8, 8, 2, 8] => WmmaKind::Bf16 {
+                shape: WmmaShape::M32N8K16,
+            },
+            ["m8n32k16", "f32", "bf16", "bf16", "f32"] if !satfinite && lengths == [8, 2, 8, 8] => WmmaKind::Bf16 {
+                shape: WmmaShape::M8N32K16,
+            },
+            [shape, "s32", a_t @ ("s8" | "u8"), b_t @ ("s8" | "u8"), "s32"] => {
+                let wshape = match (shape, lengths) {
+                    ("m16n16k16", [8, 2, 2, 8]) => WmmaShape::M16N16K16,
+                    ("m32n8k16", [8, 4, 1, 8]) => WmmaShape::M32N8K16,
+                    ("m8n32k16", [8, 1, 4, 8]) => WmmaShape::M8N32K16,
+                    _ => return Err(unsupported("no Volta sequence for this form")),
+                };
+                let ta = if a_t == "s8" { "s32" } else { "u32" };
+                let tb = if b_t == "s8" { "s32" } else { "u32" };
+                WmmaKind::Int8 {
+                    types: format!("{ta}.{tb}"),
+                    satfinite,
+                    shape: wshape,
+                }
+            }
+            _ => return Err(unsupported("no Volta sequence for this form")),
+        };
+        Ok(Tensor::Wmma {
+            kind,
+            d: d.clone(),
+            a: a.clone(),
+            b: b.clone(),
+            c: c.clone(),
+        })
     } else if opcode.starts_with("stmatrix.sync.aligned.") {
         let (count, transposed) = match qualifiers[..] {
             ["m8n8", count, "shared" | "shared::cta", "b16"] => (count, false),
@@ -486,17 +649,46 @@ pub(super) fn parse<'a>(
     } else if opcode.starts_with("ldmatrix.") {
         // The shape is written first (`m8n8.x4.trans`) or after the count and `trans` (`x4.trans.m8n8`).
         let mut qualifiers = qualifiers;
-        if let Some(at) = qualifiers.iter().position(|qualifier| *qualifier == "m8n8") {
+        if let Some(at) = qualifiers
+            .iter()
+            .position(|qualifier| matches!(*qualifier, "m8n8" | "m8n16" | "m16n16"))
+        {
             qualifiers[..=at].rotate_right(1);
         }
         // nvcc also emits trans.m8n8.x4; after moving the shape first the count follows trans.
-        if matches!(qualifiers[..], ["m8n8", "trans", "x1" | "x2" | "x4", ..]) {
+        if matches!(
+            qualifiers[..],
+            ["m8n8" | "m8n16" | "m16n16", "trans", "x1" | "x2" | "x4", ..]
+        ) {
             qualifiers.swap(1, 2);
         }
+        // m16n16.{x1,x2}.trans{.shared,.shared::cta}.b8: 16x16 transposed byte matrices (2 regs/matrix).
+        if let Some((count, shared)) = match qualifiers[..] {
+            ["m16n16", count @ ("x1" | "x2"), "trans", "b8"] => Some((count, false)),
+            ["m16n16", count @ ("x1" | "x2"), "trans", "shared" | "shared::cta", "b8"] => Some((count, true)),
+            _ => None,
+        } {
+            let count = matrix_count(count).ok_or_else(|| unsupported("matrix count not recognised"))?;
+            return match parts[..] {
+                [r, p] => match (scan::vector(r), address(p)) {
+                    (Some(r), Some((base, offset))) if r.len() == 2 * count => Ok(Tensor::LoadM16B8 {
+                        shared,
+                        r,
+                        base,
+                        offset,
+                    }),
+                    _ => Err(unsupported("operands not recognised")),
+                },
+                _ => Err(unsupported("operands not recognised")),
+            };
+        }
+        // m8n16.{x1,x2,x4}{.shared,.shared::cta}.b8 has 8 rows x 16 bytes = identical memory layout to m8n8.b16!
         let (count, transposed, shared) = match qualifiers[..] {
-            ["m8n8", count, "b16"] => (count, false, false),
+            ["m8n8", count, "b16"] | ["m8n16", count, "b8"] => (count, false, false),
             ["m8n8", count, "trans", "b16"] => (count, true, false),
-            ["m8n8", count, "shared" | "shared::cta", "b16"] => (count, false, true),
+            ["m8n8", count, "shared" | "shared::cta", "b16"] | ["m8n16", count, "shared" | "shared::cta", "b8"] => {
+                (count, false, true)
+            }
             ["m8n8", count, "trans", "shared" | "shared::cta", "b16"] => (count, true, true),
             _ => return Err(unsupported("no Volta sequence for this form")),
         };
@@ -535,8 +727,20 @@ pub(super) fn parse<'a>(
             _ => return Err(unsupported("operands not recognised")),
         };
         match (words[2], plain, place_of(to), place_of(from), integer(size)) {
-            ("ca", true, Some(to), Some(from), Some(size @ (4 | 8 | 16)))
-            | ("cg", true, Some(to), Some(from), Some(size @ 16)) => Ok(Tensor::Copy { size, to, from, amount }),
+            ("ca", true, Some(to), Some(from), Some(size @ (4 | 8 | 16))) => Ok(Tensor::Copy {
+                size,
+                cg: false,
+                to,
+                from,
+                amount,
+            }),
+            ("cg", true, Some(to), Some(from), Some(size @ 16)) => Ok(Tensor::Copy {
+                size,
+                cg: true,
+                to,
+                from,
+                amount,
+            }),
             _ => Err(unsupported("no Volta sequence for this form")),
         }
     } else if let Some(plain) = match opcode {

@@ -39,8 +39,11 @@ pub(super) enum Lane {
     /// For `movmatrix`, the lanes that hold the elements `(2 * thread, group)` and
     /// `(2 * thread + 1, group)`: `8 * thread + group / 2`, plus 4.
     Transposed(bool),
-    /// Shift that brings the element of column `group` to the low half: `16 * (group & 1)`.
-    TransposedShift,
+    /// Byte-permutation selector for `movmatrix`: `0x7632` if `group & 1`, else `0x5410`.
+    TransposedMask,
+    /// Byte-permutation selectors for `columns()`: `(0x7632, 0x5410)` if `lane & 8`, else `(0x5410, 0x7632)`.
+    ColFirst,
+    ColSecond,
     /// Half of the warp: `lane >> 4`.
     Half,
     /// The other half: `(lane >> 4) ^ 1`.
@@ -91,12 +94,32 @@ pub(super) enum Lane {
     /// The same when x's B is matrix `.0` and y's matrix `.1` of one `ldmatrix`: `QColumnOf(.0)`
     /// where `h` is clear, `QColumnOf(.1)` where it is set.
     QColumns(u32, u32),
+    /// For a pair with transposed B (`docs/pairs.md`, section 2): byte offset `8 * sc = (lane & 4) << 1`.
+    QTransOffset,
+    /// For a pair with transposed B: lane giving row `4 * half + (lane & 3)` of matrix `matrix`,
+    /// `8 * matrix + 4 * half + thread`.
+    QTransRowOf(u32, u32),
+    /// The same when x's transposed B is matrix `.0` and y's is matrix `.1` of one `ldmatrix.trans`:
+    /// `QTransRowOf(.0, half)` where `h` is clear, `QTransRowOf(.1, half)` where `h` is set.
+    QTransRows(u32, u32, u32),
     /// `pi(lane) = 16sr + 8h + 4k0 + 2sc + k1`: the lane whose value in Turing's layout a lane holds
     /// for a pair (the index that takes a register to that state).
     QForward,
     /// `pi^-1(lane)`, with `bn` bit n of the lane: `16 b3 + 8 b4 + 4 b1 + 2 b0 + b2`: the index that
     /// takes a register of a pair back to Turing's layout.
     QBack,
+    /// For register-sourced Q-layout A rows: Turing lane holding word `word` (0..4) of row `QRow`,
+    /// `(QRow << 2) | word`.
+    QRow4(u32),
+    /// For register-sourced Q-layout B cols: Turing lane holding word `word` (0..4) of col `lane & 7`,
+    /// `((lane & 7) << 2) | word`.
+    QCol4(u32),
+    /// For BF16 paired slow-path scalar fallback in Q layout: lane holding `QCols` of
+    /// `Bx`/`By` column `2*t_T + {0,1}`, `(lane & 6) | mask` (`mask` in `{0, 1, 16, 17}`).
+    QSlowCol(u32),
+    /// For `ldmatrix.m16n16.trans.b8`: lane holding row `4 * thread + (n & 3)` of matrix `n >> 2`
+    /// (`16 * (n >> 2) + 4 * thread + (n & 3)`).
+    M16Row(u32),
     /// For NVFP4 split-octet lowering: the Turing lane holding block pair `pair` (0 or 1) of
     /// A/B operands for this split-octet lane: `(lane & 16) | ((lane & 3) << 2) | ((lane & 8) >> 3) | (2 * pair)`.
     Nvf4Src(u32),
@@ -131,7 +154,9 @@ impl Lane {
             Lane::ColumnOf(n) => format!("%vf_lt{n}"),
             Lane::ColumnOffset => "%vf_o2".to_string(),
             Lane::Transposed(odd) => format!("%vf_v{}", odd as u32),
-            Lane::TransposedShift => "%vf_vs".to_string(),
+            Lane::TransposedMask => "%vf_vm".to_string(),
+            Lane::ColFirst => "%vf_cf".to_string(),
+            Lane::ColSecond => "%vf_cs".to_string(),
             Lane::Half => "%vf_h".to_string(),
             Lane::OtherHalf => "%vf_hn".to_string(),
             Lane::Half2 => "%vf_h2".to_string(),
@@ -152,8 +177,17 @@ impl Lane {
             Lane::QRows(first, second) => format!("%vf_yp{first}{second}"),
             Lane::QColumnOf(n) => format!("%vf_yb{n}"),
             Lane::QColumns(first, second) => format!("%vf_yc{first}{second}"),
+            Lane::QTransOffset => "%vf_yco".to_string(),
+            Lane::QTransRowOf(0, 0) => Lane::Thread.name(),
+            Lane::QTransRowOf(matrix, half) => format!("%vf_ytr{matrix}_{half}"),
+            Lane::QTransRows(first, second, half) => format!("%vf_yts{first}{second}_{half}"),
             Lane::QForward => "%vf_yq".to_string(),
             Lane::QBack => "%vf_yt".to_string(),
+            Lane::QRow4(w) => format!("%vf_yr{w}"),
+            Lane::QCol4(w) => format!("%vf_yk{w}"),
+            Lane::QSlowCol(m) => format!("%vf_ysl{m}"),
+            Lane::M16Row(0) => Lane::PairOffset.name(),
+            Lane::M16Row(n) => format!("%vf_m16r{n}"),
             Lane::Nvf4Src(pair) => format!("%vf_ns{pair}"),
             Lane::ScaledSa(tid) => format!("%vf_sa{tid}"),
             Lane::ScaledSb(col_idx, tid) => format!("%vf_sb{col_idx}_{tid}"),
@@ -172,7 +206,12 @@ impl Lane {
             Lane::QRowOf(0) => Lane::QRow,
             Lane::QRows(first, second) if first == second => Lane::QRowOf(first).canonical(),
             Lane::QColumns(first, second) if first == second => Lane::QColumnOf(first),
+            Lane::QTransRowOf(0, 0) => Lane::Thread,
+            Lane::QTransRows(first, second, half) if first == second => {
+                Lane::QTransRowOf(first, half).canonical()
+            }
             Lane::Shift(4) => Lane::Half,
+            Lane::M16Row(0) => Lane::PairOffset,
             other => other,
         }
     }
@@ -180,8 +219,10 @@ impl Lane {
     pub(super) fn needs(self) -> Vec<Lane> {
         match self {
             Lane::Id => vec![],
-            Lane::Thread | Lane::Group | Lane::Bit(_) | Lane::GroupStart | Lane::TransposedShift => vec![Lane::Id],
+            Lane::Thread | Lane::Group | Lane::Bit(_) | Lane::GroupStart => vec![Lane::Id],
             Lane::Has(mask) => vec![Lane::Bit(mask)],
+            Lane::TransposedMask => vec![Lane::Has(4)],
+            Lane::ColFirst | Lane::ColSecond => vec![Lane::Has(8)],
             Lane::Columns(false) => vec![Lane::Id, Lane::Thread],
             Lane::Columns(true) => vec![Lane::Columns(false)],
             Lane::InGroup(_) => vec![Lane::GroupStart],
@@ -213,8 +254,22 @@ impl Lane {
             Lane::QColumns(first, second) => {
                 vec![Lane::QColumnOf(first), Lane::QColumnOf(second), Lane::Has(16)]
             }
+            Lane::QTransOffset => vec![Lane::Bit(4)],
+            Lane::QTransRowOf(_, _) => vec![Lane::Thread],
+            Lane::QTransRows(first, second, half) => vec![
+                Lane::QTransRowOf(first, half),
+                Lane::QTransRowOf(second, half),
+                Lane::Has(16),
+            ],
             Lane::QForward => vec![Lane::Id, Lane::Shift(3)],
             Lane::QBack => vec![Lane::Id, Lane::Shift(1), Lane::Half, Lane::Shift(3)],
+            Lane::QRow4(0) => vec![Lane::QRow],
+            Lane::QRow4(_) => vec![Lane::QRow4(0)],
+            Lane::QCol4(0) => vec![Lane::QColumnOf(0)],
+            Lane::QCol4(_) => vec![Lane::QCol4(0)],
+            Lane::QSlowCol(0) => vec![Lane::Id],
+            Lane::QSlowCol(_) => vec![Lane::QSlowCol(0)],
+            Lane::M16Row(_) => vec![Lane::PairOffset],
             Lane::Nvf4Src(0) => vec![Lane::Bit(8), Lane::PairOffset, Lane::Bit(16)],
             Lane::Nvf4Src(_) => vec![Lane::Nvf4Src(0)],
             Lane::ScaledSa(0) => vec![Lane::Id, Lane::Bit(4), Lane::Bit(24)],
@@ -249,7 +304,9 @@ impl Lane {
             Lane::ColumnOffset => format!("shl.b32 {d}, {g}, 1;"),
             Lane::Transposed(false) => format!("shr.u32 {d}, {l}, 3;\n\tor.b32 {d}, {d}, {};", Lane::Thread8.name()),
             Lane::Transposed(true) => format!("or.b32 {d}, {}, 4;", Lane::Transposed(false).name()),
-            Lane::TransposedShift => format!("and.b32 {d}, {l}, 4;\n\tshl.b32 {d}, {d}, 2;"),
+            Lane::TransposedMask => format!("selp.b32 {d}, 0x7632, 0x5410, {};", Lane::Has(4).name()),
+            Lane::ColFirst => format!("selp.b32 {d}, 0x7632, 0x5410, {};", Lane::Has(8).name()),
+            Lane::ColSecond => format!("selp.b32 {d}, 0x5410, 0x7632, {};", Lane::Has(8).name()),
             Lane::Half => format!("shr.u32 {d}, {l}, 4;"),
             Lane::OtherHalf => format!("xor.b32 {d}, {}, 1;", Lane::Half.name()),
             Lane::Half2 => format!("shl.b32 {d}, {}, 1;", Lane::Half.name()),
@@ -337,6 +394,16 @@ impl Lane {
                 Lane::QColumnOf(first).name(),
                 Lane::Has(16).name()
             ),
+            Lane::QTransOffset => format!("shl.b32 {d}, {}, 1;", Lane::Bit(4).name()),
+            Lane::QTransRowOf(matrix, half) => {
+                format!("or.b32 {d}, {}, {};", Lane::Thread.name(), 8 * matrix + 4 * half)
+            }
+            Lane::QTransRows(first, second, half) => format!(
+                "selp.b32 {d}, {}, {}, {};",
+                Lane::QTransRowOf(second, half).canonical().name(),
+                Lane::QTransRowOf(first, half).canonical().name(),
+                Lane::Has(16).name()
+            ),
             // `lane >> 1` has b1, b2, b3, b4 in bits 0 to 3: b0 goes to bit 2, b3 to bit 4.
             Lane::QForward => format!(
                 "shr.u32 {d}, {l}, 1;\n\tbfi.b32 {d}, {l}, {d}, 2, 1;\n\tbfi.b32 {d}, {}, {d}, 4, 1;",
@@ -349,6 +416,20 @@ impl Lane {
                 Lane::Half.name(),
                 Lane::Shift(3).name()
             ),
+            Lane::QRow4(0) => format!("shl.b32 {d}, {}, 2;", Lane::QRow.name()),
+            Lane::QRow4(w) => format!("or.b32 {d}, {}, {w};", Lane::QRow4(0).name()),
+            Lane::QCol4(0) => format!("shl.b32 {d}, {}, 2;", Lane::QColumnOf(0).name()),
+            Lane::QCol4(w) => format!("or.b32 {d}, {}, {w};", Lane::QCol4(0).name()),
+            Lane::QSlowCol(0) => format!("and.b32 {d}, {l}, 6;"),
+            Lane::QSlowCol(m) => format!("or.b32 {d}, {}, {m};", Lane::QSlowCol(0).name()),
+            Lane::M16Row(n) => {
+                let off = 16 * (n >> 2) + (n & 3);
+                if off == 0 {
+                    format!("mov.b32 {d}, {};", Lane::PairOffset.name())
+                } else {
+                    format!("or.b32 {d}, {}, {off};", Lane::PairOffset.name())
+                }
+            }
             Lane::Nvf4Src(0) => format!(
                 "shr.u32 {d}, {}, 3;\n\tor.b32 {d}, {d}, {};\n\tor.b32 {d}, {d}, {};",
                 Lane::Bit(8).name(),

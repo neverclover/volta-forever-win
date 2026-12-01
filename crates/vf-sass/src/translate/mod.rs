@@ -8,6 +8,7 @@ mod ampere;
 mod attributes;
 mod block_registers;
 mod borrowed;
+mod compact;
 mod context;
 mod cubin;
 mod finish;
@@ -196,9 +197,13 @@ const MATRIX_SCRATCH: u32 = 8;
 const KEPT: u32 = 4;
 /// The registers that keep the elements of B a product gathered (`translate_matrix_product`).
 const GATHERED: u32 = 4;
-/// Turing's matrix load and product (`translate_matrix_load`, `translate_matrix_product`).
+/// Turing's matrix load, transpose, and products (`translate_matrix_load`,
+/// `translate_matrix_product`, `translate_movm`, `translate_imma`).
 fn is_matrix(name: &str) -> bool {
-    matches!(name, "ldsm__sImmOffset" | "ldsm__URsIR" | "hmma_x8_")
+    matches!(
+        name,
+        "ldsm__sImmOffset" | "ldsm__URsIR" | "hmma_x8_" | "movm_" | "imma_8816_8_8_"
+    )
 }
 
 /// What ptxas 12.9.2 writes for `trap` on sm_70: `BPT.TRAP 0x1`, then a branch to itself.
@@ -211,6 +216,24 @@ fn hex(value: i64) -> String {
         format!("0x-{:x}", value.unsigned_abs())
     } else {
         format!("0x{value:x}")
+    }
+}
+
+/// `reuse_src_a` (bit 122) and `reuse_src_b` (bit 123) inside `REUSE` (`[124:122]`).
+/// Valid ONLY when `USCHED` is in `17..=27` (`NO-YIELD` bit 109 = 1 and `stall` in `1..=11`).
+const REUSE_A: u128 = 1u128 << 122;
+const REUSE_B: u128 = 1u128 << 123;
+
+#[inline]
+/// `word` with `stall` cycles, `NO-YIELD` (`bit 109 = 1`) and optional `REUSE` marks when
+/// `stall` is in `1..=11`. When `stall > 11`, `NO-YIELD` and `REUSE` are cleared so bits
+/// `[124:122]` never encode a `batch_t`.
+fn with_no_yield(word: u128, stall: u32, reuse: u128) -> u128 {
+    let base = word & !(31u128 << USCHED) & !REUSE;
+    if (1..=11).contains(&stall) {
+        base | ((stall as u128 | 16) << USCHED) | (reuse & REUSE)
+    } else {
+        base | ((stall as u128) << USCHED)
     }
 }
 
@@ -315,6 +338,18 @@ pub struct Options {
     /// its registers taken at the instruction). 8: level 3 first for every kernel, for tests.
     /// 9: try to preserve the source kernel’s register-limited maximum CTA size on GV100.
     pub borrow: u32,
+    /// Expand sm_80 / sm_86 / sm_89 machine-code translation to cover all `DESCRIBED_CLASSES`
+    /// verified bit-identical to sm_75 plus general Ampere memory/atomic/FP16/BF16 forms.
+    /// Defaults to `false` in `Options::default()` (preserving the strict audited subset) and
+    /// `true` in `Options::from_environment()` unless `VF_AMPERE_EXTENDED=0` or `VF_SAFE=1`.
+    pub ampere_extended: bool,
+    /// Whether `HMMA.1688` pairs whose `B` operand comes from transposed `LDSM.16.MT88` are
+    /// paired into halved `HMMA.884` on Volta (`VF_PAIR_TRANS_B=0` or `VF_SAFE=1` disables it).
+    pub pair_trans_b: bool,
+    /// Whether the intra-basic-block DAG local list scheduler interleaves independent ALU/PRMT/
+    /// SHFL/IADD3 instructions into `HMMA.884` and `LDS`/`SHFL` latency slots (`VF_LIST_SCHEDULE=0`
+    /// or `VF_SAFE=1` disables it).
+    pub list_schedule: bool,
 }
 
 /// The value of `Options::borrow` when nothing says otherwise (`VF_BORROW` unset or empty).
@@ -331,12 +366,16 @@ impl Default for Options {
             pairs: true,
             aligned_rows: true,
             borrow: BORROW_DEFAULT,
+            ampere_extended: false,
+            pair_trans_b: true,
+            list_schedule: false,
         }
     }
 }
 
 impl Options {
-    /// Read `VF_PAIRS`, `VF_ALIGNED_ROWS` and `VF_BORROW` from the environment.
+    /// Read `VF_PAIRS`, `VF_ALIGNED_ROWS`, `VF_BORROW`, `VF_AMPERE_EXTENDED`,
+    /// `VF_PAIR_TRANS_B`, and `VF_LIST_SCHEDULE` from the environment.
     pub fn from_environment() -> Self {
         let mut opts = Self::default();
         if let Ok(v) = std::env::var("VF_PAIRS") {
@@ -346,6 +385,19 @@ impl Options {
             opts.aligned_rows = v != "0";
         }
         opts.borrow = borrow_from(std::env::var("VF_BORROW").ok().as_deref());
+        let safe = std::env::var("VF_SAFE").ok().is_some_and(|v| v != "0" && !v.is_empty());
+        opts.ampere_extended = match std::env::var("VF_AMPERE_EXTENDED") {
+            Ok(v) => v != "0",
+            Err(_) => !safe,
+        };
+        opts.pair_trans_b = match std::env::var("VF_PAIR_TRANS_B") {
+            Ok(v) => v != "0",
+            Err(_) => !safe,
+        };
+        opts.list_schedule = match std::env::var("VF_LIST_SCHEDULE") {
+            Ok(v) => v != "0",
+            Err(_) => !safe,
+        };
         opts
     }
 }

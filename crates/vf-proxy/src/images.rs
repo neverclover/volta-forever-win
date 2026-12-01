@@ -14,7 +14,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use vf_adapt::{Adapted, Emulated, Outcome, Refused, RefusedFunction, Reported};
+use vf_adapt::{Adapted, Emulated, Outcome, Refused, RefusedFunction, Replaced, Reported, Trapped};
 use vf_fatbin as fatbin;
 
 use crate::{config, kernels, log};
@@ -54,6 +54,10 @@ pub struct Replacement {
     prelinked: Option<PrelinkedObjects>,
     refused: Vec<Refused>,
     emulated: Vec<Emulated>,
+    /// Functions trapped in this PTX image (for cross-unit dependency propagation during linking).
+    trapped: Vec<Trapped>,
+    /// Functions with reported traps in this PTX image (for cross-unit dependency propagation during linking).
+    replaced: Vec<Replaced>,
     /// Kernels given with reported traps (`vf_adapt::Reported`).
     reported: Vec<Reported>,
     /// What names the image in the line that says which of its kernels are given with reported traps
@@ -117,6 +121,8 @@ impl Replacement {
             prelinked: None,
             refused: Vec::new(),
             emulated: Vec::new(),
+            trapped: Vec::new(),
+            replaced: Vec::new(),
             reported: Vec::new(),
             traps_named: None,
             trap_only: Vec::new(),
@@ -494,6 +500,74 @@ struct Found {
     refused: Vec<Refused>,
     emulated: Vec<Emulated>,
     reported: Vec<Reported>,
+    trap_only: Vec<String>,
+}
+
+impl Found {
+    fn is_empty(&self) -> bool {
+        self.refused.is_empty()
+            && self.emulated.is_empty()
+            && self.reported.is_empty()
+            && self.trap_only.is_empty()
+    }
+
+    fn extend_from(&mut self, other: &Found) {
+        self.refused.extend(other.refused.iter().cloned());
+        self.emulated.extend(other.emulated.iter().cloned());
+        self.reported.extend(other.reported.iter().cloned());
+        self.trap_only.extend(other.trap_only.iter().cloned());
+    }
+}
+
+/// Per-link state: accumulated findings plus an incremental cross-unit PTX call graph so a kernel
+/// in one `cuLinkAddData` unit that calls a trapped helper in another unit is still refused.
+struct LinkState {
+    found: Found,
+    graph: Option<vf_ptx::deps::LinkedDependencies>,
+    check_external_traps: bool,
+    has_reported: bool,
+}
+
+impl Default for LinkState {
+    fn default() -> Self {
+        Self {
+            found: Found::default(),
+            graph: Some(vf_ptx::deps::LinkedDependencies::default()),
+            check_external_traps: false,
+            has_reported: false,
+        }
+    }
+}
+
+fn feed_link_ptx(link: &mut LinkState, bytes: &[u8], trapped: &[Trapped], replaced: &[Replaced]) {
+    let Some(graph) = link.graph.as_mut() else {
+        return;
+    };
+    if bytes.starts_with(&fatbin::MAGIC.to_le_bytes()) {
+        let Ok(fat) = fatbin::parse(bytes) else {
+            return;
+        };
+        let pol = policy();
+        for entry in fat.entries.iter().filter(|e| pol.usable(e)) {
+            if entry.kind() != fatbin::KIND_PTX {
+                continue;
+            }
+            let Ok(text) = entry.payload() else {
+                link.graph = None;
+                return;
+            };
+            let trimmed = &text[..text.len() - text.iter().rev().take_while(|&&b| b == 0).count()];
+            if !graph.add_with(trimmed, trapped, replaced) {
+                link.graph = None;
+                return;
+            }
+        }
+    } else if !fatbin::is_elf(bytes) {
+        let trimmed = &bytes[..bytes.len() - bytes.iter().rev().take_while(|&&b| b == 0).count()];
+        if vf_ptx::header(trimmed).is_some() && !graph.add_with(trimmed, trapped, replaced) {
+            link.graph = None;
+        }
+    }
 }
 
 /// The driver's linker gives back one image of machine code for this GPU, which the program then
@@ -504,7 +578,7 @@ struct Found {
 /// of a program that refuses kernels.)
 #[derive(Default)]
 struct Links {
-    inputs: HashMap<usize, Found>,
+    inputs: HashMap<usize, LinkState>,
     outputs: HashMap<(usize, u64), Found>,
     /// The architecture that the options of a link name for its output (`CU_JIT_TARGET`), by
     /// link state.
@@ -541,14 +615,38 @@ unsafe fn cubin_extent(bytes: *const u8, len: Option<usize>) -> Option<usize> {
 
 /// `replacement` was added to the link `state`.
 pub fn link_input(state: usize, replacement: &Replacement) {
-    if replacement.refused.is_empty() && replacement.emulated.is_empty() && replacement.reported.is_empty() {
+    let mut links = links();
+    let link = links.inputs.entry(state).or_default();
+    link.found.refused.extend(replacement.refused.iter().cloned());
+    link.found.emulated.extend(replacement.emulated.iter().cloned());
+    link.found.reported.extend(replacement.reported.iter().cloned());
+    link.found.trap_only.extend(replacement.trap_only.iter().cloned());
+    link.check_external_traps |= replacement
+        .trapped
+        .iter()
+        .any(|t| !replacement.refused.iter().any(|r| r.kernel == t.function));
+    link.has_reported |= !replacement.replaced.is_empty();
+    feed_link_ptx(link, &replacement.data, &replacement.trapped, &replacement.replaced);
+}
+
+/// Record a native (unadapted) PTX or fatbin input added to link `state` so cross-unit calls into
+/// a trapped helper defined in another adapted input are still detected at `cuLinkComplete`.
+///
+/// # Safety
+/// `data` must be null or point to `size` readable bytes.
+pub unsafe fn link_passthrough_input(state: usize, data: *const c_void, size: usize) {
+    if data.is_null() || size == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
+    let is_ptx_or_fat = bytes.starts_with(&fatbin::MAGIC.to_le_bytes())
+        || (!fatbin::is_elf(bytes) && vf_ptx::header(bytes).is_some());
+    if !is_ptx_or_fat {
         return;
     }
     let mut links = links();
-    let found = links.inputs.entry(state).or_default();
-    found.refused.extend(replacement.refused.iter().cloned());
-    found.emulated.extend(replacement.emulated.iter().cloned());
-    found.reported.extend(replacement.reported.iter().cloned());
+    let link = links.inputs.entry(state).or_default();
+    feed_link_ptx(link, bytes, &[], &[]);
 }
 
 /// The link `state` made the `size` bytes at `image`.
@@ -557,9 +655,31 @@ pub fn link_input(state: usize, replacement: &Replacement) {
 /// `image` must be null or point to `size` readable bytes.
 pub unsafe fn link_output(state: usize, image: *const c_void, size: usize) {
     let mut links = links();
-    let Some(found) = links.inputs.get(&state).cloned() else {
+    let Some(link) = links.inputs.get_mut(&state) else {
         return;
     };
+    if (link.check_external_traps || link.has_reported)
+        && let Some(graph) = link.graph.take()
+    {
+        if link.has_reported {
+            link.found.reported = graph.reported();
+        }
+        if link.check_external_traps {
+            link.found.refused.extend(graph.refused());
+            link.found.refused.sort_by(|a, b| a.kernel.cmp(&b.kernel));
+            link.found.refused.dedup_by(|a, b| a.kernel == b.kernel);
+        }
+        link.found
+            .reported
+            .retain(|k| !link.found.refused.iter().any(|r| r.kernel == k.kernel));
+        link.found
+            .trap_only
+            .retain(|k| !link.found.refused.iter().any(|r| r.kernel == *k));
+    }
+    if link.found.is_empty() {
+        return;
+    }
+    let found = link.found.clone();
     if image.is_null() || size < 0x40 || !fatbin::is_elf(unsafe { std::slice::from_raw_parts(image.cast(), 4) }) {
         return;
     }
@@ -592,7 +712,7 @@ pub fn link_target(state: usize) -> Option<u32> {
 /// What `link_destroyed` took of a link, for `link_destroy_failed`.
 pub struct LinkTaken {
     state: usize,
-    inputs: Option<Found>,
+    inputs: Option<LinkState>,
     target: Option<u32>,
     /// The number of the link of `state` it was taken from (`Links::created`).
     link: u64,
@@ -649,9 +769,7 @@ fn known_of(cubin: &[u8], length: usize) -> Found {
     if !links.outputs.is_empty()
         && let Some(known) = links.outputs.get(&(length, digest(cubin)))
     {
-        found.refused.extend(known.refused.iter().cloned());
-        found.emulated.extend(known.emulated.iter().cloned());
-        found.reported.extend(known.reported.iter().cloned());
+        found.extend_from(known);
     }
     found
 }
@@ -679,7 +797,7 @@ unsafe fn linked(who: &dyn Display, bytes: *const u8, len: Option<usize>) -> Opt
     let length = unsafe { cubin_extent(bytes, len) }?;
     let cubin = unsafe { std::slice::from_raw_parts(bytes, length) };
     let found = known_of(cubin, length);
-    if found.refused.is_empty() && found.emulated.is_empty() && found.reported.is_empty() {
+    if found.is_empty() {
         return None;
     }
     say_known(who, "cubin made by a linker", &found);
@@ -687,6 +805,7 @@ unsafe fn linked(who: &dyn Display, bytes: *const u8, len: Option<usize>) -> Opt
     replacement.refused = found.refused;
     replacement.emulated = found.emulated;
     replacement.reported = found.reported;
+    replacement.trap_only = found.trap_only;
     Some(replacement)
 }
 
@@ -711,11 +830,8 @@ fn linked_in(fat: &fatbin::FatBinary<'_>) -> Option<Found> {
             continue;
         };
         let known = known_of(&cubin[..length], length);
-        if !known.refused.is_empty() || !known.emulated.is_empty() || !known.reported.is_empty() {
-            let found = found.get_or_insert_with(Found::default);
-            found.refused.extend(known.refused);
-            found.emulated.extend(known.emulated);
-            found.reported.extend(known.reported);
+        if !known.is_empty() {
+            found.get_or_insert_with(Found::default).extend_from(&known);
         }
     }
     found
@@ -1177,14 +1293,18 @@ fn finish(
     }
     match adapted.outcome {
         Outcome::Retargeted {
+            trapped,
             refused,
             emulated,
+            replaced,
             reported,
             stubs,
             ..
         } => {
+            replacement.trapped = trapped;
             replacement.refused = refused;
             replacement.emulated = emulated;
+            replacement.replaced = replaced;
             replacement.reported = reported;
             replacement.trap_only = stubs.trap_only;
         }
@@ -1360,6 +1480,7 @@ fn adapt_fatbin(
             replacement.refused = found.refused;
             replacement.emulated = found.emulated;
             replacement.reported = found.reported;
+            replacement.trap_only = found.trap_only;
             Some(replacement)
         }
         Ok((original, adapted, None, elsewhere)) => {
@@ -1397,6 +1518,7 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
         replacement.refused = found.refused;
         replacement.emulated = found.emulated;
         replacement.reported = found.reported;
+        replacement.trap_only = found.trap_only;
         return Some(replacement);
     }
     if adapted.image.is_some() || matches!(adapted.outcome, Outcome::Native) {
@@ -1407,17 +1529,7 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
         return None;
     }
 
-    let mut objects = Vec::new();
-    let mut refused = Vec::new();
-    let mut emulated = Vec::new();
-    let mut reported = Vec::new();
-    let mut trap_only = Vec::new();
-    // By object: its functions with reported traps (`vf_adapt::Replaced`).
-    let mut object_replaced = Vec::new();
-    let mut origin = None;
-    let mut retargeted = None;
-    let mut object_traps = Vec::new();
-    let mut check_external_calls = false;
+    let mut raw_objects = Vec::new();
     let mut next = wrapper.extra.cast::<*const u8>();
     loop {
         let ptr = unsafe { next.read() };
@@ -1427,7 +1539,61 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
         next = unsafe { next.add(1) };
         let fat = unsafe { fatbin::parse_at(ptr) }.ok()?;
         let source = unsafe { std::slice::from_raw_parts(ptr, fat.len) };
-        let lowering = adapt_container(who, source, &fat).ok()?;
+        raw_objects.push((fat, source));
+    }
+    let workers = vf_adapt::adapt_threads().min(raw_objects.len());
+    let lowered_objects: Vec<Result<Adapted, fatbin::Error>> = if raw_objects.len() > 1 && workers > 1 {
+        let parent_told = TOLD_SM.get();
+        let parent_lib = FOR_LIBRARY.get();
+        let who_owned = who.to_string();
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let mut done: Vec<(usize, Result<Adapted, fatbin::Error>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let _told = ForCaller::told(parent_told);
+                        let _lib = parent_lib.then(ForLibrary::load);
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= raw_objects.len() {
+                                break;
+                            }
+                            let (ref fat, source) = raw_objects[i];
+                            local.push((i, adapt_container(&who_owned, source, fat)));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(raw_objects.len());
+            for h in handles {
+                all.extend(h.join().unwrap_or_default());
+            }
+            all
+        });
+        done.sort_unstable_by_key(|(i, _)| *i);
+        done.into_iter().map(|(_, r)| r).collect()
+    } else {
+        raw_objects
+            .iter()
+            .map(|(fat, source)| adapt_container(who, source, fat))
+            .collect()
+    };
+
+    let mut objects = Vec::with_capacity(raw_objects.len());
+    let mut refused = Vec::new();
+    let mut emulated = Vec::new();
+    let mut reported = Vec::new();
+    let mut trap_only = Vec::new();
+    // By object: its functions with reported traps (`vf_adapt::Replaced`).
+    let mut object_replaced = Vec::with_capacity(raw_objects.len());
+    let mut origin = None;
+    let mut retargeted = None;
+    let mut object_traps = Vec::with_capacity(raw_objects.len());
+    let mut check_external_calls = false;
+    for ((fat, source), lowering) in raw_objects.into_iter().zip(lowered_objects) {
+        let lowering = lowering.ok()?;
         object_replaced.push(match &lowering.outcome {
             Outcome::Retargeted { replaced, .. } => replaced.clone(),
             _ => Vec::new(),
@@ -1458,6 +1624,7 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
             refused.extend(found.refused);
             emulated.extend(found.emulated);
             reported.extend(found.reported);
+            trap_only.extend(found.trap_only);
         }
         match finish(who, "relocatable fat binary", lowering, None, false, Some(source)) {
             Some(replaced) => {
@@ -1475,7 +1642,8 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
     // Nothing adapted: the program's image is loaded as it is, unless something is known of an
     // image that a link made in it.
     let origin = origin.or_else(|| {
-        (!refused.is_empty() || !emulated.is_empty() || !reported.is_empty()).then_some(kernels::Origin::Native)
+        (!refused.is_empty() || !emulated.is_empty() || !reported.is_empty() || !trap_only.is_empty())
+            .then_some(kernels::Origin::Native)
     })?;
     let with_traps = object_replaced.iter().any(|replaced| !replaced.is_empty());
     if check_external_calls || with_traps {
@@ -2205,5 +2373,37 @@ mod tests {
         assert_eq!(replacement.trap_only, ["k"]);
         // The size and digest of the file, as `xxhsum -H1` gives them, not those of the adapted image.
         assert_eq!(replacement.program_image, Some((text.len(), xxh64(text))));
+    }
+
+    #[test]
+    fn link_propagates_trap_only_and_cross_unit_refused() {
+        let helper_ptx = b".version 8.8\n.target sm_90\n.address_size 64\n\
+            .visible .func trapped_fn() {\n barrier.cluster.arrive;\n ret;\n}\n\
+            .visible .entry stub_k() {\n trap;\n ret;\n}\n\
+            .visible .entry ok_k() {\n ret;\n}\n\0";
+        let caller_ptx = b".version 8.8\n.target sm_70\n.address_size 64\n\
+            .extern .func trapped_fn();\n\
+            .visible .entry caller_k() {\n call trapped_fn, ();\n ret;\n}\n";
+        let rep = unsafe { adapt("cuLinkAddData", helper_ptx.as_ptr().cast(), None) }.unwrap();
+        assert_eq!(rep.trap_only, ["stub_k"]);
+        assert_eq!(rep.trapped.len(), 1);
+        let state = 0x7e57_9901usize;
+        link_created(state, Some(70));
+        link_input(state, &rep);
+        unsafe { link_passthrough_input(state, caller_ptx.as_ptr().cast(), caller_ptx.len()) };
+        let fake_cubin = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/kernels/k_basic.135.sm75.cubin"
+        ))
+        .unwrap();
+        unsafe { link_output(state, fake_cubin.as_ptr().cast(), fake_cubin.len()) };
+        let found = known_of(&fake_cubin, fake_cubin.len());
+        let _ = link_destroyed(state);
+        assert!(found.trap_only.iter().any(|k| k == "stub_k"), "trap_only lost: {:?}", found.trap_only);
+        assert!(
+            found.refused.iter().any(|r| r.kernel == "caller_k"),
+            "cross-unit caller not refused: {:?}",
+            found.refused
+        );
     }
 }

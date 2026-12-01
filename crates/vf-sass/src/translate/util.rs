@@ -27,6 +27,8 @@ pub(super) fn find_relative(d: &Decoded, sm: u32) -> Option<(u16, u32)> {
     // number: minus where that next instruction is, a distance in the code too (to offset 0).
     let rsimm_nid = if d.name == "brx_" {
         OP_RA_OFFSET
+    } else if d.name == "brxu_" {
+        OP_NAMES.iter().position(|&n| n == "UR_offset")? as u16
     } else {
         types.iter().find(|&&(_, tc)| tc == 5).map(|&(nid, _)| nid)?
     };
@@ -152,7 +154,7 @@ pub(super) fn late(class_name: &str, word: u128, i: usize, what: &'static str) -
 /// otherwise they name a batch, which is no hint and stays. What the translation adds names no
 /// batch.
 pub(super) fn unmarked(class_name: &str, word: u128, what: &str) -> u128 {
-    if matches!(what, "same" | "ordinary registers") {
+    if matches!(what, "same" | "ordinary registers" | "half of a pair" | "product") {
         let classes = &crate::generated::classes::VF_CLASSES;
         let bears_marks = classes.iter().find(|class| class.0 == class_name).is_some_and(|class| {
             crate::generated::classes::VF_OPERANDS[class.10 as usize..(class.10 + class.11) as usize]
@@ -160,6 +162,11 @@ pub(super) fn unmarked(class_name: &str, word: u128, what: &str) -> u128 {
                 .any(|&(name, ..)| OP_NAMES[name as usize].contains("reuse_src"))
         });
         if !(bears_marks && (17..=27).contains(&((word >> USCHED) & 31))) {
+            return word;
+        }
+        // Preserve valid `.reuse` marks on HMMA steps (the caller only adds `src_rel_sb`,
+        // leaving USCHED in 17..=27 intact).
+        if matches!(what, "half of a pair" | "product") {
             return word;
         }
     }

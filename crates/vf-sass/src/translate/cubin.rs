@@ -4,18 +4,23 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::assemble;
-use crate::decode::Decoder;
+use crate::decode::{Decoder, LETTER_P, LETTER_R};
 use crate::elf::Elf;
+use crate::generated::fields::{OP_RA, OP_RA_URB, OP_RB, OP_RC, OP_RD};
 use crate::generated::special::*;
 
 use super::attributes::{check_attributes, find_exits, rewrite_attributes, strip_attributes, strip_attrs_by_kind};
 use super::borrowed::Borrowed;
 use super::context::{Predicates, entries, stand_ins};
-use super::function::{follow, translate_function};
-use super::parse::{FuncData, parse_function, placement, tables_of};
+use super::function::{follow, translate_function_with_options};
+use super::liveness::{UrSlot, color_uniforms, compute_liveness};
+use super::parse::{
+    FuncData, hmma_scratch_need, imma_scratch_need, ldsm_scratch_need, movm_scratch_need, parse_function,
+    placement_with_holes, tables_of,
+};
 use super::{
     FunctionReport, LifeEntry, MapEntry, Options, Refused, Relocation, STAY, TRAP, TransResult, TranslateResult,
-    with_stall,
+    regset_empty, regset_set, regset_test, with_stall,
 };
 
 /// Translate an sm_75 or supported sm_80 cubin to sm_70.
@@ -28,7 +33,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
     let mut dec75 = Decoder::new(75);
     let mut dec70 = Decoder::new(70);
     let mut e = Elf::parse(data)?;
-    let arch = super::ampere::source(&e.header)?;
+    let arch = super::ampere::source(&e.header, opts.ampere_extended)?;
     let symbols = e.symbols()?;
 
     let texts: Vec<usize> = e
@@ -168,44 +173,168 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
         };
         let parsed = tables.and_then(|tables| {
             let code = &e.sections[si].data;
-            if arch != 80 {
+            if arch == 75 {
                 return parse_function(&mut dec75, &name, code, registers, tables);
             }
-            let mut helpers = symbols
+            let mut helpers_list: Vec<(usize, u64, u64, u8, u8)> = symbols
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.shndx as usize == si && s.info & 15 == 2 && s.value != 0);
-            let mut helper = None;
-            if let Some((index, s)) = helpers.next() {
-                if helpers.next().is_some()
-                    || (s.info >> 4 != 0 && !vf_fatbin::cubin_has_assembler_helper(data, index))
-                    || s.other & 0x10 != 0
-                    || s.size == 0
-                    || !s.value.is_multiple_of(16)
-                    || s.value.checked_add(s.size) != Some(code.len() as u64)
-                {
+                .filter(|(_, s)| s.shndx as usize == si && s.info & 15 == 2 && s.value != 0)
+                .map(|(index, s)| (index, s.value, s.size, s.info, s.other))
+                .collect();
+            helpers_list.sort_by_key(|&(_, v, _, _, _)| v);
+            let mut helper_ranges: Vec<(usize, usize)> = Vec::new();
+            if !helpers_list.is_empty() {
+                if !opts.ampere_extended && helpers_list.len() > 1 {
                     return Err(Refused("unsupported secondary entry in sm_80 code".into()));
                 }
-                helper = Some(s.value as usize / 16);
+                for (k, &(index, value, size, info, other)) in helpers_list.iter().enumerate() {
+                    let next_end = if k + 1 < helpers_list.len() {
+                        helpers_list[k + 1].1
+                    } else {
+                        code.len() as u64
+                    };
+                    if (info >> 4 != 0 && !vf_fatbin::cubin_has_assembler_helper(data, index))
+                        || other & 0x10 != 0
+                        || size == 0
+                        || !value.is_multiple_of(16)
+                        || value.checked_add(size) != Some(next_end)
+                    {
+                        return Err(Refused("unsupported secondary entry in sm_80 code".into()));
+                    }
+                    helper_ranges.push((value as usize / 16, next_end as usize / 16));
+                }
             }
             if relocations.contains_key(&si) {
                 return Err(Refused("a relocation in sm_80 code".into()));
             }
-            let normalized = super::ampere::normalize(code, &mut dec75, helper)?;
+            let normalized =
+                super::ampere::normalize_with_options(code, &mut dec75, &helper_ranges, opts.ampere_extended)?;
             let mut fd = parse_function(&mut dec75, &name, &normalized.words, registers, tables)?;
             fd.ampere_ops = normalized.operations;
-            for (i, op) in &fd.ampere_ops {
+            let bump_highest = |highest: &mut u32, r: u32, w: u32| {
+                if r < 255 {
+                    let top = (r + w - 1).min(254);
+                    if top > *highest {
+                        *highest = top;
+                    }
+                }
+            };
+            for (&i, op) in &fd.ampere_ops {
                 match op {
-                    super::ampere::Operation::GlobalToShared { .. } => fd.scratch_need = fd.scratch_need.max(6),
-                    super::ampere::Operation::IncrementShared { .. } => fd.scratch_need = fd.scratch_need.max(2),
+                    super::ampere::Operation::GlobalToShared { .. } => {
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(4);
+                        fd.scratch_align = fd.scratch_align.max(4);
+                    }
+                    super::ampere::Operation::GlobalToSharedExt { size, ps, .. } => {
+                        let words = match *size {
+                            4 => 1u32,
+                            5 => 2,
+                            _ => 4,
+                        };
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(words);
+                        fd.scratch_align = fd.scratch_align.max(words);
+                        if *ps < 7 {
+                            fd.src[i].reads.push((LETTER_P, *ps, 1));
+                        }
+                    }
+                    super::ampere::Operation::Global256 { is_store, .. } => {
+                        if *is_store {
+                            let rb = fd.src[i].op_or(OP_RB, 255);
+                            if rb < 255 {
+                                fd.src[i].reads.push((LETTER_R, rb, 8));
+                                bump_highest(&mut fd.highest, rb, 8);
+                            }
+                        } else {
+                            let rd = fd.src[i].op_or(OP_RD, 255);
+                            if rd < 255 {
+                                for k in 4..8u32 {
+                                    fd.src[i].writes.push((LETTER_R, rd + k));
+                                }
+                                bump_highest(&mut fd.highest, rd, 8);
+                            }
+                        }
+                    }
+                    super::ampere::Operation::IncrementShared { .. } => {
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(2);
+                    }
                     super::ampere::Operation::Bf16Add | super::ampere::Operation::Bf16Pack => {
-                        fd.scratch_need = fd.scratch_need.max(3)
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(3);
+                    }
+                    super::ampere::Operation::Bf16PackExt { .. } | super::ampere::Operation::FmnmxNan => {
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(4);
+                    }
+                    super::ampere::Operation::Bf16FromF32 { .. } => {
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(3);
+                    }
+                    super::ampere::Operation::Bf16Alu { .. } => {
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(6);
+                    }
+                    super::ampere::Operation::MufuImm { .. } => {
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(1);
+                    }
+                    super::ampere::Operation::Redux { .. } => {
+                        fd.pool_need = fd.pool_need.max(1);
                     }
                     super::ampere::Operation::Pack => {
-                        fd.needs_pool |= fd.src[*i].op_or(crate::generated::fields::OP_RC, 255) != 255
+                        let lo = fd.src[i].op_or(OP_RA, 255);
+                        let hi = fd.src[i].op_or(OP_RC, 255);
+                        if hi != 255 && hi != lo {
+                            fd.pool_need = fd.pool_need.max(1);
+                        }
+                    }
+                    super::ampere::Operation::Hmma16816 {
+                        f32_acc,
+                        ra,
+                        rb,
+                        rc,
+                        rd,
+                    } => {
+                        fd.src[i].reads.push((LETTER_R, *ra, 4));
+                        fd.src[i].reads.push((LETTER_R, *rb, 2));
+                        bump_highest(&mut fd.highest, *ra, 4);
+                        bump_highest(&mut fd.highest, *rb, 2);
+                        let d_w = if *f32_acc { 4u32 } else { 2 };
+                        let overlaps = |base: u32, len: u32| (base..base + len).any(|r| r >= *rd && r < *rd + d_w);
+                        let need_extra = overlaps(*ra, 4)
+                            || overlaps(*rb, 2)
+                            || (*rc != 255 && *rd != *rc && overlaps(*rc, d_w))
+                            || (!*f32_acc && *rc == 255);
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(if need_extra { 12 } else { 8 });
+                    }
+                    super::ampere::Operation::Imma168 {
+                        k32,
+                        sat,
+                        ra,
+                        rb,
+                        rc,
+                        rd,
+                        ..
+                    } => {
+                        let a_w = if *k32 { 4u32 } else { 2 };
+                        let b_w = if *k32 { 2u32 } else { 1 };
+                        fd.src[i].reads.push((LETTER_R, *ra, a_w as u8));
+                        fd.src[i].reads.push((LETTER_R, *rb, b_w as u8));
+                        if *rc != 255 {
+                            fd.src[i].reads.push((LETTER_R, *rc, 4));
+                            bump_highest(&mut fd.highest, *rc, 4);
+                        }
+                        for k in 2..4u32 {
+                            fd.src[i].writes.push((LETTER_R, *rd + k));
+                        }
+                        bump_highest(&mut fd.highest, *ra, a_w);
+                        bump_highest(&mut fd.highest, *rb, b_w);
+                        bump_highest(&mut fd.highest, *rd, 4);
+                        let overlaps = |base: u32, len: u32| (base..base + len).any(|r| r >= *rd && r < *rd + 4);
+                        let need_extra = overlaps(*ra, a_w)
+                            || overlaps(*rb, b_w)
+                            || (*rc != 255 && *rd != *rc && overlaps(*rc, 4))
+                            || (*sat && *rc != 255);
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(if need_extra { 12 } else { 8 });
                     }
                 }
             }
+            fd.scratch_need = fd.scratch_need.max(fd.ampere_scratch_need);
             fd.ampere = true;
             Ok(fd)
         });
@@ -307,8 +436,17 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 let paired = std::cell::LazyCell::new(|| {
                     fs.iter()
                         .map(|f| {
-                            if opts.pairs && f.needs_lane && !f.entered_inside {
-                                crate::pairing::plan(&f.src, &f.tables, &self::entries(f))
+                            let has_ampere_hmma16816 = f
+                                .ampere_ops
+                                .values()
+                                .any(|o| matches!(o, super::ampere::Operation::Hmma16816 { .. }));
+                            if opts.pairs && f.needs_lane && !f.entered_inside && !has_ampere_hmma16816 {
+                                crate::pairing::plan_with_options(
+                                    &f.src,
+                                    &f.tables,
+                                    &self::entries(f),
+                                    opts.pair_trans_b,
+                                )
                             } else {
                                 None
                             }
@@ -316,6 +454,10 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         .collect::<Vec<_>>()
                 });
                 let unpaired: Vec<_> = fs.iter().map(|_| None).collect();
+                let alone = fs.len() == 1 && indices.iter().any(|si| entries.contains(si));
+                let can_use_holes = alone
+                    && !fs[0].entered_inside
+                    && !compute_liveness(fs[0]).external.iter().any(|&ext| ext);
                 // `borrow_level`: 2, the uniform registers that find a home in the function's
                 // own registers have it and the pool is taken there at each instruction; 1, the
                 // homes only, the pool above; 0, everything above, as it was.
@@ -372,7 +514,23 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     // When borrowing: compute Borrowed for the single kernel.
                     let mut borrowed = if borrow_level > 0 {
                         let all_in_memory = borrow_level == 3 && (opts.borrow == 3 || opts.borrow == 8);
-                        Some(Borrowed::new(fs[0], all_in_memory, top_override)?)
+                        let borrow_top = if borrow_level == 4 { None } else { top_override };
+                        let allow_remat = borrow_level == 5;
+                        let reserve_pool = matches!(borrow_level, 2 | 5);
+                        let blocked_remat: HashSet<usize> = relocations
+                            .get(&indices[0])
+                            .into_iter()
+                            .flatten()
+                            .map(|r| (r.offset / 16) as usize)
+                            .collect();
+                        Some(Borrowed::new_with_options(
+                            fs[0],
+                            all_in_memory,
+                            borrow_top,
+                            reserve_pool,
+                            allow_remat,
+                            &blocked_remat,
+                        )?)
                     } else {
                         None
                     };
@@ -419,14 +577,43 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             }
                         }
                         // Above the registers that may be taken: saved predicates only.
-                        let placed = placement(
+                        // When a 255-register kernel has `b.top + 1 + saves > 253`, borrow a
+                        // free register across each save run (or use a frame slot under `R1`)
+                        // so Level 3 never overflows the 253-register architectural limit.
+                        let mut level3_saves = saves;
+                        if saves > 0 && b.top + 1 + saves > 253 {
+                            let mut all_handled = true;
+                            for &(i0, i1, k) in &predicates[0].save_runs {
+                                let span: Vec<usize> = (i0..=i1).collect();
+                                if let Some(r) = b.kept(&span) {
+                                    for j in i0..=i1 {
+                                        b.save_regs.insert((j, k), r);
+                                    }
+                                    b.save_needs_wait.insert((i0, k));
+                                } else if b.from_r1 {
+                                    let slot = b.slot_count();
+                                    b.save_frame_slots.entry(k).or_insert(slot);
+                                    b.frame_bytes = (4 * b.slot_count()).next_multiple_of(16);
+                                } else {
+                                    all_handled = false;
+                                    break;
+                                }
+                            }
+                            if all_handled {
+                                level3_saves = 0;
+                            }
+                        }
+                        let mut no_holes = regset_empty();
+                        let placed = placement_with_holes(
                             b.top + 1,
+                            &mut no_holes,
                             &[],
                             &[],
-                            false,
-                            saves,
+                            0,
+                            level3_saves,
                             false,
                             0,
+                            2,
                             false,
                             None,
                             &[],
@@ -434,7 +621,13 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         )?;
                         let si = indices[0];
                         let place_map: HashMap<u32, u32> = b.homes.clone();
-                        match translate_function(
+                        let reloc_origins: HashSet<usize> = relocations
+                            .get(&si)
+                            .into_iter()
+                            .flatten()
+                            .map(|r| (r.offset / 16) as usize)
+                            .collect();
+                        match translate_function_with_options(
                             &mut dec70,
                             &functions[&si],
                             &predicates[0],
@@ -453,6 +646,9 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             false, // no has_product_non_pair
                             &held_at,
                             borrowed.as_mut(),
+                            None,
+                            opts.list_schedule,
+                            &reloc_origins,
                         ) {
                             Ok(tr) => {
                                 if std::env::var("VF_BORROW_SAY").is_ok() {
@@ -474,38 +670,204 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         }
                     }
                     let homes: HashMap<u32, u32> = borrowed.as_ref().map_or_else(HashMap::new, |b| b.homes.clone());
-                    let homed_set: HashSet<u32> = homes.keys().copied().collect();
-                    // Uniform registers not homed: those that still need placement above.
-                    let uniform_for_placement: Vec<u32> = {
+                    let homed_set: HashSet<u32> =
+                        borrowed.as_ref().map_or_else(HashSet::new, |b| b.fully_homed.clone());
+                    // Uniform registers not fully homed/rematerialized: those that still need placement above.
+                    let mut uniform_for_placement: Vec<u32> = {
                         let mut all: Vec<u32> = fs.iter().flat_map(|f| f.uniform.iter().copied()).collect();
                         all.sort_unstable();
                         all.dedup();
                         all.into_iter().filter(|u| !homed_set.contains(u)).collect()
                     };
-                    let pairs_for_placement: Vec<u32> = {
+                    let mut pairs_for_placement: Vec<u32> = if let Some(ref b) = borrowed {
+                        let mut v: Vec<u32> = b
+                            .unhomed_pairs
+                            .iter()
+                            .copied()
+                            .filter(|u| !homed_set.contains(u) && !homed_set.contains(&(u + 1)))
+                            .collect();
+                        v.sort_unstable();
+                        v
+                    } else {
                         let mut all: Vec<u32> = fs.iter().flat_map(|f| f.pairs.iter().copied()).collect();
                         all.sort_unstable();
                         all.dedup();
                         all.into_iter().filter(|u| !homed_set.contains(u)).collect()
                     };
-                    let placed = placement(
-                        fs.iter().map(|f| f.highest).max().unwrap() + 1,
-                        &uniform_for_placement,
-                        &pairs_for_placement,
-                        fs.iter().any(|f| f.needs_pool) && borrow_level != 2,
-                        saves,
-                        fs.iter().any(|f| f.needs_lane),
-                        fs.iter().map(|f| f.scratch_need).max().unwrap_or(0),
+                    let base = fs
+                        .iter()
+                        .map(|f| f.highest)
+                        .max()
+                        .unwrap()
+                        .max(borrowed.as_ref().and_then(|b| b.used.iter().copied().max()).unwrap_or(0))
+                        + 1;
+                    // Exact scratch requirement under the active pairing plan.
+                    let mut effective_scratch_need = 0u32;
+                    let mut lane_needed_after_entry = false;
+                    for (k, (f, plan)) in fs.iter().zip(plans.iter()).enumerate() {
+                        let mut need = f.ampere_scratch_need;
+                        if let Some(plan) = plan {
+                            if !plan.kept().is_empty() {
+                                need = need.max(2);
+                            }
+                            if has_product_flags[k] {
+                                lane_needed_after_entry = true;
+                            }
+                            for (i, d) in f.src.iter().enumerate() {
+                                if d.name == "hmma_x8_" && !plan.sites.contains_key(&i) {
+                                    need = need.max(hmma_scratch_need(d));
+                                } else if d.name == "movm_" {
+                                    need = need.max(movm_scratch_need());
+                                    lane_needed_after_entry = true;
+                                } else if d.name == "imma_8816_8_8_" {
+                                    need = need.max(imma_scratch_need());
+                                    lane_needed_after_entry = true;
+                                } else if matches!(d.name, "ldsm__sImmOffset" | "ldsm__URsIR") {
+                                    if let Some(load) = plan.loads.get(&i) {
+                                        let wr = match load.role {
+                                            crate::pairing::LoadRole::A | crate::pairing::LoadRole::B => 2,
+                                            crate::pairing::LoadRole::BT => {
+                                                let has_u = d.name == "ldsm__URsIR" && d.op_or(OP_RA_URB, 63) != 63;
+                                                if load.count == 2 {
+                                                    if has_u { 4 } else { 2 }
+                                                } else if has_u {
+                                                    6
+                                                } else {
+                                                    4
+                                                }
+                                            }
+                                        };
+                                        need = need.max(wr);
+                                        if load.also {
+                                            need = need.max(ldsm_scratch_need(d));
+                                            lane_needed_after_entry = true;
+                                        }
+                                    } else {
+                                        need = need.max(ldsm_scratch_need(d));
+                                        lane_needed_after_entry = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            need = need.max(f.scratch_need);
+                            if f.needs_lane {
+                                lane_needed_after_entry = true;
+                            }
+                        }
+                        effective_scratch_need = effective_scratch_need.max(need);
+                    }
+                    let mut needs_lane = fs.iter().any(|f| f.needs_lane);
+                    let mut share_lane_with_scratch =
+                        needs_lane && !lane_needed_after_entry && effective_scratch_need >= 2;
+                    let scratch_align = fs.iter().map(|f| f.scratch_align).max().unwrap_or(2);
+                    let mut rows_for_place = rows;
+                    let mut row_kept_for_place = row_kept;
+                    let mut saves_for_place = saves;
+                    let mut held_preds_for_place = held_preds.clone();
+                    let mut compact_overlay: Option<super::compact::CompactOverlay> = None;
+                    if borrow_level == 4 {
+                        let target_regs = top_override.unwrap_or(255);
+                        let b = borrowed.as_mut().unwrap();
+                        let cp = super::compact::plan_compact(
+                            fs[0],
+                            &predicates[0],
+                            plans[0].as_ref(),
+                            b,
+                            target_regs,
+                            effective_scratch_need,
+                            scratch_align,
+                            has_product_flags[0],
+                            &rows_for_place,
+                            &row_kept_for_place,
+                        )
+                        .ok_or_else(|| Refused("compact occupancy recovery not applicable".into()))?;
+                        uniform_for_placement = cp.kept_uniform;
+                        pairs_for_placement = cp.kept_pairs;
+                        rows_for_place = cp.remaining_rows;
+                        row_kept_for_place = cp.remaining_row_kept;
+                        saves_for_place = cp.remaining_saves;
+                        held_preds_for_place = cp.remaining_held;
+                        effective_scratch_need = cp.remaining_scratch;
+                        if cp.omit_lane {
+                            needs_lane = false;
+                            share_lane_with_scratch = false;
+                        }
+                        compact_overlay = Some(cp.overlay);
+                    }
+
+                    // Collect unused register holes in 2..base for standalone entry kernels
+                    // without external calls, excluding any register already used by Borrowed.
+                    let mut holes = regset_empty();
+                    if can_use_holes && base > 2 {
+                        let mut touched = regset_empty();
+                        for f in &fs {
+                            for d in &f.src {
+                                for &(l, r, _) in &d.reads {
+                                    if l == LETTER_R && r < 255 {
+                                        regset_set(&mut touched, r);
+                                    }
+                                }
+                                for &(l, r) in &d.writes {
+                                    if l == LETTER_R && r < 255 {
+                                        regset_set(&mut touched, r);
+                                    }
+                                }
+                            }
+                        }
+                        for r in 2..base.min(255) {
+                            if !regset_test(&touched, r)
+                                && !borrowed.as_ref().is_some_and(|b| b.used.contains(&r))
+                            {
+                                regset_set(&mut holes, r);
+                            }
+                        }
+                    }
+                    let initial_holes = holes;
+
+                    // Color non-interfering unhomed URs for single functions so dead UR ranges
+                    // share physical registers instead of inflating register footprint.
+                    let coloring = if fs.len() == 1 && !fs[0].entered_inside && !uniform_for_placement.is_empty() {
+                        Some(color_uniforms(fs[0], &uniform_for_placement, &pairs_for_placement))
+                    } else {
+                        None
+                    };
+                    let (place_uniform, place_pairs): (Vec<u32>, Vec<u32>) = if let Some(ref c) = coloring {
+                        let v_pairs: Vec<u32> = (0..c.num_pairs).map(|vp| 2 * vp).collect();
+                        let v_uniform: Vec<u32> = (0..2 * c.num_pairs + c.num_singles).collect();
+                        (v_uniform, v_pairs)
+                    } else {
+                        (uniform_for_placement.clone(), pairs_for_placement.clone())
+                    };
+
+                    let pool_need = if matches!(borrow_level, 2 | 4 | 5) {
+                        0
+                    } else {
+                        fs.iter().map(|f| f.pool_need).max().unwrap_or(0)
+                    };
+                    let placed = placement_with_holes(
+                        base,
+                        &mut holes,
+                        &place_uniform,
+                        &place_pairs,
+                        pool_need,
+                        saves_for_place,
+                        needs_lane && !share_lane_with_scratch,
+                        effective_scratch_need,
+                        scratch_align,
                         fs.iter().zip(has_product_flags.iter()).any(|(_, &hp)| hp),
-                        if rows.is_empty() { None } else { Some(&rows) },
-                        &row_kept,
-                        &held_preds,
+                        if rows_for_place.is_empty() {
+                            None
+                        } else {
+                            Some(&rows_for_place)
+                        },
+                        &row_kept_for_place,
+                        &held_preds_for_place,
                     )?;
                     let (
-                        mut place,
+                        virt_place,
                         pool,
                         save,
-                        lane,
+                        lane_placed,
                         kept,
                         gathered,
                         scratch,
@@ -514,6 +876,41 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         kept_rows_base,
                         hold_at,
                     ) = placed;
+                    // Any < base hole or `base..free` register consumed by placement is dedicated
+                    // to translation for the whole function; mark it in Borrowed::taken so
+                    // pool/remat/victims never collide (while leaving `free..=b.top` slack usable!).
+                    if let Some(ref mut b) = borrowed {
+                        for r in 2..base.min(255) {
+                            if regset_test(&initial_holes, r) && !regset_test(&holes, r) {
+                                for t in &mut b.taken {
+                                    regset_set(t, r);
+                                }
+                            }
+                        }
+                        for r in base..free.min(255) {
+                            for t in &mut b.taken {
+                                regset_set(t, r);
+                            }
+                        }
+                    }
+                    let lane = if share_lane_with_scratch {
+                        scratch.map(|s| s + 1)
+                    } else {
+                        lane_placed
+                    };
+                    let mut place: HashMap<u32, u32> = if let Some(ref c) = coloring {
+                        let mut m = HashMap::with_capacity(uniform_for_placement.len());
+                        for &u in &uniform_for_placement {
+                            let virt = match c.slots[&u] {
+                                UrSlot::PairHalf(vp, half) => 2 * vp + half,
+                                UrSlot::Single(vs) => 2 * c.num_pairs + vs,
+                            };
+                            m.insert(u, virt_place[&virt]);
+                        }
+                        m
+                    } else {
+                        virt_place
+                    };
                     // Merge the borrowed homes into the placement map.
                     for (&u, &r) in &homes {
                         place.insert(u, r);
@@ -531,7 +928,13 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                 }
                             }
                         }
-                        match translate_function(
+                        let reloc_origins: HashSet<usize> = relocations
+                            .get(&si)
+                            .into_iter()
+                            .flatten()
+                            .map(|r| (r.offset / 16) as usize)
+                            .collect();
+                        match translate_function_with_options(
                             &mut dec70,
                             &functions[&si],
                             predicates,
@@ -550,6 +953,9 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             has_product_flags[k],
                             &hold_at,
                             borrowed.as_mut(),
+                            compact_overlay.as_ref(),
+                            opts.list_schedule,
+                            &reloc_origins,
                         ) {
                             Ok(tr) => result.push((si, tr)),
                             Err(refused) => return Err(refused),
@@ -558,8 +964,8 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     if std::env::var("VF_BORROW_SAY").is_ok() && fs.len() == 1 {
                         let f = &fs[0];
                         let count = result.iter().map(|(_, tr)| tr.count).max().unwrap_or(0);
-                        let n_homes = borrowed.as_ref().map_or(0, |b| b.homes.len());
-                        let pool_count = if f.needs_pool && borrow_level != 2 { 2 } else { 0 };
+                        let n_homes = borrowed.as_ref().map_or(0, |b| b.fully_homed.len());
+                        let pool_count = if !matches!(borrow_level, 2 | 4 | 5) { f.pool_need } else { 0 };
                         let gu = if gave_up.is_empty() { "-".to_string() } else { gave_up.join("; ") };
                         eprintln!(
                             "  registers\t{}\t{}\t{}\tlevel {}\tuniform {}\thomed {}\tpool {}\tsaves {}\theld {}\tproducts {}\tgave up: {}",
@@ -571,7 +977,6 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     }
                     Ok(result)
                 };
-                let alone = fs.len() == 1 && indices.iter().any(|si| entries.contains(si));
                 let has_pairs_to_drop = || paired.iter().any(Option::is_some);
                 type Tried = Result<Vec<(usize, TransResult)>, Refused>;
                 type AttemptFn<'a> = dyn FnMut(bool, u32, Option<u32>, &[String]) -> Tried + 'a;
@@ -611,7 +1016,11 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     // the usual chain when level 3 is refused.
                     let f = &fs[0];
                     let extra: u32 = if f.product_count > 0 { 16 } else { 0 };
-                    let top_for_8 = if extra > 0 { Some(f.highest + extra) } else { None };
+                    let top_for_8 = if extra > 0 {
+                        Some((f.highest + extra).min(252))
+                    } else {
+                        None
+                    };
                     match attempt(false, 3, top_for_8, &empty_gave_up) {
                         Ok(d) => Ok(d),
                         Err(ref e) => {
@@ -624,15 +1033,25 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     // The chain: plain; levels 1, 2; level 3 with room and with products.
                     let mut gave_up: Vec<String> = Vec::new();
                     let plain_result = plain(&mut attempt, &gave_up);
+                    let sym_for_frame = e.sections[indices[0]].info & 0xffffff;
+                    let can_add_frame = has_frame_attrs(&e, sym_for_frame);
                     let normal = match plain_result {
                         Ok(d) => Ok(d),
                         Err(original_why) if original_why.0 == "more registers than there are" => {
                             gave_up.push(original_why.0.clone());
                             let original_msg = original_why.0.clone();
-                            // Try levels 1, 2, 3 in order.
+                            // Try levels 1, 2, compact (paired, when frame attrs exist), and 3 in order.
                             let mut done = None;
-                            for (do_p, bl) in [(true, 1u32), (true, 2), (false, 3)] {
-                                match attempt(do_p, bl, None, &gave_up) {
+                            for (do_p, bl, bound) in [
+                                (true, 1u32, None),
+                                (true, 2, None),
+                                (true, 4, Some(255)),
+                                (false, 3, None),
+                            ] {
+                                if bl == 4 && !can_add_frame {
+                                    continue;
+                                }
+                                match attempt(do_p, bl, bound, &gave_up) {
                                     Ok(d) => { done = Some(d); break; }
                                     Err(e) => { gave_up.push(e.0); }
                                 }
@@ -662,7 +1081,15 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         // layout when a second placement could change how those sites are rewritten.
                         if normal[0].1.count > limit && !relocations.contains_key(&indices[0]) && f.tables.is_empty() {
                             let top = limit.saturating_sub(3).saturating_sub(saves);
-                            for (pairs, level, bound) in [(true, 1, None), (true, 2, None), (false, 3, Some(top))] {
+                            for (pairs, level, bound) in [
+                                (true, 1, None),
+                                (true, 2, None),
+                                (true, 4, Some(limit)),
+                                (false, 3, Some(top)),
+                            ] {
+                                if level == 4 && !can_add_frame {
+                                    continue;
+                                }
                                 if let Ok(candidate) = attempt(pairs, level, bound, &gave_up)
                                     && candidate[0].1.count <= limit
                                 {
@@ -675,6 +1102,75 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                     }
                                     break;
                                 }
+                            }
+                        }
+                    }
+                    // Automatic occupancy-cliff recovery: when UR/matrix translation pushed a
+                    // standalone kernel across a Volta occupancy threshold, try a zero-spill ladder
+                    // using Volta's already-paid register tier slack (`tier_top = tier_ceiling - 3`):
+                    //   1. Level 1 (per-web UR homing + tier slack; keeps permanent pool)
+                    //   2. Level 2 (per-web UR homing + tier slack + at-instruction pool)
+                    //   3. Level 5 (Level 2 + pure-constant ULDC/UMOV folding & rematerialization)
+                    // then optional Compact Mode (`VF_COMPACT_SPILL=1`), adopting only when Volta
+                    // warps/SM strictly improves while preserving pairing and `new_of`.
+                    {
+                        let f = fs[0];
+                        let tier_ceiling = super::compact::volta_tier_ceiling(f.registers);
+                        let normal_warps = super::compact::volta_warps_per_sm(normal[0].1.count);
+                        if normal[0].1.count > tier_ceiling
+                            && (!f.uniform.is_empty() || f.product_count > 0 || f.pool_need > 0)
+                            && !f.entered_inside
+                            && !relocations.contains_key(&indices[0])
+                            && f.tables.is_empty()
+                        {
+                            let normal_paired = normal[0].1.paired;
+                            let preserves = |cand: &[(usize, TransResult)]| {
+                                let old = &normal[0].1.new_of;
+                                let new = &cand[0].1.new_of;
+                                (!normal_paired || cand[0].1.paired)
+                                    && old.len() == new.len()
+                                    && old.keys().all(|offset| new.contains_key(offset))
+                            };
+                            let tier_top = tier_ceiling.saturating_sub(3).saturating_sub(saves).min(252);
+                            let tier_top_l1 = tier_top.saturating_sub(f.pool_need);
+                            let mut best_cand: Option<Vec<(usize, TransResult)>> = None;
+                            let mut best_warps = normal_warps;
+                            for (level, top_lim) in [(1u32, tier_top_l1), (2, tier_top), (5, tier_top)] {
+                                if best_cand
+                                    .as_ref()
+                                    .is_some_and(|c| c[0].1.count <= tier_ceiling)
+                                {
+                                    break;
+                                }
+                                match attempt(true, level, Some(top_lim), &gave_up) {
+                                    Ok(cand) if preserves(&cand) => {
+                                        let w = super::compact::volta_warps_per_sm(cand[0].1.count);
+                                        if w > best_warps {
+                                            best_warps = w;
+                                            best_cand = Some(cand);
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        if std::env::var("VF_BORROW_SAY").is_ok() {
+                                            eprintln!("  cliff-fail\t{}\tlevel {}\t{}", f.name, level, e.0);
+                                        }
+                                    }
+                                }
+                            }
+                            if can_add_frame
+                                && std::env::var("VF_COMPACT_SPILL").as_deref() == Ok("1")
+                                && best_cand.as_ref().map_or(normal[0].1.count, |c| c[0].1.count) > tier_ceiling
+                                && let Ok(cand) = attempt(true, 4, Some(tier_ceiling), &gave_up)
+                                && preserves(&cand)
+                            {
+                                let w = super::compact::volta_warps_per_sm(cand[0].1.count);
+                                if w > best_warps {
+                                    best_cand = Some(cand);
+                                }
+                            }
+                            if let Some(cand) = best_cand {
+                                break 'chain Ok(cand);
                             }
                         }
                     }
@@ -883,7 +1379,16 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 }
                 if opts.borrow > 0 && alone {
                     let top = limit.saturating_sub(3).saturating_sub(saves);
-                    for (pairs, level, bound) in [(true, 1, None), (true, 2, None), (false, 3, Some(top))] {
+                    let can_add_frame = has_frame_attrs(&e, e.sections[indices[0]].info & 0xffffff);
+                    for (pairs, level, bound) in [
+                        (true, 1, None),
+                        (true, 2, None),
+                        (true, 4, Some(limit)),
+                        (false, 3, Some(top)),
+                    ] {
+                        if level == 4 && !can_add_frame {
+                            continue;
+                        }
                         if let Ok(candidate) = attempt(pairs, level, bound, &empty_gave_up)
                             && count(&candidate) <= limit
                         {
@@ -1019,6 +1524,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     }
                 }
             }
+            let mut sec_helper_starts: Vec<u64> = Vec::new();
             for sym in &mut symbols {
                 if sym.shndx as usize == si {
                     if let Some(&new_off) = tr.new_of.get(&sym.value) {
@@ -1030,9 +1536,24 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             &format!("a symbol at 0x{:x}, which is not an instruction", sym.value),
                         );
                     }
-                    if sym.info & 0xf == 2 {
-                        // An accepted sm_80 local helper fills the tail of its section.
-                        sym.size = tr.code.len() as u64 - if arch == 80 { sym.value } else { 0 };
+                    if arch >= 80 && sym.info & 0xf == 2 && sym.value != 0 {
+                        sec_helper_starts.push(sym.value);
+                    }
+                }
+            }
+            sec_helper_starts.sort_unstable();
+            sec_helper_starts.dedup();
+            for sym in &mut symbols {
+                if sym.shndx as usize == si && sym.info & 0xf == 2 {
+                    if arch >= 80 && sym.value != 0 {
+                        let next_end = sec_helper_starts
+                            .iter()
+                            .copied()
+                            .find(|&v| v > sym.value)
+                            .unwrap_or(tr.code.len() as u64);
+                        sym.size = next_end.saturating_sub(sym.value);
+                    } else {
+                        sym.size = tr.code.len() as u64;
                     }
                 }
             }
@@ -1160,6 +1681,34 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
         map: listing,
         lives,
     })
+}
+
+/// Whether `.nv.info` carries both `EIATTR_FRAME_SIZE` (0x11) and `EIATTR_MIN_STACK_SIZE` (0x12)
+/// for `symbol`, so raising a local-memory frame will succeed when writing the ELF.
+fn has_frame_attrs(e: &Elf, symbol: u32) -> bool {
+    let Some(ii) = e.section(".nv.info") else {
+        return false;
+    };
+    let d = &e.sections[ii].data;
+    let (mut has_11, mut has_12) = (false, false);
+    let mut pos = 0;
+    while pos + 4 <= d.len() {
+        let fmt = d[pos];
+        let attr = d[pos + 1];
+        let val = u16::from_le_bytes(d[pos + 2..pos + 4].try_into().unwrap()) as usize;
+        if fmt == 4 && (attr == 0x11 || attr == 0x12) && pos + 12 <= d.len() {
+            let sym = u32::from_le_bytes(d[pos + 4..pos + 8].try_into().unwrap());
+            if sym == symbol {
+                if attr == 0x11 {
+                    has_11 = true;
+                } else {
+                    has_12 = true;
+                }
+            }
+        }
+        pos += if fmt == 4 { 4 + val } else { 4 };
+    }
+    has_11 && has_12
 }
 
 fn set_report(report: &mut [(String, Option<String>)], name: &str, reason: &str) {

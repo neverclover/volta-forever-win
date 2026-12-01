@@ -45,7 +45,12 @@ pub const VARIANTS: &[Variant] = &[
     },
     Variant {
         key: "cublasLt",
-        intercepts: &["cublasLtCreate", "cublasLtDestroy", "cublasLtMatmul"],
+        intercepts: &[
+            "cublasLtCreate",
+            "cublasLtDestroy",
+            "cublasLtMatmul",
+            "cublasLtMatmulAlgoGetHeuristic",
+        ],
     },
 ];
 
@@ -62,9 +67,9 @@ const RUNTIME_C: &str = include_str!("runtime.c");
 const COMMON_ASM: &str = include_str!("common.S");
 const VARIANT_C: &str = include_str!("bf16_variant.c");
 const VARIANT_ASM: &str = include_str!("bf16_variant.S");
-const RT_C: &str = include_str!("../bf16tc/runtime.c");
-const RT_DECLS: &str = include_str!("../bf16tc/decls.h");
-const RT_ABI: &str = include_str!("../bf16tc/abi.h");
+pub(crate) const RT_C: &str = include_str!("../bf16tc/runtime.c");
+pub(crate) const RT_DECLS: &str = include_str!("../bf16tc/decls.h");
+pub(crate) const RT_ABI: &str = include_str!("../bf16tc/abi.h");
 const RT_ASM: &str = include_str!("../bf16tc/kernels.S");
 const RT_KERNELS: &str = include_str!("../bf16tc/kernels.cu");
 pub const FATBIN: &[u8] = include_bytes!("../bf16tc/kernels.fatbin");

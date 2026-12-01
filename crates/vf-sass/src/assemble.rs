@@ -96,3 +96,127 @@ pub fn assemble_int(name: &str, operands: &[(&str, u32)]) -> Option<u128> {
 pub fn assemble_mixed(name: &str, operands: &[(&str, OpVal)]) -> Option<u128> {
     assemble(name, operands)
 }
+
+/// Assemble any non-alternate `sm_70` instruction directly from `VF_CLASSES` tables using
+/// integer operand values. Accepts both raw `OP_NAMES` (e.g. `"Pg@not"`, `"Ra@negate"`)
+/// and underscore aliases (`"Pg_not"`, `"Ra_negate"`). Sets `stall = 1`, `Pg/Pp/Pu/Pv/Pr = 7`,
+/// `Rd/Ra/Rb/Rc = 255`, `src_rel_sb/dst_wr_sb = 7`, and `PixMaskU04 = 15` as defaults,
+/// and verifies unused bits remain zero.
+pub fn assemble_vf_class(name: &str, operands: &[(&str, u32)]) -> Option<u128> {
+    use crate::generated::classes::*;
+    use crate::generated::fields::OP_NAMES;
+    use crate::generated::special::USCHED;
+
+    let cls = VF_CLASSES.iter().find(|c| !c.2 && c.0 == name)?;
+    let mut word = 0u128;
+    // Opcode
+    word = field::put(cls.4, word, cls.5 as u64);
+    // Constant checks
+    for &(fid, expected) in &VF_CONST_CHECKS[cls.6 as usize..(cls.6 + cls.7) as usize] {
+        word = field::put(fid, word, expected as u64);
+    }
+    // Operands
+    let ops_slice = &VF_OPERANDS[cls.10 as usize..(cls.10 + cls.11) as usize];
+    for &(name_id, field_id, scale, op_kind) in ops_slice {
+        let op_name = OP_NAMES[name_id as usize];
+        if op_name.starts_with("TABLES_opex_") {
+            continue;
+        }
+        let given = operands
+            .iter()
+            .find(|&&(n, _)| n == op_name || (op_name.contains('@') && n == op_name.replace('@', "_")))
+            .map(|&(_, v)| v);
+        let value = match given {
+            Some(v) => v,
+            None => match op_name {
+                "Pg" | "Pp" | "Pu" | "Pv" | "Pr" | "src_rel_sb" | "dst_wr_sb" => 7,
+                "Rd" | "Ra" | "Rb" | "Rc" => 255,
+                "PixMaskU04" => 0xf,
+                _ => 0,
+            },
+        };
+        let actual = if op_kind == 2 && scale > 0 {
+            if !value.is_multiple_of(scale as u32) {
+                return None;
+            }
+            value / scale as u32
+        } else {
+            value
+        };
+        word = field::put(field_id, word, actual as u64);
+    }
+    // Default stall = 1
+    word |= 1u128 << USCHED;
+    // Check unused bits are zero
+    let unused_mask = (cls.17 as u128) << 64 | cls.16 as u128;
+    if word & unused_mask != 0 {
+        return None;
+    }
+    Some(word)
+}
+
+/// Like `assemble_vf_class`, but rejects any supplied operand name that does not exist on
+/// `name` and checks that every value fits within its target field width. Used by constant
+/// operand folding so no modifier (`@negate`, `@abs`, `@invert`, etc.) can ever be silently dropped.
+pub fn assemble_vf_class_strict(name: &str, operands: &[(&str, u32)]) -> Option<u128> {
+    use crate::generated::classes::*;
+    use crate::generated::fields::OP_NAMES;
+    use crate::generated::special::USCHED;
+
+    let cls = VF_CLASSES.iter().find(|c| !c.2 && c.0 == name)?;
+    let ops_slice = &VF_OPERANDS[cls.10 as usize..(cls.10 + cls.11) as usize];
+    // Every caller-supplied operand must match an operand of the target class.
+    for &(given_name, _) in operands {
+        let matched = ops_slice.iter().any(|&(name_id, _, _, _)| {
+            let op_name = OP_NAMES[name_id as usize];
+            !op_name.starts_with("TABLES_opex_")
+                && (op_name == given_name || (op_name.contains('@') && given_name == op_name.replace('@', "_")))
+        });
+        if !matched {
+            return None;
+        }
+    }
+    let mut word = 0u128;
+    word = field::put(cls.4, word, cls.5 as u64);
+    for &(fid, expected) in &VF_CONST_CHECKS[cls.6 as usize..(cls.6 + cls.7) as usize] {
+        word = field::put(fid, word, expected as u64);
+    }
+    for &(name_id, field_id, scale, op_kind) in ops_slice {
+        let op_name = OP_NAMES[name_id as usize];
+        if op_name.starts_with("TABLES_opex_") {
+            continue;
+        }
+        let given = operands
+            .iter()
+            .find(|&&(n, _)| n == op_name || (op_name.contains('@') && n == op_name.replace('@', "_")))
+            .map(|&(_, v)| v);
+        let value = match given {
+            Some(v) => v,
+            None => match op_name {
+                "Pg" | "Pp" | "Pu" | "Pv" | "Pr" | "src_rel_sb" | "dst_wr_sb" => 7,
+                "Rd" | "Ra" | "Rb" | "Rc" => 255,
+                "PixMaskU04" => 0xf,
+                _ => 0,
+            },
+        };
+        let actual = if op_kind == 2 && scale > 0 {
+            if !value.is_multiple_of(scale as u32) {
+                return None;
+            }
+            value / scale as u32
+        } else {
+            value
+        };
+        let w = field::width(field_id);
+        if w < 32 && (actual as u64) >= (1u64 << w) {
+            return None;
+        }
+        word = field::put(field_id, word, actual as u64);
+    }
+    word |= 1u128 << USCHED;
+    let unused_mask = (cls.17 as u128) << 64 | cls.16 as u128;
+    if word & unused_mask != 0 {
+        return None;
+    }
+    Some(word)
+}

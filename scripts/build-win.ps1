@@ -22,7 +22,8 @@ try {
     }
 
     Write-Host "=== Building Release binaries ==="
-    cargo build --release -p vf-proxy -p vf-jitlink -p vf-win-inject -p vf-launcher -p vf-fwdgen -p vf-cli --bin vf-translate --bin vf --bin vf-fwdgen
+    cargo build --release -p vf-proxy -p vf-jitlink -p vf-win-inject
+    cargo build --release -p vf-launcher -p vf-fwdgen -p vf-cli --bin vf-translate --bin vf --bin vf-fwdgen
 
     $dist = Join-Path $root "dist\win"
     New-Item -ItemType Directory -Force -Path $dist | Out-Null

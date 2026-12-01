@@ -8,7 +8,7 @@ use crate::decode::{Decoded, Decoder, LETTER_Q, LETTER_R};
 use crate::generated::fields::*;
 use crate::generated::special::*;
 
-use super::{GATHERED, KEPT, MATRIX_SCRATCH, Refused, is_matrix};
+use super::{GATHERED, KEPT, Refused, RegSet, is_matrix, regset_set, regset_test};
 
 /// The jump tables of a function, from its attributes: for each branch through a register, its
 /// offset and the offsets it may lead to, in the order of the record (0x34), which is, for each:
@@ -55,12 +55,16 @@ pub(super) struct FuncData {
     /// The lower one of each two that an instruction takes as one value (a constant of 64 bits,
     /// an address, a product).
     pub(super) pairs: Vec<u32>,
-    /// Whether any of its instructions needs registers to compute into (`Ctx::pool`).
-    pub(super) needs_pool: bool,
+    /// How many registers the pool needs (0, 1, or 2) (`Ctx::pool`).
+    pub(super) pool_need: u32,
     pub(super) uniform_predicates: Vec<u32>,
     pub(super) highest: u32,
-    /// How many scratch registers the expanded instruction sequences need.
+    /// How many scratch registers the expanded instruction sequences need (without pairing).
     pub(super) scratch_need: u32,
+    /// Minimum scratch registers required by Ampere-emulated ops (`GlobalToShared`, `Bf16*`, `IncrementShared`).
+    pub(super) ampere_scratch_need: u32,
+    /// Required alignment (2 or 4) for `scratch_at` (4 when `GlobalToShared` is present).
+    pub(super) scratch_align: u32,
     /// Whether a register for the lane of the thread is needed.
     pub(super) needs_lane: bool,
     /// How many instructions are tensor-core products (HMMA.1688).
@@ -69,6 +73,36 @@ pub(super) struct FuncData {
     pub(super) entered_inside: bool,
     pub(super) ampere: bool,
     pub(super) ampere_ops: HashMap<usize, super::ampere::Operation>,
+}
+
+/// Exact scratch registers (even: 2, 4, 6, or 8) required by `translate_matrix_load` for `d`.
+pub(super) fn ldsm_scratch_need(d: &Decoded) -> u32 {
+    let count = 1u32 << d.op_or(OP_NUM, 0);
+    let transposed = d.op_or(OP_MODE, 0) == 1;
+    let has_uniform = d.name == "ldsm__URsIR" && d.op_or(OP_RA_URB, 63) != 63;
+    let regs = if !transposed {
+        // part(0), group(1), optional sum_(2), lanes[1..count]
+        2 + u32::from(has_uniform) + count.saturating_sub(1)
+    } else {
+        // part(0), group(1), optional other(2 when count > 1), optional sum_, second[0..count]
+        2 + u32::from(count > 1) + u32::from(has_uniform) + count
+    };
+    regs.next_multiple_of(2)
+}
+
+/// Exact scratch registers (6 for F32, 8 for F16) required by unpaired `translate_matrix_product`.
+pub(super) fn hmma_scratch_need(d: &Decoded) -> u32 {
+    if d.op_or(OP_DSTFMT, 0) == 1 { 6 } else { 8 }
+}
+
+/// Exact scratch registers required by `translate_movm`.
+pub(super) fn movm_scratch_need() -> u32 {
+    4
+}
+
+/// Exact scratch registers required by `translate_imma`.
+pub(super) fn imma_scratch_need() -> u32 {
+    8
 }
 
 impl FuncData {
@@ -110,7 +144,7 @@ pub(super) fn parse_function(
 
     let mut uniform_set: Vec<u32> = Vec::new();
     let mut pairs: Vec<u32> = Vec::new();
-    let mut needs_pool = false;
+    let mut pool_need: u32 = 0;
     for d in &src {
         for (first, count) in crate::decode::uniform_operands(d) {
             for r in first..first + count {
@@ -129,11 +163,23 @@ pub(super) fn parse_function(
             }
         }
         let name = d.name;
-        if name.starts_with("imad_hi__")
-            || (STRIDED.contains(&name) && d.op_or(OP_STRIDE, 0) != 0)
-            || (UNIFORM_ADDRESS.iter().any(|(prefix, _)| name.starts_with(prefix)) && d.op_or(OP_RA, 255) != 255)
+        if name.starts_with("imad_hi__") || name.starts_with("imad_hi_x__") || d.mnemonic == "I2IP" {
+            pool_need = pool_need.max(2);
+        } else if d.mnemonic == "I2I" || name == "ur2up__Imm" {
+            pool_need = pool_need.max(1);
+        } else if name == "up2ur__Imm" {
+            let mask = d.op_or(OP_SB, 0x7f) & 0x7f;
+            let guarded = d.op_or(OP_UPG, 7) != 7 || d.op_or(OP_UPG_AT_NOT, 0) != 0;
+            let ura = d.op_or(OP_URA, 63);
+            if guarded && (mask.count_ones() > 1 || (mask != 0 && ura != 63)) {
+                pool_need = pool_need.max(1);
+            }
+        } else if STRIDED.contains(&name) && d.op_or(OP_STRIDE, 0) != 0 {
+            pool_need = pool_need.max(1);
+        } else if let Some(&(_, plain)) = UNIFORM_ADDRESS.iter().find(|(prefix, _)| name.starts_with(prefix))
+            && d.op_or(OP_RA, 255) != 255
         {
-            needs_pool = true;
+            pool_need = pool_need.max(if SHARED.contains(&plain) { 1 } else { 2 });
         }
     }
     uniform_set.sort_unstable();
@@ -149,6 +195,14 @@ pub(super) fn parse_function(
         for &(letter, reg) in &d.writes {
             if letter == LETTER_Q && reg != ZERO_Q && !unif_pred.contains(&reg) {
                 unif_pred.push(reg);
+            }
+        }
+        if matches!(d.name, "up2ur__Imm" | "ur2up__Imm") {
+            let mask = d.op_or(OP_SB, 0x7f) & 0x7f;
+            for q in 0..7u32 {
+                if (mask >> q) & 1 != 0 && !unif_pred.contains(&q) {
+                    unif_pred.push(q);
+                }
             }
         }
     }
@@ -167,11 +221,20 @@ pub(super) fn parse_function(
         .unwrap_or(0);
 
     // Turing's matrix instructions become sequences that go by the lane of the thread, read
-    // once when the function is entered, and compute into registers of their own. With a
-    // product, four values made of the lane are computed there too (`kept`), and four
-    // registers keep the elements of B that the last product gathered.
+    // once when the function is entered, and compute into exact-sized scratch registers.
     let needs_lane = src.iter().any(|d| is_matrix(d.name));
-    let scratch_need = if needs_lane { MATRIX_SCRATCH } else { 0 };
+    let mut scratch_need: u32 = 0;
+    for d in &src {
+        if matches!(d.name, "ldsm__sImmOffset" | "ldsm__URsIR") {
+            scratch_need = scratch_need.max(ldsm_scratch_need(d));
+        } else if d.name == "hmma_x8_" {
+            scratch_need = scratch_need.max(hmma_scratch_need(d));
+        } else if d.name == "movm_" {
+            scratch_need = scratch_need.max(movm_scratch_need());
+        } else if d.name == "imma_8816_8_8_" {
+            scratch_need = scratch_need.max(imma_scratch_need());
+        }
+    }
     let product_count = src.iter().filter(|d| d.name == "hmma_x8_").count() as u32;
 
     Ok(FuncData {
@@ -181,10 +244,12 @@ pub(super) fn parse_function(
         src,
         uniform: uniform_set,
         pairs,
-        needs_pool,
+        pool_need,
         uniform_predicates: unif_pred,
         highest,
         scratch_need,
+        ampere_scratch_need: 0,
+        scratch_align: 2,
         needs_lane,
         product_count,
         entered_inside: false,
@@ -218,7 +283,62 @@ pub(super) type Placement = (
     HashMap<u32, u32>,          // hold_at
 );
 
+pub(super) fn alloc_from_holes(holes: &mut RegSet, limit: u32, width: u32, align: u32) -> Option<u32> {
+    if width == 0 {
+        return None;
+    }
+    let limit = limit.min(255);
+    let align = align.max(1);
+    let mut best: Option<(u32, u32)> = None;
+    let mut r = 2u32.next_multiple_of(align);
+    while r + width <= limit {
+        if (0..width).all(|k| regset_test(holes, r + k)) {
+            let mut lo = r;
+            while lo > 2 && regset_test(holes, lo - 1) {
+                lo -= 1;
+            }
+            let mut hi = r + width;
+            while hi < limit && regset_test(holes, hi) {
+                hi += 1;
+            }
+            let run_len = hi - lo;
+            if best.is_none_or(|(best_len, _)| run_len < best_len) {
+                best = Some((run_len, r));
+                if run_len == width {
+                    break;
+                }
+            }
+        }
+        r += align;
+    }
+    if let Some((_, chosen)) = best {
+        for k in 0..width {
+            let reg = chosen + k;
+            holes[(reg / 64) as usize] &= !(1u64 << (reg % 64));
+        }
+        Some(chosen)
+    } else {
+        None
+    }
+}
+
+fn alloc_block(holes: &mut RegSet, free: &mut u32, width: u32, align: u32) -> u32 {
+    if let Some(r) = alloc_from_holes(holes, *free, width, align) {
+        return r;
+    }
+    let align = align.max(1);
+    let aligned = free.next_multiple_of(align);
+    for pad in *free..aligned {
+        if (2..255).contains(&pad) {
+            regset_set(holes, pad);
+        }
+    }
+    *free = aligned + width;
+    aligned
+}
+
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn placement(
     base: u32,
     uniform: &[u32],
@@ -232,94 +352,145 @@ pub(super) fn placement(
     row_kept: &[&'static str],
     held: &[u32],
 ) -> Result<Placement, Refused> {
+    let mut holes = super::regset_empty();
+    placement_with_holes(
+        base,
+        &mut holes,
+        uniform,
+        pairs,
+        if pool { 2 } else { 0 },
+        saves,
+        lane,
+        scratch,
+        2,
+        product,
+        rows,
+        row_kept,
+        held,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn placement_with_holes(
+    base: u32,
+    holes: &mut RegSet,
+    uniform: &[u32],
+    pairs: &[u32],
+    pool_need: u32,
+    saves: u32,
+    lane: bool,
+    scratch: u32,
+    scratch_align: u32,
+    product: bool,
+    rows: Option<&std::collections::BTreeMap<u32, u32>>,
+    row_kept: &[&'static str],
+    held: &[u32],
+) -> Result<Placement, Refused> {
     if pairs.iter().any(|u| pairs.contains(&(u + 1))) {
         return Err(Refused("uniform registers in pairs that overlap".into()));
     }
-    let mut singles = uniform
+    let singles: Vec<u32> = uniform
         .iter()
         .copied()
-        .filter(|&u| !pairs.contains(&u) && !(u > 0 && pairs.contains(&(u - 1))));
+        .filter(|&u| !pairs.contains(&u) && !(u > 0 && pairs.contains(&(u - 1))))
+        .collect();
     let mut place = HashMap::new();
     let mut free = base;
-    let mut pool_at = None;
-    if (pool || !pairs.is_empty()) && !free.is_multiple_of(2) {
-        if let Some(u) = singles.next() {
-            place.insert(u, free);
-        }
-        free += 1;
-    }
-    for &u in pairs {
-        place.insert(u, free);
-        place.insert(u + 1, free + 1);
-        free += 2;
-    }
-    if pool {
-        pool_at = Some(free);
-        free += 2;
-    }
-    for u in singles {
-        place.insert(u, free);
-        free += 1;
-    }
-    let save_at = (saves > 0).then_some(free);
-    free += saves;
-    // (`held`: the uniform predicates that some life holds in a register: one each.)
-    let mut hold_at = HashMap::new();
-    for &q in held {
-        hold_at.insert(q, free);
-        free += 1;
-    }
-    // The lane takes the odd register before the ones that start on an even one, when there is
-    // one: a product then has the seventeen registers it had when each product computed
-    // everything again.
-    let mut lane_at = None;
-    if lane && free % 2 == 1 {
-        lane_at = Some(free);
-        free += 1;
-    }
-    let gathered_at = if product {
-        free += free % 2;
-        let at = free;
-        free += GATHERED;
-        Some(at)
-    } else {
-        None
-    };
-    let scratch_at = if scratch > 0 {
-        free += free % 2;
-        let at = free;
-        free += scratch;
-        Some(at)
-    } else {
-        None
-    };
-    if lane && lane_at.is_none() {
-        lane_at = Some(free);
-        free += 1;
-    }
-    let kept_at = if product {
-        let at = free;
-        free += KEPT;
-        Some(at)
-    } else {
-        None
-    };
-    // Rows and row_kept: after everything else, so a function without pairs has the same registers.
-    let mut kept_rows = HashMap::new();
-    for &name in row_kept {
-        kept_rows.insert(name, free);
-        free += 1;
-    }
+
+    // Allocate strictest alignment & largest blocks first, turning any alignment padding into
+    // holes that smaller allocations (pairs, pool(1), singles, lane, kept_rows) backfill.
     let mut rows_at = HashMap::new();
+    let mut small_rows: Vec<(u32, u32)> = Vec::new();
     if let Some(rows) = rows {
         for (&rd, &count) in rows {
-            if !free.is_multiple_of(2) {
-                free += 1;
+            if count >= 4 {
+                let r = alloc_block(holes, &mut free, count, 4);
+                rows_at.insert(rd, r);
+            } else {
+                small_rows.push((rd, count));
             }
-            rows_at.insert(rd, free);
-            free += count;
         }
     }
+
+    let scratch_is_4 = scratch > 0 && scratch_align >= 4;
+    let scratch_is_even = scratch > 0 && !scratch_is_4 && scratch.is_multiple_of(2);
+    let scratch_is_odd = scratch > 0 && !scratch_is_4 && !scratch_is_even;
+
+    let mut scratch_at = if scratch_is_4 {
+        Some(alloc_block(holes, &mut free, scratch, scratch_align))
+    } else if scratch_is_even {
+        Some(alloc_block(holes, &mut free, scratch, scratch_align.max(2)))
+    } else {
+        None
+    };
+
+    let gathered_at = if product {
+        Some(alloc_block(holes, &mut free, GATHERED, 2))
+    } else {
+        None
+    };
+
+    for (rd, count) in small_rows {
+        let r = alloc_block(holes, &mut free, count, 2);
+        rows_at.insert(rd, r);
+    }
+
+    for &u in pairs {
+        let r = alloc_block(holes, &mut free, 2, 2);
+        place.insert(u, r);
+        place.insert(u + 1, r + 1);
+    }
+
+    let mut pool_at = if pool_need >= 2 {
+        Some(alloc_block(holes, &mut free, 2, 2))
+    } else {
+        None
+    };
+
+    if scratch_is_odd {
+        scratch_at = Some(alloc_block(holes, &mut free, scratch, 1));
+    }
+
+    let kept_at = if product {
+        Some(alloc_block(holes, &mut free, KEPT, 1))
+    } else {
+        None
+    };
+
+    let save_at = if saves > 0 {
+        Some(alloc_block(holes, &mut free, saves, 1))
+    } else {
+        None
+    };
+
+    // Single-register allocations backfill all holes (< base and any alignment padding).
+    if pool_need == 1 {
+        pool_at = Some(alloc_block(holes, &mut free, 1, 1));
+    }
+
+    for u in singles {
+        let r = alloc_block(holes, &mut free, 1, 1);
+        place.insert(u, r);
+    }
+
+    let mut hold_at = HashMap::new();
+    for &q in held {
+        let r = alloc_block(holes, &mut free, 1, 1);
+        hold_at.insert(q, r);
+    }
+
+    let lane_at = if lane {
+        Some(alloc_block(holes, &mut free, 1, 1))
+    } else {
+        None
+    };
+
+    let mut kept_rows = HashMap::new();
+    for &name in row_kept {
+        let r = alloc_block(holes, &mut free, 1, 1);
+        kept_rows.insert(name, r);
+    }
+
     if free > 253 {
         // The register count is two more than the registers used, and has eight bits.
         return Err(Refused("more registers than there are".into()));

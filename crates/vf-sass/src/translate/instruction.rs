@@ -9,11 +9,120 @@ use crate::generated::fields::*;
 use crate::generated::special::*;
 use crate::rule;
 
+use super::borrowed::ConstDef;
 use super::context::{Ctx, apply_rule};
-use super::matrix::{translate_matrix_load, translate_matrix_product};
+use super::matrix::{translate_imma, translate_matrix_load, translate_matrix_product, translate_movm};
 use super::matrix::{translate_rule, translate_uniform_address};
 use super::util::{late, put_operand, put_operand_by_class, put_operand_on_word};
 use super::{ARRIVES, Item, Refused, with_stall};
+
+/// Try to fold a 32-bit read-only constant (`ULDC` 32-bit or `UMOV` immediate) directly into a
+/// single `sm_70` constant (`RCR`/`RRC`) or immediate (`RIR`/`RRI`) instruction. Uses
+/// `assemble_vf_class_strict` so no modifier bit can ever be dropped silently.
+pub(super) fn fold_const_ur_word(d: &Decoded, u: u32, def: ConstDef) -> Option<u128> {
+    if d.reads.iter().any(|&(l, r, _)| l == LETTER_Q || (l == LETTER_U && r != u && r != 63)) {
+        return None;
+    }
+    if d.writes.iter().any(|&(l, _)| l == LETTER_Q || l == LETTER_U) {
+        return None;
+    }
+    let (is_const, bank, word_addr, imm) = match def {
+        ConstDef::Uldc { sz: 4, bank, addr } if addr.is_multiple_of(4) => (true, bank, addr / 4, 0),
+        ConstDef::Umov { imm } => (false, 0, 0, imm),
+        _ => return None,
+    };
+    let (target_cls, src_slot, dst_prefix): (&str, &str, &str) = match (d.name, is_const) {
+        ("mov__RU", true) => ("mov__RCR_RC", "URb", "Sb"),
+        ("mov__RU", false) => ("mov__RuIR_RI", "URb", "Sb"),
+        ("imad__RUR_RUR", true) => ("imad__RCR_RCR", "URb", "Sb"),
+        ("imad__RUR_RUR", false) => ("imad__RsIR_RIR", "URb", "Sb"),
+        ("imad__RRU_RRU", true) => ("imad__RRC_RRC", "URc", "Sc"),
+        ("imad__RRU_RRU", false) => ("imad__RRsI_RRI", "URc", "Sc"),
+        ("imad_wide__RUR_RUR", true) => ("imad_wide__RCR_RCR", "URb", "Sb"),
+        ("imad_wide__RUR_RUR", false) => ("imad_wide__RsIR_RIR", "URb", "Sb"),
+        ("imad_wide__RRU_RRU", true) => ("imad_wide__RRC_RRC", "URc", "Sc"),
+        ("iadd3_noimm__RUR_RUR", true) => ("iadd3_noimm__RCR_RCR", "URb", "Sb"),
+        ("iadd3_noimm__RUR_RUR", false) => ("iadd3_imm__RsIR_RIR", "URb", "Sb"),
+        ("isetp__RUR_RUR", true) => (
+            if d.op_or_name("EX", 0) != 0 { "isetp__RCR_RCR" } else { "isetp__RCR_RC" },
+            "URb",
+            "Sb",
+        ),
+        ("isetp__RUR_RUR", false) => (
+            if d.op_or_name("EX", 0) != 0 { "isetp__RsIR_RIR" } else { "isetp__RsIR_RI" },
+            "URb",
+            "Sb",
+        ),
+        ("lop3_lut__RUR_RUR", true) => ("lop3_lut__RCR_RCR", "URb", "Sb"),
+        ("lop3_lut__RUR_RUR", false) => ("lop3_lut__RuIR_RIR", "URb", "Sb"),
+        ("sel__RUR_RUR", true) => ("sel__RCR_RCR", "URb", "Sb"),
+        ("sel__RUR_RUR", false) => ("sel__RuIR_RIR", "URb", "Sb"),
+        ("shf__RUR_RUR", true) => ("shf__RCR_RCR", "URb", "Sb"),
+        ("shf__RUR_RUR", false) => ("shf__RuIR_RIR", "URb", "Sb"),
+        ("shf__RRU_RRU", true) => ("shf__RRC_RRC", "URc", "Sc"),
+        ("shf__RRU_RRU", false) => ("shf__RRuI_RRI", "URc", "Sc"),
+        ("fadd__RRU_RU", true) => ("fadd__RRC_RC", "URc", "Sc"),
+        ("fadd__RRU_RU", false) => ("fadd__RRI_RI", "URc", "Sc"),
+        ("fmul__RUR_RU", true) => ("fmul__RCR_RC", "URb", "Sb"),
+        ("ffma__RUR_RUR", true) => ("ffma__RCR_RCR", "URb", "Sb"),
+        ("ffma__RRU_RRU", true) => ("ffma__RRC_RRC", "URc", "Sc"),
+        ("ffma__RRU_RRU", false) => ("ffma__RRI_RRI", "URc", "Sc"),
+        _ => return None,
+    };
+    if d.op_or_name(src_slot, 63) != u {
+        return None;
+    }
+    let mut ops_owned: Vec<(String, u32)> = Vec::with_capacity(d.ops.len() + 2);
+    for &(name_id, val) in &d.ops {
+        let oname = OP_NAMES[name_id as usize];
+        if oname == src_slot
+            || oname.starts_with("TABLES_opex_")
+            || matches!(
+                oname,
+                "req_bit_set"
+                    | "src_rel_sb"
+                    | "dst_wr_sb"
+                    | "usched_info"
+                    | "batch_t"
+                    | "pm_pred"
+                    | "UPg"
+                    | "UPg@not"
+                    | "reuse_src_a"
+                    | "reuse_src_b"
+                    | "reuse_src_c"
+                    | "reuse_src_e"
+            )
+        {
+            continue;
+        }
+        if let Some(rest) = oname.strip_prefix(src_slot) {
+            if rest.starts_with('@') {
+                // Remap `URb@negate` -> `Sb@negate`, etc.; drop only if zero and unsupported.
+                let mapped = format!("{dst_prefix}{rest}");
+                if val != 0 {
+                    ops_owned.push((mapped, val));
+                }
+                continue;
+            }
+        }
+        if oname == "EX" && val == 0 && matches!(target_cls, "isetp__RCR_RC" | "isetp__RsIR_RI") {
+            continue;
+        }
+        ops_owned.push((oname.to_string(), val));
+    }
+    if is_const {
+        ops_owned.push((format!("{dst_prefix}_bank"), bank));
+        ops_owned.push((format!("{dst_prefix}_addr"), word_addr));
+    } else {
+        ops_owned.push((dst_prefix.to_string(), imm));
+    }
+    let refs: Vec<(&str, u32)> = ops_owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let mut word = assemble::assemble_vf_class_strict(target_cls, &refs)?;
+    // Preserve scheduling/scoreboard controls (without REUSE bits).
+    let keep_ctrl = (31u128 << USCHED) | (63u128 << WAIT) | (7u128 << WRITE_BARRIER) | (7u128 << READ_BARRIER);
+    word = (word & !keep_ctrl) | (d.word & keep_ctrl);
+    Some(word)
+}
 
 // ---- translate_one ----
 
@@ -29,6 +138,20 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         return Ok(vec![Item::new(w, i, "same", false)]);
     }
 
+    // 1b. Elided pure-constant UMOV (folded or rematerialized at uses).
+    if name == "umov__UI" && ctx.is_remat_elided(i, 0) {
+        let nop = with_stall(NOP, 1, false) | (w & (63u128 << WAIT));
+        return Ok(vec![Item::new(nop, i, "remat: elided", true)]);
+    }
+
+    // 1c. Direct constant/immediate folding of a read-only ULDC/UMOV operand.
+    if let Some((u, def)) = ctx.folded_ur
+        && let Some(folded) = fold_const_ur_word(d, u, def)
+        && ctx.dec70.decode(folded).is_some()
+    {
+        return Ok(vec![Item::new(folded, i, "constant folded", true)]);
+    }
+
     let guard = if d.has_op(OP_PG) {
         vec![
             ("Pg", assemble::OpVal::Int(d.op_or(OP_PG, 7))),
@@ -39,7 +162,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     };
     let wait = w & (63u128 << WAIT);
 
-    // Matrix instructions: Turing's LDSM and HMMA.1688.
+    // Matrix instructions: Turing's LDSM, HMMA.1688, MOVM.16.MT88, and IMMA.8816.
     if matches!(name, "ldsm__sImmOffset" | "ldsm__URsIR") {
         if ctx.q.is_some() && ctx.q.unwrap().loads.contains_key(&i) {
             return ctx.whole_rows(i, d, wait);
@@ -52,15 +175,27 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         }
         return translate_matrix_product(ctx, i, d, wait);
     }
+    if name == "movm_" {
+        return translate_movm(ctx, i, d, &guard, wait);
+    }
+    if name == "imma_8816_8_8_" {
+        return translate_imma(ctx, i, d, wait);
+    }
 
-    // 2. IMAD.HI
+    // 2. IMAD.HI / IMAD.HI.X
     if name.starts_with("imad_hi__") {
         return translate_imad_hi(ctx, i, d, &guard, wait);
     }
+    if name.starts_with("imad_hi_x__") {
+        return translate_imad_hi_x(ctx, i, d, &guard, wait);
+    }
 
-    // 3. IMNMX
+    // 3. IMNMX and I2IP
     if name.starts_with("imnmx__") {
         return translate_imnmx(ctx, i, d, &guard, wait);
+    }
+    if d.mnemonic == "I2IP" {
+        return translate_i2ip(ctx, i, d, &guard, wait);
     }
 
     // 4. Memory with stride
@@ -85,7 +220,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         }
     }
 
-    // 7. R2UR
+    // 7. R2UR, UP2UR, UR2UP, BRXU, and uniform-source F2F/F2I/I2F conversions
     if name == "r2ur__noOR" && d.op_or(OP_PU, 7) == 7 {
         let r_dest = ctx.r(d.op_or(OP_URD, 63))?;
         let mut ops = guard.clone();
@@ -95,6 +230,18 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             assemble::assemble("mov__RRR_RR", &ops).ok_or_else(|| Refused("cannot assemble MOV for R2UR".into()))?;
         let mov = (mov & !(31u128 << USCHED)) | (w & (31u128 << USCHED)) | wait;
         return Ok(vec![Item::new(mov, i, "move", true)]);
+    }
+    if name == "up2ur__Imm" {
+        return translate_up2ur(ctx, i, d, wait);
+    }
+    if name == "ur2up__Imm" {
+        return translate_ur2up(ctx, i, d, wait);
+    }
+    if name == "brxu_" {
+        return translate_brxu(ctx, i, d, wait);
+    }
+    if let Some(items) = translate_ur_convert(ctx, i, d)? {
+        return Ok(items);
     }
 
     // 8. Cache hint
@@ -141,10 +288,38 @@ fn translate_imad_hi(
         .ok_or_else(|| Refused(format!("no rule from {} to {}", name, wide_target)))?;
     let wide = apply_rule(ctx, rule_idx, i, d)?;
     let wide_name70 = rule::rule_sm70_name(rule_idx);
+    let rd = d.op_or(OP_RD, 255);
+    // At borrowed pool levels (Level 2/3/5), if `Rd ^ 1` is dead, use `(Rd & !1, (Rd & !1) + 1)`
+    // directly: needs only 1 free register instead of a free even pair, works identically for
+    // predicated `@Pg IMAD.HI` (since both `IMAD.WIDE` and `MOV` carry `@Pg`, leaving `Rd`
+    // untouched when `Pg` is false and only touching dead `Rd ^ 1` when `Pg` is true), and when
+    // `Rd` is odd the upper half lands directly in `Rd` (1 instruction!).
+    if ctx.pool_at.is_none()
+        && ctx.borrow.is_some()
+        && (2..255).contains(&rd)
+        && ctx.try_take_exact(rd ^ 1)
+    {
+        let pair = rd & !1;
+        let wide = put_operand_by_class(wide_name70, wide, "Rd", pair as u64, false)?;
+        if rd & 1 == 1 {
+            let wide = ((wide & !REUSE) & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED));
+            return Ok(vec![Item::new(wide, i, "product", true)]);
+        }
+        let mut ops = guard.to_vec();
+        ops.push(("Rd", assemble::OpVal::Int(rd)));
+        ops.push(("Rb", assemble::OpVal::Int(pair + 1)));
+        let mov =
+            assemble::assemble("mov__RRR_RR", &ops).ok_or_else(|| Refused("cannot assemble MOV for IMAD.HI".into()))?;
+        let mov = (mov & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED));
+        return Ok(vec![
+            Item::new(wide & !REUSE, i, "product", true),
+            Item::new(mov, i, "upper half", true),
+        ]);
+    }
     let pair = ctx.pool(2)?;
     let wide = put_operand_by_class(wide_name70, wide, "Rd", pair as u64, false)?;
     let mut ops = guard.to_vec();
-    ops.push(("Rd", assemble::OpVal::Int(d.op_or(OP_RD, 255))));
+    ops.push(("Rd", assemble::OpVal::Int(rd)));
     ops.push(("Rb", assemble::OpVal::Int(pair + 1)));
     let mov =
         assemble::assemble("mov__RRR_RR", &ops).ok_or_else(|| Refused("cannot assemble MOV for IMAD.HI".into()))?;
@@ -153,6 +328,646 @@ fn translate_imad_hi(
         Item::new(wide & !REUSE, i, "product", true),
         Item::new(mov, i, "upper half", true),
     ])
+}
+
+/// `IMAD.HI.X`: extended-precision multiply-add high with carry-in `Pp` and carry-out `Pu`.
+/// Lowered to Volta's `IMAD.WIDE.X` into a 2-register pool pair, then `MOV Rd, pair + 1`.
+fn translate_imad_hi_x(
+    ctx: &mut Ctx,
+    i: usize,
+    d: &Decoded,
+    guard: &[(&str, assemble::OpVal)],
+    wait: u128,
+) -> Result<Vec<Item>, Refused> {
+    let carry = d.op_or(OP_PU, 7);
+    if carry != 7 && carry == d.op_or(OP_PG, 7) {
+        return Err(Refused(format!(
+            "IMAD.HI.X with its carry into the predicate that guards it at 0x{:x}",
+            16 * i
+        )));
+    }
+    let pair = ctx.pool(2)?;
+    let pg = d.op_or(OP_PG, 7);
+    let pg_not = d.op_or(OP_PG_AT_NOT, 0);
+    let fmt = d.op_or(OP_FMT, 0);
+    let x_flag = d.op_or_name("X", 1);
+    let ra = d.op_or(OP_RA, 255);
+    let pp = d.op_or(OP_PP, 7);
+    let pp_not = d.op_or(OP_PP_AT_NOT, 0);
+    let wide = match d.name {
+        "imad_hi_x__RRR_RRR" | "imad_hi_x__RUR_RUR" | "imad_hi_x__RRU_RRU" => {
+            let rb = if d.has_op(OP_URB) {
+                ctx.r(d.op_or(OP_URB, 63))?
+            } else {
+                d.op_or(OP_RB, 255)
+            };
+            let rc = if d.has_op(OP_URC) {
+                ctx.r(d.op_or(OP_URC, 63))?
+            } else {
+                d.op_or(OP_RC, 255)
+            };
+            let rc_inv = d.op_or_name("Rc@invert", d.op_or_name("URc@invert", 0));
+            assemble::assemble_vf_class(
+                "imad_wide_x__RRR_RRR",
+                &[
+                    ("Pg", pg),
+                    ("Pg@not", pg_not),
+                    ("fmt", fmt),
+                    ("X", x_flag),
+                    ("Rd", pair),
+                    ("Pu", carry),
+                    ("Ra", ra),
+                    ("Rb", rb),
+                    ("Rc", rc),
+                    ("Rc@invert", rc_inv),
+                    ("Pp", pp),
+                    ("Pp@not", pp_not),
+                ],
+            )
+        }
+        "imad_hi_x__RsIR_RIR" => assemble::assemble_vf_class(
+            "imad_wide_x__RsIR_RIR",
+            &[
+                ("Pg", pg),
+                ("Pg@not", pg_not),
+                ("fmt", fmt),
+                ("X", x_flag),
+                ("Rd", pair),
+                ("Pu", carry),
+                ("Ra", ra),
+                ("Sb", d.op_or(OP_SB, 0)),
+                ("Rc", d.op_or(OP_RC, 255)),
+                ("Rc@invert", d.op_or_name("Rc@invert", 0)),
+                ("Pp", pp),
+                ("Pp@not", pp_not),
+            ],
+        ),
+        "imad_hi_x__RCR_RCR" => assemble::assemble_vf_class(
+            "imad_wide_x__RCR_RCR",
+            &[
+                ("Pg", pg),
+                ("Pg@not", pg_not),
+                ("fmt", fmt),
+                ("X", x_flag),
+                ("Rd", pair),
+                ("Pu", carry),
+                ("Ra", ra),
+                ("Sb_bank", d.op_or(OP_SB_BANK, 0)),
+                ("Sb_addr", d.op_or(OP_SB_ADDR, 0)),
+                ("Rc", d.op_or(OP_RC, 255)),
+                ("Rc@invert", d.op_or_name("Rc@invert", 0)),
+                ("Pp", pp),
+                ("Pp@not", pp_not),
+            ],
+        ),
+        "imad_hi_x__RRC_RRC" => assemble::assemble_vf_class(
+            "imad_wide_x__RRC_RRC",
+            &[
+                ("Pg", pg),
+                ("Pg@not", pg_not),
+                ("fmt", fmt),
+                ("X", x_flag),
+                ("Rd", pair),
+                ("Pu", carry),
+                ("Ra", ra),
+                ("Rb", d.op_or(OP_RB, 255)),
+                ("Sc_bank", d.op_or_name("Sc_bank", 0)),
+                ("Sc_addr", d.op_or_name("Sc_addr", 0)),
+                ("Sc@invert", d.op_or_name("Sc@invert", 0)),
+                ("Pp", pp),
+                ("Pp@not", pp_not),
+            ],
+        ),
+        _ => {
+            return Err(Refused(format!(
+                "no translation for {} (IMAD.HI.X) at 0x{:x}",
+                d.name,
+                16 * i
+            )));
+        }
+    }
+    .ok_or_else(|| Refused(format!("cannot assemble IMAD.WIDE.X for {} at 0x{:x}", d.name, 16 * i)))?;
+
+    let mut ops = guard.to_vec();
+    ops.push(("Rd", assemble::OpVal::Int(d.op_or(OP_RD, 255))));
+    ops.push(("Rb", assemble::OpVal::Int(pair + 1)));
+    let mov =
+        assemble::assemble("mov__RRR_RR", &ops).ok_or_else(|| Refused("cannot assemble MOV for IMAD.HI.X".into()))?;
+    let mov = (mov & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED));
+    Ok(vec![
+        Item::new((wide & !REUSE) | wait, i, "product", true),
+        Item::new(mov, i, "upper half", true),
+    ])
+}
+
+/// `UP2UR URd, UPR, URa, mask`: pack uniform predicates `UP0..UP6` selected by `mask` into
+/// byte `insert` of `URd`, preserving other bits from `URa`. Because each `UPq` maps to an
+/// arbitrary ordinary stand-in predicate `ctx.p(q)`, we cannot emit a single `P2R` unless
+/// `p == q`; `SEL` / predicated `LOP3` maps each bit to its exact target position.
+fn translate_up2ur(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<Vec<Item>, Refused> {
+    use assemble::OpVal::Int;
+    let insert = d.op_or_name("insert", 0);
+    if insert > 3 {
+        return Err(Refused(format!("UP2UR with insert={} at 0x{:x}", insert, 16 * i)));
+    }
+    let shift = 8 * insert;
+    let mask = d.op_or(OP_SB, 0x7f) & 0x7f;
+    let urd = d.op_or(OP_URD, 63);
+    let ura = d.op_or(OP_URA, 63);
+    let r_dest = ctx.r(urd)?;
+    let r_src = ctx.r(ura)?;
+    let pg = ctx.p(d.op_or(OP_UPG, 7))?;
+    let pg_not = d.op_or(OP_UPG_AT_NOT, 0);
+    let guarded = pg != 7 || pg_not != 0;
+    let guard = vec![("Pg", Int(pg)), ("Pg_not", Int(pg_not))];
+
+    // Fast 1-instruction path: single predicate bit and URa == URZ (even when guarded!).
+    if ura == 63 && mask.count_ones() == 1 {
+        let q = mask.trailing_zeros();
+        let p = ctx.p(q)?;
+        let bit = 1u32 << (q + shift);
+        let mut ops = guard;
+        ops.extend([
+            ("Rd", Int(r_dest)),
+            ("Ra", Int(255)),
+            ("Sb", Int(bit)),
+            ("Pp", Int(p)),
+            ("Pp_not", Int(1)),
+        ]);
+        let sel =
+            assemble::assemble("sel__RuIR_RIR", &ops).ok_or_else(|| Refused("cannot assemble SEL for UP2UR".into()))?;
+        let sel = ((sel & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED))) | wait;
+        return Ok(vec![Item::new(sel, i, "up2ur", true)]);
+    }
+
+    if mask == 0 {
+        let mut ops = guard;
+        ops.extend([("Rd", Int(r_dest)), ("Rb", Int(r_src))]);
+        let mov =
+            assemble::assemble("mov__RRR_RR", &ops).ok_or_else(|| Refused("cannot assemble MOV for UP2UR".into()))?;
+        let mov = ((mov & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED))) | wait;
+        return Ok(vec![Item::new(mov, i, "up2ur", true)]);
+    }
+
+    let out_r = if guarded { ctx.pool(1)? } else { r_dest };
+    let mut items = Vec::new();
+    let clear_mask = !(mask << shift);
+    let init = if ura == 63 {
+        assemble::assemble("mov__RRR_RR", &[("Rd", Int(out_r)), ("Rb", Int(255))])
+            .ok_or_else(|| Refused("cannot assemble MOV for UP2UR".into()))?
+    } else {
+        assemble::assemble(
+            "lop3_lut__RuIR_RIR",
+            &[
+                ("Pu", Int(7)),
+                ("Pp", Int(7)),
+                ("Pp_not", Int(1)),
+                ("Rd", Int(out_r)),
+                ("Ra", Int(r_src)),
+                ("Sb", Int(clear_mask)),
+                ("Rc", Int(255)),
+                ("imm8", Int(0xc0)),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble LOP3 for UP2UR".into()))?
+    };
+    items.push(Item::new(init | wait, i, "up2ur: init", true));
+
+    for q in 0..7u32 {
+        if (mask >> q) & 1 != 0 {
+            let p = ctx.p(q)?;
+            let bit = 1u32 << (q + shift);
+            let set_bit = assemble::assemble(
+                "lop3_lut__RuIR_RIR",
+                &[
+                    ("Pg", Int(p)),
+                    ("Pg_not", Int(0)),
+                    ("Pu", Int(7)),
+                    ("Pp", Int(7)),
+                    ("Pp_not", Int(1)),
+                    ("Rd", Int(out_r)),
+                    ("Ra", Int(out_r)),
+                    ("Sb", Int(bit)),
+                    ("Rc", Int(255)),
+                    ("imm8", Int(0xfc)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble LOP3 bit set for UP2UR".into()))?;
+            items.push(Item::new(set_bit, i, "up2ur: bit", true));
+        }
+    }
+    if guarded {
+        let mut ops = guard;
+        ops.extend([("Rd", Int(r_dest)), ("Rb", Int(out_r))]);
+        let mov =
+            assemble::assemble("mov__RRR_RR", &ops).ok_or_else(|| Refused("cannot assemble MOV for UP2UR".into()))?;
+        items.push(Item::new(mov, i, "up2ur: store", true));
+    }
+    let last = items.last_mut().unwrap();
+    last.word = (last.word & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED));
+    Ok(items)
+}
+
+/// `UR2UP URa, mask`: unpack bits of byte `ur2up_selA` of `URa` into uniform predicates `UP0..UP6`.
+fn translate_ur2up(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<Vec<Item>, Refused> {
+    use assemble::OpVal::{Int, Str};
+    let sel_a = d.op_or_name("ur2up_selA", 0);
+    if sel_a > 3 {
+        return Err(Refused(format!("UR2UP with selA={} at 0x{:x}", sel_a, 16 * i)));
+    }
+    let shift = 8 * sel_a;
+    let mask = d.op_or(OP_SB, 0x7f) & 0x7f;
+    let r_src = ctx.r(d.op_or(OP_URA, 63))?;
+    let pg = ctx.p(d.op_or(OP_UPG, 7))?;
+    let pg_not = d.op_or(OP_UPG_AT_NOT, 0);
+    if mask == 0 {
+        let nop = assemble::assemble("nop_", &[]).ok_or_else(|| Refused("cannot assemble NOP for UR2UP".into()))?;
+        let nop = ((nop & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED))) | wait;
+        return Ok(vec![Item::new(nop, i, "ur2up: nop", true)]);
+    }
+    let tmp = ctx.pool(1)?;
+    let mut items = Vec::new();
+    for q in 0..7u32 {
+        if (mask >> q) & 1 != 0 {
+            let p = ctx.p(q)?;
+            let bit = 1u32 << (q + shift);
+            let test = assemble::assemble(
+                "lop3_lut__RuIR_RIR",
+                &[
+                    ("Pu", Int(7)),
+                    ("Pp", Int(7)),
+                    ("Pp_not", Int(1)),
+                    ("Rd", Int(tmp)),
+                    ("Ra", Int(r_src)),
+                    ("Sb", Int(bit)),
+                    ("Rc", Int(255)),
+                    ("imm8", Int(0xc0)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble LOP3 for UR2UP".into()))?;
+            let init_w = if items.is_empty() { wait } else { 0 };
+            items.push(Item::new(test | init_w, i, "ur2up: mask", true));
+            let cmp = assemble::assemble(
+                "isetp__RRR_RR",
+                &[
+                    ("Pg", Int(pg)),
+                    ("Pg_not", Int(pg_not)),
+                    ("Pu", Int(p)),
+                    ("Ra", Int(tmp)),
+                    ("Rb", Int(255)),
+                    ("icmp", Str("NE")),
+                    ("fmt", Str("U32")),
+                    ("bop", Str("AND")),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble ISETP for UR2UP".into()))?;
+            items.push(Item::new(cmp, i, "ur2up: pred", true));
+        }
+    }
+    let last = items.last_mut().unwrap();
+    last.word = (last.word & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED));
+    Ok(items)
+}
+
+/// `BRXU URa, offset`: indirect branch through a uniform 64-bit register pair, mapped to
+/// Volta's `BRX Ra, offset` on the pair's ordinary registers.
+fn translate_brxu(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<Vec<Item>, Refused> {
+    let cond = d.op_or(OP_COND, 0);
+    // 0 = none, 1 = U (uniform); refuse DIV/CONV (2/3) fail-closed since Volta BRX has no cond field.
+    if !matches!(cond, 0 | 1) {
+        return Err(Refused(format!("BRXU with cond={} at 0x{:x}", cond, 16 * i)));
+    }
+    let ura = d.op_or(OP_URA, 63);
+    let r_addr = ctx.r(ura)?;
+    let mut word = assemble::assemble_vf_class(
+        "brx_",
+        &[
+            ("Pg", d.op_or(OP_PG, 7)),
+            ("Pg@not", d.op_or(OP_PG_AT_NOT, 0)),
+            ("depth", d.op_or_name("depth", 0)),
+            ("Pp", d.op_or(OP_PP, 7)),
+            ("Pp@not", d.op_or(OP_PP_AT_NOT, 0)),
+            ("Ra", r_addr),
+        ],
+    )
+    .ok_or_else(|| Refused(format!("cannot assemble BRX for BRXU at 0x{:x}", 16 * i)))?;
+    // Copy raw 48-bit signed relative offset (field 47, same position on sm_75 and sm_70).
+    let raw_off = crate::field::get(47, d.word);
+    word = crate::field::put(47, word, raw_off);
+    word = ((word & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED))) | wait;
+    Ok(vec![Item::new(word, i, "ordinary registers", true)])
+}
+
+/// Uniform-register source forms of `F2F`, `F2I`, and `I2F` not covered by `RULE_OF` (e.g.,
+/// `f2f_f32_downconvert__RUR_RUR` because `dstfmt.srcfmt` widened from 4 bits on sm_70 to
+/// 5 bits on sm_75). Rewrites directly to the matching Volta `RRR`/`Rb` class and wraps
+/// with `late(...)` since `F2F`/`F2I`/`I2F` are `MioFast` late readers.
+fn translate_ur_convert(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Option<Vec<Item>>, Refused> {
+    let target = match d.name {
+        "f2f_f32_downconvert__RUR_RUR" => "f2f_f32_downconvert__RRR_RRR",
+        "f2f_f32_upconvert__RUR_RUR" => "f2f_f32_upconvert__RRR_RRR",
+        "f2f_f64_downconvert__RUR_RUR" => "f2f_f64_downconvert__RRR_RRR",
+        "f2f_f64_upconvert__R_UR16_R_RUR" => "f2f_f64_upconvert__R_R16_R_RRR",
+        "f2f_f64_upconvert__R_UR32_R_RUR" => "f2f_f64_upconvert__R_R32_R_RRR",
+        "f2i__URb_16b" => "f2i__Rb_16b",
+        "f2i__URb_32b" => "f2i__Rb_32b",
+        "f2i__URb_64b" => "f2i__Rb_64b",
+        "f2i_Rd64__URb_16b" => "f2i_Rd64__Rb_16b",
+        "f2i_Rd64__URb_32b" => "f2i_Rd64__Rb_32b",
+        "f2i_Rd64__URb_64b" => "f2i_Rd64__Rb_64b",
+        "i2f_Rd64__UR_8b" => "i2f_Rd64__Rb_8b",
+        _ => return Ok(None),
+    };
+    let w = d.word;
+    let urb = d.op_or(OP_URB, 63);
+    let rb = ctx.r(urb)?;
+    let mut ops: Vec<(&str, u32)> = vec![
+        ("Pg", d.op_or(OP_PG, 7)),
+        ("Pg@not", d.op_or(OP_PG_AT_NOT, 0)),
+        ("Rd", d.op_or(OP_RD, 255)),
+        ("Rb", rb),
+        ("rnd", d.op_or_name("rnd", 0)),
+        ("src_rel_sb", ((w >> READ_BARRIER) & 7) as u32),
+        ("dst_wr_sb", ((w >> WRITE_BARRIER) & 7) as u32),
+    ];
+    if d.mnemonic == "F2F" {
+        // sm_75 field 56 = bits [85, 84, 77, 76, 75]; sm_70 field 62 = bits [85, 84, 76, 75].
+        if (w >> 77) & 1 != 0 {
+            return Err(Refused(format!(
+                "{} at 0x{:x} uses a format sm_70 does not have",
+                d.name,
+                16 * i
+            )));
+        }
+        let dst_src_fmt = crate::field::get(62, w) as u32;
+        ops.push(("ftz", d.op_or_name("ftz", 0)));
+        ops.push(("dstfmt.srcfmt", dst_src_fmt));
+        ops.push(("Rb@absolute", d.op_or_name("URb@absolute", 0)));
+        ops.push(("Rb@negate", d.op_or_name("URb@negate", 0)));
+        if d.has_op_name("hsel") {
+            ops.push(("hsel", d.op_or_name("hsel", 0)));
+        }
+    } else if d.mnemonic == "F2I" {
+        ops.push(("ftz", d.op_or_name("ftz", 0)));
+        ops.push(("dstfmt", d.op_or(OP_DSTFMT, 0)));
+        ops.push(("srcfmt", d.op_or(OP_SRCFMT, 0)));
+        ops.push(("ntz", d.op_or_name("ntz", 0)));
+        ops.push(("Rb@absolute", d.op_or_name("URb@absolute", 0)));
+        ops.push(("Rb@negate", d.op_or_name("URb@negate", 0)));
+        if d.has_op_name("hsel") {
+            ops.push(("hsel", d.op_or_name("hsel", 0)));
+        }
+    } else if d.mnemonic == "I2F" {
+        ops.push(("dstfmt", d.op_or(OP_DSTFMT, 0)));
+        ops.push(("srcfmt", d.op_or(OP_SRCFMT, 0)));
+        if d.has_op_name("bsel") {
+            ops.push(("bsel", d.op_or_name("bsel", 0)));
+        }
+    }
+    let out = assemble::assemble_vf_class(target, &ops)
+        .ok_or_else(|| Refused(format!("cannot assemble {} for {} at 0x{:x}", target, d.name, 16 * i)))?;
+    let out = (out & !SCHEDULING) | (w & SCHEDULING);
+    if ctx.dec70.decode(out).is_none() {
+        return Err(Refused(format!(
+            "{} at 0x{:x} has a value that sm_70 does not have",
+            d.name,
+            16 * i
+        )));
+    }
+    Ok(Some(vec![late(target, out, i, "ordinary registers")?]))
+}
+
+/// `I2IP.{U8,S8,U16,S16,U4,S4,U2,S2}.S32.SAT Rd, Ra, Rb/Sb/URb/Cb, Rc`:
+/// saturate two signed 32-bit integers (`Ra`, `B`) to the narrow target width and pack into
+/// the low bits of `Rd` (`B` lowest, then `A`, with upper bits shifted from `Rc`).
+fn translate_i2ip(
+    ctx: &mut Ctx,
+    i: usize,
+    d: &Decoded,
+    guard: &[(&str, assemble::OpVal)],
+    wait: u128,
+) -> Result<Vec<Item>, Refused> {
+    use assemble::OpVal::{Int, Str};
+    let asm = assemble::assemble;
+    let dstfmt = d.op_or(OP_DSTFMT, 0);
+    let (bits, lo, hi): (u32, i32, i32) = match dstfmt {
+        0 => (8, 0, 255),
+        1 => (8, -128, 127),
+        2 => (16, 0, 65535),
+        3 => (16, -32768, 32767),
+        4 => (2, 0, 3),
+        5 => (2, -2, 1),
+        6 => (4, 0, 15),
+        7 => (4, -8, 7),
+        _ => return Err(Refused(format!("unknown I2IP format {} at 0x{:x}", dstfmt, 16 * i))),
+    };
+    let extract_ok = match bits {
+        8 | 16 => d.op_or_name("extract_dist_limited", 0) == 0,
+        4 => d.name.starts_with("i2ip_24__") && d.op_or_name("extract_24", 0) == 2,
+        2 => d.name.starts_with("i2ip_28__") && d.op_or_name("extract_28", 0) == 3,
+        _ => false,
+    };
+    if !extract_ok {
+        return Err(Refused(format!("unsupported I2IP extract form {} at 0x{:x}", d.name, 16 * i)));
+    }
+
+    let (p, saved) = ctx.predicates.scratch_at[&i];
+    let pair = ctx.pool(2)?;
+    let (ta, tb) = (pair, pair + 1);
+    let rd = d.op_or(OP_RD, 255);
+    let ra = d.op_or(OP_RA, 255);
+    let rc = d.op_or(OP_RC, 255);
+
+    let mut new: Vec<Item> = Vec::new();
+    let mut push = |word: u128, what: &'static str| {
+        let init_w = if new.is_empty() { wait } else { 0 };
+        new.push(Item::new(word | init_w, i, what, true));
+    };
+
+    // Materialize operand B into a register (either directly Rb/r(URb) or loaded into tb).
+    let b_src = if d.name.ends_with("__RRR_RRR") {
+        d.op_or(OP_RB, 255)
+    } else if d.name.ends_with("__RUR_RUR") {
+        ctx.r(d.op_or(OP_URB, 63))?
+    } else if d.name.ends_with("__RsIR_RIR") {
+        let mov = assemble::assemble_vf_class("mov__RuIR_RI", &[("Rd", tb), ("Sb", d.op_or(OP_SB, 0))])
+            .ok_or_else(|| Refused("cannot assemble MOV immediate for I2IP".into()))?;
+        push(mov, "i2ip: imm");
+        tb
+    } else if d.name.ends_with("__RCR_RCR") {
+        let mov = asm(
+            "mov__RCR_RC",
+            &[
+                ("Rd", Int(tb)),
+                ("Sb_bank", Int(d.op_or(OP_SB_BANK, 0))),
+                ("Sb_addr", Int(d.op_or(OP_SB_ADDR, 0))),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble MOV const for I2IP".into()))?;
+        push(mov, "i2ip: const");
+        tb
+    } else {
+        return Err(Refused(format!("unsupported I2IP form {} at 0x{:x}", d.name, 16 * i)));
+    };
+
+    // Helper: clamp signed 32-bit `src` to [lo, hi] into `dst`.
+    let mut clamp = |dst: u32, src: u32| -> Result<(), Refused> {
+        let cmp_lo = asm(
+            "isetp__RsIR_RI",
+            &[
+                ("Pu", Int(p)),
+                ("Ra", Int(src)),
+                ("Sb", Int(lo as u32)),
+                ("icmp", Str("LT")),
+                ("fmt", Str("S32")),
+                ("bop", Str("AND")),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble ISETP for I2IP".into()))?;
+        let sel_lo = asm(
+            "sel__RuIR_RIR",
+            &[
+                ("Rd", Int(dst)),
+                ("Ra", Int(src)),
+                ("Sb", Int(lo as u32)),
+                ("Pp", Int(p)),
+                ("Pp_not", Int(1)),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble SEL for I2IP".into()))?;
+        let cmp_hi = asm(
+            "isetp__RsIR_RI",
+            &[
+                ("Pu", Int(p)),
+                ("Ra", Int(dst)),
+                ("Sb", Int(hi as u32)),
+                ("icmp", Str("LT")),
+                ("fmt", Str("S32")),
+                ("bop", Str("AND")),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble ISETP for I2IP".into()))?;
+        let sel_hi = asm(
+            "sel__RuIR_RIR",
+            &[
+                ("Rd", Int(dst)),
+                ("Ra", Int(dst)),
+                ("Sb", Int(hi as u32)),
+                ("Pp", Int(p)),
+                ("Pp_not", Int(0)),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble SEL for I2IP".into()))?;
+        push(cmp_lo, "i2ip: clamp lo");
+        push(sel_lo, "i2ip: clamp lo");
+        push(cmp_hi, "i2ip: clamp hi");
+        push(sel_hi, "i2ip: clamp hi");
+        Ok(())
+    };
+
+    clamp(ta, ra)?;
+    clamp(tb, b_src)?;
+
+    // Pack clamped `tb` (low) and `ta` (next) + shifted `rc` into `rd` under `guard`.
+    match bits {
+        16 => {
+            let mut ops = guard.to_vec();
+            ops.extend([
+                ("Rd", Int(rd)),
+                ("Ra", Int(tb)),
+                ("Sb", Int(0x5410)),
+                ("Rc", Int(ta)),
+            ]);
+            let w = asm("prmt__RuIR_RIR", &ops).ok_or_else(|| Refused("cannot assemble PRMT for I2IP".into()))?;
+            push(w, "i2ip: pack16");
+        }
+        8 => {
+            let w1 = asm(
+                "prmt__RuIR_RIR",
+                &[("Rd", Int(ta)), ("Ra", Int(tb)), ("Sb", Int(0x0040)), ("Rc", Int(ta))],
+            )
+            .ok_or_else(|| Refused("cannot assemble PRMT for I2IP".into()))?;
+            push(w1, "i2ip: pack8");
+            let mut ops = guard.to_vec();
+            ops.extend([
+                ("Rd", Int(rd)),
+                ("Ra", Int(ta)),
+                ("Sb", Int(0x5410)),
+                ("Rc", Int(rc)),
+            ]);
+            let w2 = asm("prmt__RuIR_RIR", &ops).ok_or_else(|| Refused("cannot assemble PRMT for I2IP".into()))?;
+            push(w2, "i2ip: insert8");
+        }
+        4 | 2 => {
+            let mask_val = (1u32 << bits) - 1;
+            let mask_op = |r: u32| {
+                asm(
+                    "lop3_lut__RuIR_RIR",
+                    &[
+                        ("Pu", Int(7)),
+                        ("Pp", Int(7)),
+                        ("Pp_not", Int(1)),
+                        ("Rd", Int(r)),
+                        ("Ra", Int(r)),
+                        ("Sb", Int(mask_val)),
+                        ("Rc", Int(255)),
+                        ("imm8", Int(0xc0)),
+                    ],
+                )
+            };
+            push(
+                mask_op(ta).ok_or_else(|| Refused("cannot assemble LOP3 for I2IP".into()))?,
+                "i2ip: mask",
+            );
+            push(
+                mask_op(tb).ok_or_else(|| Refused("cannot assemble LOP3 for I2IP".into()))?,
+                "i2ip: mask",
+            );
+            let comb = asm(
+                "lea_lo_noimm__RRR_RRR",
+                &[("Rd", Int(ta)), ("Ra", Int(ta)), ("Rb", Int(tb)), ("scaleU5", Int(bits))],
+            )
+            .ok_or_else(|| Refused("cannot assemble LEA for I2IP".into()))?;
+            push(comb, "i2ip: pack narrow");
+            let shf = asm(
+                "shf__RuIR_RIR",
+                &[
+                    ("Rd", Int(tb)),
+                    ("Ra", Int(rc)),
+                    ("Sb", Int(2 * bits)),
+                    ("Rc", Int(255)),
+                    ("dir", Str("L")),
+                    ("hilo", Str("LO")),
+                    ("fmt", Str("U32")),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble SHF for I2IP".into()))?;
+            push(shf, "i2ip: shift c");
+            let mut ops = guard.to_vec();
+            ops.extend([
+                ("Pu", Int(7)),
+                ("Pp", Int(7)),
+                ("Pp_not", Int(1)),
+                ("Rd", Int(rd)),
+                ("Ra", Int(tb)),
+                ("Rb", Int(ta)),
+                ("Rc", Int(255)),
+                ("imm8", Int(0xfc)),
+            ]);
+            let fin =
+                asm("lop3_lut__RRR_RRR", &ops).ok_or_else(|| Refused("cannot assemble LOP3 for I2IP".into()))?;
+            push(fin, "i2ip: insert narrow");
+        }
+        _ => unreachable!(),
+    }
+
+    let last = new.last_mut().unwrap();
+    last.word = (last.word & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED));
+    if let Some(k) = saved {
+        new.insert(0, ctx.saved(k, p, i)?);
+        new.push(ctx.given_back(k, p, i)?);
+    }
+    Ok(new)
 }
 
 fn translate_imnmx(
@@ -331,6 +1146,10 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
     };
     let small = sizes.iter().find(|&&s| matches!(s, "U8" | "S8" | "U16" | "S16"));
     if let Some(kind) = small {
+        if ctx.is_remat_elided(i, 0) {
+            let nop = with_stall(NOP, 1, false) | (w & (63u128 << WAIT));
+            return Ok(vec![Item::new(nop, i, "remat: elided", true)]);
+        }
         let bits: u32 = kind[1..].parse().unwrap_or(8);
         let at = sa_addr % 4;
         if at * 8 + bits > 32 {
@@ -351,38 +1170,26 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
             "constant",
             true,
         ));
-        let up = 32 - bits - 8 * at;
-        if up > 0 {
-            let mut ops2 = guard.clone();
-            ops2.extend([
-                ("Rd", assemble::OpVal::Int(r)),
-                ("Ra", assemble::OpVal::Int(r)),
-                ("Sb", assemble::OpVal::Int(up)),
-                ("Rc", assemble::OpVal::Int(255)),
-                ("dir", assemble::OpVal::Str("L")),
-                ("fmt", assemble::OpVal::Str("U32")),
-            ]);
-            out.push(Item::new(
-                assemble::assemble("shf__RuIR_RIR", &ops2)
-                    .ok_or_else(|| Refused("cannot assemble SHF for ULDC".into()))?,
-                i,
-                "bytes",
-                true,
-            ));
-        }
-        let fmt_str = if kind.starts_with('S') { "S32" } else { "U32" };
-        let mut ops3 = guard.clone();
-        ops3.extend([
+        let signed = kind.starts_with('S');
+        // Extract and zero-/sign-extend in one PRMT instead of two SHFs:
+        // bytes 0..=3 select from Ra (Rd), byte 4 selects 0 from Rc (RZ),
+        // and bytes 8..=11 sign-extend byte (n - 8) of Ra.
+        let selector = match (bits, signed) {
+            (8, false) => 0x4440 | at,
+            (8, true) => ((8 + at) * 0x1110) | at,
+            (16, false) => 0x4400 | ((at + 1) << 4) | at,
+            (16, true) => ((8 + at + 1) * 0x1100) | ((at + 1) << 4) | at,
+            _ => unreachable!(),
+        };
+        let mut ops2 = guard.clone();
+        ops2.extend([
             ("Rd", assemble::OpVal::Int(r)),
-            ("Ra", assemble::OpVal::Int(255)),
-            ("Sb", assemble::OpVal::Int(32 - bits)),
-            ("Rc", assemble::OpVal::Int(r)),
-            ("dir", assemble::OpVal::Str("R")),
-            ("fmt", assemble::OpVal::Str(fmt_str)),
-            ("hilo", assemble::OpVal::Str("HI")),
+            ("Ra", assemble::OpVal::Int(r)),
+            ("Sb", assemble::OpVal::Int(selector)),
+            ("Rc", assemble::OpVal::Int(255)),
         ]);
-        let last =
-            assemble::assemble("shf__RuIR_RIR", &ops3).ok_or_else(|| Refused("cannot assemble SHF for ULDC".into()))?;
+        let last = assemble::assemble("prmt__RuIR_RIR", &ops2)
+            .ok_or_else(|| Refused("cannot assemble PRMT for ULDC".into()))?;
         let last = (last & !(31u128 << USCHED)) | (w & (31u128 << USCHED));
         out.push(Item::new(last, i, "bytes", true));
         return Ok(out);
@@ -401,6 +1208,9 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
     let n_halves = if is_64 { 2 } else { 1 };
     let mut out = vec![];
     for half in 0..n_halves {
+        if ctx.is_remat_elided(i, half) {
+            continue;
+        }
         let mut ops = guard.clone();
         ops.push(("Rd", assemble::OpVal::Int(ctx.r(urd + half)?)));
         ops.push(("Sb_bank", assemble::OpVal::Int(sa_bank)));
@@ -411,6 +1221,10 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
             "constant",
             true,
         ));
+    }
+    if out.is_empty() {
+        let nop = with_stall(NOP, 1, false) | (w & (63u128 << WAIT));
+        return Ok(vec![Item::new(nop, i, "remat: elided", true)]);
     }
     let last = out.last_mut().unwrap();
     last.word = (last.word & !(31u128 << USCHED)) | (w & (31u128 << USCHED));

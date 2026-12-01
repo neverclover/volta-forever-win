@@ -53,7 +53,7 @@ import sys
 import _thread
 
 # The version of the rules that decide which kernels are compiled for sm_80 (in the cache key).
-RULES = "3"
+RULES = "4"
 # The kinds of products that are left to 7.5 although they may be compiled for sm_80: measured
 # slower that way on a V100, through the layer, than Triton's fma code for 7.5 (below 0.97 of its
 # speed at 1, 16 or 256 rows, in one sweep; a line within the noise of such measures:
@@ -86,9 +86,11 @@ OFF_SETTINGS = (
 # The layer's settings that change what it makes of a cubin's PTX, or what its tool says of it
 # (Policy::with_environment in crates/vf-adapt, and the proxy's): their values are in the mark of
 # the caches.
-MARKED_SETTINGS = ("VF_ADAPT", "VF_ALIGNED_ROWS", "VF_BF16_COLUMN", "VF_BF16_ROW", "VF_BF16_TC_GROUPS",
-                   "VF_BF16_TC_TILES", "VF_BORROW", "VF_CAPABILITY", "VF_CAPABILITY_ALL", "VF_FIT",
-                   "VF_FIT_SHARED", "VF_LAZY", "VF_PAIRS", "VF_TRANSLATE")
+MARKED_SETTINGS = ("VF_ADAPT", "VF_ALIGNED_ROWS", "VF_AMPERE_EXTENDED", "VF_BF16_COLUMN", "VF_BF16_PTX_TC",
+                   "VF_BF16_ROW", "VF_BF16_TC_GROUPS", "VF_BF16_TC_TILES", "VF_BORROW", "VF_CAPABILITY",
+                   "VF_CAPABILITY_ALL", "VF_FAST_INT8_SAT", "VF_FIT", "VF_FIT_SHARED", "VF_INT8_TC", "VF_LAZY",
+                   "VF_LIST_SCHEDULE", "VF_PAIRS", "VF_PAIR_TRANS_B", "VF_PTX_INT8_TC", "VF_SAFE",
+                   "VF_TRANSLATE", "VF_TRITON_MAX_STAGES")
 # The modules whose import is hooked: Triton's backends, whose table has the class CUDABackend in
 # its entry "nvidia" (Triton 3.3 loads the module of that class under another name), and the two
 # that define triton_key in one version or another.
@@ -167,12 +169,48 @@ def types():
     return tuple(t for t in KNOWN_TYPES if t in asked)
 
 
+def _gpu_names_win():
+    """Query NVIDIA GPU names via NVML on Windows (no CUDA context init)."""
+    given = os.environ.get("VF_TRITON_TC_GPUS", "")
+    if given:
+        return [n.strip() for n in given.split(",") if n.strip()]
+    try:
+        import ctypes
+        nvml = None
+        for cand in ("nvml.dll", os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll")):
+            try:
+                nvml = ctypes.WinDLL(cand)
+                break
+            except OSError:
+                continue
+        if nvml is None:
+            return []
+        if nvml.nvmlInit_v2() != 0:
+            return []
+        try:
+            cnt = ctypes.c_uint(0)
+            if nvml.nvmlDeviceGetCount_v2(ctypes.byref(cnt)) != 0:
+                return []
+            names = []
+            buf = ctypes.create_string_buffer(128)
+            for i in range(cnt.value):
+                h = ctypes.c_void_p()
+                if nvml.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) == 0 and \
+                        nvml.nvmlDeviceGetName(h, buf, 128) == 0:
+                    names.append(buf.value.decode("utf-8", "replace").strip())
+            return names
+        finally:
+            nvml.nvmlShutdown()
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _gpu_names(root="/proc/driver/nvidia/gpus"):
-    """The names of the machine's NVIDIA GPUs, from the files of the driver in /proc. No CUDA
-    call: a process that forks after this must still be able to use CUDA in its children.
-    VF_TRITON_TC_GPUS (a list separated by commas) takes their place on a machine without the
-    driver's directory alone (the tests' machines): it cannot make a machine with another GPU
-    pass for one whose GPUs are all Voltas."""
+    """The names of the machine's NVIDIA GPUs, from the files of the driver in /proc (or NVML on
+    Windows). No CUDA call: a process that forks after this must still be able to use CUDA in its
+    children."""
+    if sys.platform == "win32":
+        return _gpu_names_win()
     names = []
     try:
         entries = sorted(os.listdir(root))
@@ -194,11 +232,11 @@ def _gpu_names(root="/proc/driver/nvidia/gpus"):
 
 
 def _layer_version():
-    """The version of the layer when the libcuda.so.1 of this process is the layer's, else None
-    (INSTALL.md, "A program that wants to know")."""
+    """The version of the layer when the libcuda.so.1 / nvcuda.dll of this process is the layer's,
+    else None (INSTALL.md, "A program that wants to know")."""
     try:
         import ctypes
-        lib = ctypes.CDLL("libcuda.so.1")
+        lib = ctypes.WinDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
         version = lib.volta_forever_version
         version.restype = ctypes.c_char_p
         return version().decode("ascii", "replace")
@@ -208,9 +246,21 @@ def _layer_version():
 
 def _tool():
     """The layer's offline tool, which says what the layer does with a cubin: that of this file's
-    own installation, in an archive's layout (bin/) or a source tree's (dist/bin/); not that of
-    VOLTA_FOREVER_HOME, which may be another release's launcher."""
+    own installation, in an archive's layout (bin/ or dist/win/) or a source tree's (dist/bin/)."""
     home = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if sys.platform == "win32":
+        vf_home = os.environ.get("VOLTA_FOREVER_HOME", "")
+        cands = [
+            os.path.join(home, "vf-translate.exe"),
+            os.path.join(home, "bin", "vf-translate.exe"),
+            os.path.join(home, "dist", "win", "vf-translate.exe"),
+        ]
+        if vf_home:
+            cands.append(os.path.join(vf_home, "vf-translate.exe"))
+        for path in cands:
+            if os.path.isfile(path):
+                return path
+        return None
     for path in (os.path.join(home, "bin", "vf-translate"), os.path.join(home, "dist", "bin", "vf-translate")):
         if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
@@ -299,12 +349,16 @@ def _interpreter():
     if not exe:
         raise OSError("this Python does not say where it is (sys.executable)")
     real = os.path.realpath(exe)
-    try:
-        running = os.path.realpath("/proc/self/exe")
-    except OSError:
+    if sys.platform == "win32":
         running = real
+    else:
+        try:
+            running = os.path.realpath("/proc/self/exe")
+        except OSError:
+            running = real
     names = (os.path.basename(exe), os.path.basename(real))
-    if real != running or not any(re.match(r"(python|pypy)[0-9.]*[dmt]*(-c)?(\.exe)?\Z", n) for n in names):
+    flags = re.IGNORECASE if sys.platform == "win32" else 0
+    if real != running or not any(re.match(r"(python|pypy)[0-9.]*[dmt]*(-c)?(\.exe)?\Z", n, flags) for n in names):
         raise OSError("sys.executable (%s) is not known to be the Python interpreter of this process" % exe)
     return exe
 
@@ -421,8 +475,13 @@ def slower(ttir, ttgir, stages=None):
     products = _products(ttir)
     if not products:
         return None
+    bf16_tc = (os.environ.get("VF_BF16_PTX_TC") == "1" or
+               os.environ.get("VF_BF16_TC_GROUPS") == "1" or
+               os.environ.get("VF_BF16_TC_TILES") == "1")
     storage = None
     for rule in SLOWER:
+        if bf16_tc and rule.get("types") == ("bf16",):
+            continue
         if not all(_matches(rule, p, stages) for p in products):
             continue
         if "b" in rule:
@@ -516,6 +575,28 @@ def _not_kept(metadata):
         _state.setdefault("not_kept", set()).update(names)
 
 
+def _compile80_win(backend, ttir, metadata, options):
+    """Windows in-process sm_80 compilation using Triton's own CUDABackend + vf-translate.exe adapt."""
+    import importlib.util
+    from triton._C.libtriton import ir
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "volta_forever_triton_helper.py")
+    helper = sys.modules.get("volta_forever_triton_helper")
+    if helper is None:
+        spec = importlib.util.spec_from_file_location("volta_forever_triton_helper", path)
+        helper = importlib.util.module_from_spec(spec)
+        written = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            sys.modules["volta_forever_triton_helper"] = helper
+            spec.loader.exec_module(helper)
+        finally:
+            sys.dont_write_bytecode = written
+    ctx = ir.context()
+    ir.load_dialects(ctx)
+    backend.load_dialects(ctx)
+    return helper.compile80(backend, ttir, ctx, metadata, options)
+
+
 def _replace_stages(backend, stages, options, allowed):
     """In place of Triton's stages ttgir, llir, ptx and cubin: the first compiles the kernel for
     sm_80 when it may and returns its TTGIR, the others what the sm_80 compilation made; or, for
@@ -530,18 +611,21 @@ def _replace_stages(backend, stages, options, allowed):
             name = _kernel_name(ttir)
             why = eligible(ttir, allowed)
             if why is None:
-                svc = client()
                 said = False
-                try:
-                    result, why, transient = svc.compile80_isolated(backend, ttir, metadata, options)
-                except svc.HelperFailed as e:
-                    # A crash or a time out of the kernel's compilation: Triton's own stages, kept in
-                    # its cache (not tried again), said at the default level; a helper that could not
-                    # start: not kept.
-                    result, why, transient = None, e.why, not e.kernel
-                    if e.kernel:
-                        say("Triton kernel %s: compiled for sm_75: %s" % (name, why))
-                        said = True
+                if sys.platform == "win32":
+                    result, why, transient = _compile80_win(backend, ttir, metadata, options)
+                else:
+                    svc = client()
+                    try:
+                        result, why, transient = svc.compile80_isolated(backend, ttir, metadata, options)
+                    except svc.HelperFailed as e:
+                        # A crash or a time out of the kernel's compilation: Triton's own stages, kept in
+                        # its cache (not tried again), said at the default level; a helper that could not
+                        # start: not kept.
+                        result, why, transient = None, e.why, not e.kernel
+                        if e.kernel:
+                            say("Triton kernel %s: compiled for sm_75: %s" % (name, why))
+                            said = True
                 if transient and getattr(_keys, "marked", True):
                     _not_kept(metadata)
                 if result is not None:

@@ -288,10 +288,12 @@ fn make_borrow_func(instrs: &[Uses], registers: u32, uniform: &[u32], pairs: &[u
         src,
         uniform: uniform.to_vec(),
         pairs: pairs.to_vec(),
-        needs_pool,
+        pool_need: if needs_pool { 2 } else { 0 },
         uniform_predicates: vec![],
         highest,
         scratch_need: 0,
+        ampere_scratch_need: 0,
+        scratch_align: 2,
         needs_lane: false,
         product_count: 0,
         entered_inside: false,
@@ -638,9 +640,17 @@ fn free_at_skips_given() {
         busy: vec![regset_empty()],
         taken: vec![regset_empty()],
         touch: vec![regset_empty()],
+        live_in_u: vec![0],
         never: regset_empty(),
         homes: HashMap::new(),
         spans: HashMap::new(),
+        web_homes: HashMap::new(),
+        fully_homed: HashSet::new(),
+        unhomed_pairs: HashSet::new(),
+        web_lives: Vec::new(),
+        remat_def_halves: HashMap::new(),
+        remat_uses: HashMap::new(),
+        homed_wait_free: vec![0],
         used: HashSet::new(),
         everything: false,
         slots: HashMap::new(),
@@ -651,6 +661,9 @@ fn free_at_skips_given() {
         room: false,
         from_r1: false,
         spill: 0,
+        save_regs: HashMap::new(),
+        save_needs_wait: HashSet::new(),
+        save_frame_slots: HashMap::new(),
     };
     // With nothing given, the first free register is R2.
     let empty_given = regset_empty();
@@ -682,9 +695,17 @@ fn free_at_returns_none_when_full() {
         busy: vec![busy],
         taken: vec![regset_empty()],
         touch: vec![regset_empty()],
+        live_in_u: vec![0],
         never: regset_empty(),
         homes: HashMap::new(),
         spans: HashMap::new(),
+        web_homes: HashMap::new(),
+        fully_homed: HashSet::new(),
+        unhomed_pairs: HashSet::new(),
+        web_lives: Vec::new(),
+        remat_def_halves: HashMap::new(),
+        remat_uses: HashMap::new(),
+        homed_wait_free: vec![0],
         used: HashSet::new(),
         everything: false,
         slots: HashMap::new(),
@@ -695,6 +716,9 @@ fn free_at_returns_none_when_full() {
         room: false,
         from_r1: false,
         spill: 0,
+        save_regs: HashMap::new(),
+        save_needs_wait: HashSet::new(),
+        save_frame_slots: HashMap::new(),
     };
     assert_eq!(b.free_at(0, 1, &regset_empty()), None);
 }
@@ -827,10 +851,12 @@ fn r1_depth_through_iadd3() {
         src,
         uniform: vec![],
         pairs: vec![],
-        needs_pool: false,
+        pool_need: 0,
         uniform_predicates: vec![],
         highest: 10,
         scratch_need: 0,
+        ampere_scratch_need: 0,
+        scratch_align: 2,
         needs_lane: false,
         product_count: 0,
         entered_inside: false,
@@ -1577,4 +1603,2181 @@ fn a_result_of_double_precision_is_read_no_earlier_than_volta_reads_one() {
     // A writer earlier in the code that goes on to that place.
     let through = ends(&[with_stall(board(DSETP, 0), 2, false), nop, nop], &[32], true);
     assert_eq!(through[0] + through[1], 15, "{through:?}");
+}
+
+#[test]
+fn whole_rows_emits_lds_u128_when_aligned_and_falls_back_when_unaligned() {
+    let cubin = include_bytes!("../../../../tests/kernels/k_pairs.135.sm75.cubin");
+    let mut dec70 = Decoder::new(70);
+    let mut count_lds = |aligned_rows: bool, func: &str| {
+        let opts = Options {
+            aligned_rows,
+            ..Options::default()
+        };
+        let res = translate_with_options(cubin, false, &opts).unwrap();
+        let elf = crate::elf::Elf::parse(&res.bytes).unwrap();
+        let body = &elf.sections[elf.section(&format!(".text.{func}")).unwrap()].data;
+        let (mut u128_cnt, mut u64_cnt, mut u32_cnt) = (0usize, 0usize, 0usize);
+        for chunk in body.chunks_exact(16) {
+            let d = dec70.decode(u128::from_le_bytes(chunk.try_into().unwrap())).unwrap();
+            if d.mnemonic == "LDS" {
+                let sz = d.op_or(OP_SZ, 0);
+                let rd = d.op_or(OP_RD, 255);
+                if sz == 0xe {
+                    assert_eq!(rd % 4, 0, "LDS.U.128 Rd must be 4-aligned (got R{rd})");
+                    u128_cnt += 1;
+                } else if sz == 0xd {
+                    assert_eq!(rd % 2, 0, "LDS.U.64 Rd must be 2-aligned (got R{rd})");
+                    u64_cnt += 1;
+                } else if sz == 0xc {
+                    u32_cnt += 1;
+                }
+            }
+        }
+        (u128_cnt, u64_cnt, u32_cnt)
+    };
+    // p_basic has 2 LDSM.x4 (A and B): 2 * 2 = 4 LDS.U.128 when aligned.
+    assert_eq!(count_lds(true, "p_basic"), (4, 0, 0));
+    // p_trans has 1 LDSM.x4 (A -> 2 LDS.U.128) + 1 LDSM.x4.T (BT -> 4 LDS.U.64).
+    assert_eq!(count_lds(true, "p_trans"), (2, 4, 0));
+    // Unaligned rows fall back to LDS.U.32 (16 loads for p_basic).
+    assert_eq!(count_lds(false, "p_basic"), (0, 0, 16));
+}
+
+#[test]
+fn hmma_steps_emit_no_yield_and_reuse_marks_safely() {
+    let mut dec70 = Decoder::new(70);
+    for (cubin, func) in [
+        (include_bytes!("../../../../tests/kernels/k_pairs.135.sm75.cubin").as_slice(), "p_basic"),
+        (include_bytes!("../../../../tests/kernels/k_tensor.135.sm75.cubin").as_slice(), "t_mma_f32"),
+        (include_bytes!("../../../../tests/kernels/k_tensor.135.sm75.cubin").as_slice(), "t_mma_f16"),
+    ] {
+        let res = translate_with_options(cubin, false, &Options::default()).unwrap();
+        let elf = crate::elf::Elf::parse(&res.bytes).unwrap();
+        let body = &elf.sections[elf.section(&format!(".text.{func}")).unwrap()].data;
+        let mut hmma_reuse = 0usize;
+        let mut alu_no_yield = 0usize;
+        for chunk in body.chunks_exact(16) {
+            let w = u128::from_le_bytes(chunk.try_into().unwrap());
+            let d = dec70.decode(w).unwrap();
+            let usched = ((w >> USCHED) & 31) as u32;
+            if d.mnemonic == "HMMA" {
+                let step = d.op_or_name("step", 0);
+                let is_last = if d.name == "hmma__884_f16_f16" { step == 1 } else { step == 3 };
+                if !is_last {
+                    assert!(
+                        (17..=27).contains(&usched),
+                        "{func} HMMA step {step} should use NO-YIELD (got usched={usched})"
+                    );
+                    assert_ne!(w & (REUSE_A | REUSE_B), 0, "{func} HMMA step {step} should mark .reuse");
+                    hmma_reuse += 1;
+                } else {
+                    assert_eq!(w & REUSE, 0, "{func} final HMMA step must clear REUSE bits");
+                }
+            }
+            if matches!(d.kind, Kind::FXU | Kind::IMAD | Kind::FMAI)
+                && (17..=20).contains(&usched)
+                && (w & REUSE) == 0
+                && ((w >> WAIT) & 63) == 0
+            {
+                alu_no_yield += 1;
+            }
+        }
+        assert!(hmma_reuse > 0, "{func} should emit HMMA .reuse steps");
+        assert!(alu_no_yield > 0, "{func} should emit NO-YIELD on short ALU chains");
+    }
+}
+
+#[test]
+fn war_stall_skips_fast_pipe_readers_but_guards_late_readers_and_r2p() {
+    // Case 1: fast-pipe FXU reader of R4 followed by translated MIO writer (LDS) to R4 -> no 9c WAR stall.
+    let mut fast = items_of(&[
+        ("iadd3_noimm__RRR_RRR", &[("Rd", 6), ("Ra", 4), ("Rb", 255), ("Rc", 255)], "same", false),
+        ("lds__sImmOffset", &[("Rd", 4), ("Ra", 2), ("Ra_offset", 0)], "word of the matrix", true),
+        ("nop_", &[], "same", false),
+    ]);
+    super::schedule::schedule(&mut fast, &[]).unwrap();
+    assert_eq!(stalls(&fast)[0], 1, "fast-pipe reader should not get spurious 9c WAR stall");
+
+    // Case 2: late MIO reader of R4 followed by translated MIO writer to R4 -> retains 9c WAR stall.
+    let mut late = items_of(&[
+        ("lds__sImmOffset", &[("Rd", 6), ("Ra", 4), ("Ra_offset", 0)], "same", false),
+        ("lds__sImmOffset", &[("Rd", 4), ("Ra", 2), ("Ra_offset", 0)], "word of the matrix", true),
+        ("nop_", &[], "same", false),
+    ]);
+    super::schedule::schedule(&mut late, &[]).unwrap();
+    assert_eq!(stalls(&late)[0], 9, "late reader must keep 9c WAR guard");
+
+    // Case 3: P2R reader of P0 followed by translated R2P writing P0 -> retains 9c WAR guard.
+    let mut r2p = items_of(&[
+        ("p2r__RsIR_RIR", &[("Rd", 20), ("Ra", 255), ("Sb", 1)], "save", true),
+        ("r2p__RIR", &[("Ra", 20), ("Sb", 1)], "restore", true),
+        ("nop_", &[], "same", false),
+    ]);
+    r2p[0].more_reads.push((LETTER_P, 0, 0));
+    super::schedule::schedule(&mut r2p, &[]).unwrap();
+    assert_eq!(stalls(&r2p)[0], 9, "R2P must retain 9c WAR guard");
+}
+
+#[test]
+fn borrowed_homed_ur_omits_redundant_wait63_inside_continuous_span() {
+    // UR4 written at 0, written again at 1, read at 2; R2..R4 free, R5 busy.
+    let mut fd = make_borrow_func(
+        &[
+            (&[(LETTER_R, 5, 0)], &[(LETTER_U, 4), (LETTER_R, 5)]),
+            (&[(LETTER_R, 5, 0)], &[(LETTER_U, 4), (LETTER_R, 5)]),
+            (&[(LETTER_U, 4, 0), (LETTER_R, 5, 0)], &[(LETTER_R, 5)]),
+        ],
+        8,
+        &[4],
+        &[],
+        false,
+    );
+    let b = Borrowed::new(&fd, false, None).unwrap();
+    assert!(b.homes.contains_key(&4), "UR4 should get a home in free R2");
+    assert_eq!((b.homed_wait_free[0] >> 4) & 1, 0, "entry write to UR4 must wait");
+    assert_eq!(
+        (b.homed_wait_free[1] >> 4) & 1,
+        1,
+        "subsequent write inside continuous span should be wait-free"
+    );
+
+    // An intervening external call must reset homed_wait_free.
+    let mut dec75 = Decoder::new(75);
+    let call_word: u128 = 0x001fea0003c00000_0000000000007943; // CALL.ABS.NOINC 0x0
+    let call_d = dec75.decode(call_word).unwrap();
+    assert_eq!(call_d.mnemonic, "CALL");
+    fd.src.insert(1, call_d);
+    let b2 = Borrowed::new(&fd, false, None).unwrap();
+    if b2.homes.contains_key(&4) {
+        assert_eq!(
+            (b2.homed_wait_free[2] >> 4) & 1,
+            0,
+            "write after external call must not be wait-free"
+        );
+    }
+}
+
+#[test]
+fn tail_stall_skips_dead_fast_registers_and_keeps_live_out() {
+    let mut dec70 = Decoder::new(70);
+    let exit_word: u128 = 0x000fc20003800000_000000000000794d;
+    let mut make = |write_reg: u32| -> Vec<Item> {
+        let mut items = items_of(&[
+            ("iadd3_noimm__RRR_RRR", &[("Rd", write_reg), ("Ra", 4), ("Rb", 255), ("Rc", 255)], "address", true),
+            ("iadd3_noimm__RRR_RRR", &[("Rd", 6), ("Ra", 5), ("Rb", 255), ("Rc", 255)], "same", false),
+        ]);
+        let mut ex = Item::new(exit_word, 2, "same", false);
+        ex.first = true;
+        ex.d = Some(dec70.decode(exit_word).unwrap());
+        items.push(ex);
+        // Block boundary at offset 16 (item 1).
+        super::schedule::schedule_with_tables(&mut items, &[16], &[]).unwrap();
+        items
+    };
+    // R20 is dead at block 0 exit (block 1 only reads R5) -> stall stays 1.
+    let dead = make(20);
+    assert_eq!(stalls(&dead)[0], 1, "dead fast-pipe reg at block exit should not inflate tail stall");
+    // R5 is live-out into block 1 -> stall is inflated to >= 4.
+    let live = make(5);
+    assert!(stalls(&live)[0] >= 4, "live-out reg must keep tail stall (got {})", stalls(&live)[0]);
+}
+
+#[test]
+fn unpaired_hmma_uses_prmt_and_caches_swapped_a() {
+    let mut dec70 = Decoder::new(70);
+    // t_kept_again executes consecutive unpaired HMMA.1688 products sharing Ra.
+    let cubin = include_bytes!("../../../../tests/kernels/k_kept.135.sm75.cubin");
+    let res = translate_with_options(cubin, true, &Options::default()).unwrap();
+    let elf = crate::elf::Elf::parse(&res.bytes).unwrap();
+    let body = &elf.sections[elf.section(".text.t_kept_again").unwrap()].data;
+    let map = res.map.unwrap();
+    let mut prmt_5410 = 0usize;
+    let mut prmt_7632 = 0usize;
+    let mut swapped_shf = 0usize;
+    let mut hmma_origins = std::collections::BTreeSet::new();
+    for (func, new, old, what) in &map {
+        if func != "t_kept_again" {
+            continue;
+        }
+        let d = dec70
+            .decode(u128::from_le_bytes(body[*new as usize..*new as usize + 16].try_into().unwrap()))
+            .unwrap();
+        if what == "columns" {
+            assert_ne!(d.mnemonic, "SHF", "unpaired HMMA B columns should use PRMT, not SHF");
+            if d.mnemonic == "PRMT" {
+                match d.op_or(OP_SB, 0) {
+                    0x5410 => prmt_5410 += 1,
+                    0x7632 => prmt_7632 += 1,
+                    _ => {}
+                }
+            }
+        }
+        if what == "halves swapped" {
+            swapped_shf += 1;
+        }
+        if what == "product" {
+            hmma_origins.insert(*old);
+        }
+    }
+    assert!(prmt_5410 > 0 && prmt_7632 > 0, "expected PRMT 0x5410 and 0x7632");
+    // 4 products in t_kept_again (2 pairs sharing Ra): caching swapped A emits < 2*4 SHFs.
+    assert!(
+        swapped_shf < 2 * hmma_origins.len(),
+        "expected cached swapped A ({swapped_shf} SHFs for {} products)",
+        hmma_origins.len()
+    );
+}
+
+fn put_sm75_op(class_name: &str, word: u128, op_name: &str, val: u64) -> u128 {
+    use crate::generated::classes::{SM75_CLASSES, SM75_OPERANDS};
+    use crate::generated::fields::OP_NAMES;
+    let cls = SM75_CLASSES.iter().find(|c| c.0 == class_name).unwrap();
+    let ops = &SM75_OPERANDS[cls.10 as usize..(cls.10 + cls.11) as usize];
+    let &(_, field_id, scale, op_kind) = ops
+        .iter()
+        .find(|&&(name_id, _, _, _)| OP_NAMES[name_id as usize] == op_name)
+        .unwrap();
+    let raw = if op_kind == 2 && scale > 0 {
+        val / u64::from(scale)
+    } else {
+        val
+    };
+    crate::field::put(field_id, word, raw)
+}
+
+#[test]
+fn uldc_subword_uses_single_prmt_and_matches_all_selectors_on_host_model() {
+    use super::context::{Ctx, Predicates};
+    use super::instruction::translate_one;
+
+    // Host model of Volta PRMT Rd, Ra, sel, RZ (Rc == 0).
+    let eval_prmt = |ra: u32, sel: u32| -> u32 {
+        let mut out = 0u32;
+        for b in 0..4u32 {
+            let code = (sel >> (4 * b)) & 0xf;
+            let byte = match code {
+                0..=3 => ((ra >> (8 * code)) & 0xff) as u8,
+                4..=7 => 0u8, // Rc == RZ == 0
+                8..=11 => {
+                    let src = ((ra >> (8 * (code - 8))) & 0xff) as i8;
+                    if src < 0 { 0xff } else { 0x00 }
+                }
+                _ => unreachable!(),
+            };
+            out |= u32::from(byte) << (8 * b);
+        }
+        out
+    };
+
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let mut place = HashMap::new();
+    place.insert(4u32, 10u32);
+    let predicates = Predicates {
+        stand: HashMap::new(),
+        scratch_at: HashMap::new(),
+        saves: HashMap::new(),
+        restores: HashMap::new(),
+        save_slots: 0,
+        save_runs: Vec::new(),
+        held: HashMap::new(),
+        held_lives: Vec::new(),
+        lives: Vec::new(),
+        held_predicates: Vec::new(),
+        delayed: HashMap::new(),
+        slow_predicates: 0,
+    };
+    let hold_at = HashMap::new();
+    let cases: &[(u32, u32, bool, &[u32])] = &[
+        (0, 8, false, &[0, 1, 2, 3]),  // U8
+        (1, 8, true, &[0, 1, 2, 3]),   // S8
+        (2, 16, false, &[0, 1, 2]),    // U16
+        (3, 16, true, &[0, 1, 2]),     // S16
+    ];
+    let base_uldc: u128 = 0x000fe40000000800_0000580000047ab9; // ULDC.32 UR4, c[0x0][0x160]
+    let test_words = [0x81_7f_fe_05u32, 0x00_80_ff_7fu32, 0xde_ad_be_efu32];
+    for &(sz_enum, bits, signed, offsets) in cases {
+        for &at in offsets {
+            let word = put_sm75_op("uldc_const__RCR", base_uldc, "sz", u64::from(sz_enum));
+            let word = put_sm75_op("uldc_const__RCR", word, "Sa_addr", u64::from(0x160 + at));
+            let d = dec75.decode(word).unwrap();
+            let src = [d.clone()];
+            let mut ctx = Ctx {
+                dec70: &mut dec70,
+                place: &place,
+                pool_at: None,
+                save_at: None,
+                lane_at: None,
+                kept_at: None,
+                gathered_at: None,
+                scratch_at_reg: None,
+                src: &src,
+                entered: None,
+                holds: None,
+                holds_a: None,
+                next_register: 12,
+                predicates: &predicates,
+                at: 0,
+                q: None,
+                rows_at: HashMap::new(),
+                kept_rows: HashMap::new(),
+                row_layouts: Default::default(),
+                aligned_rows: true,
+                hold_at: &hold_at,
+                borrow: None,
+                pool_taken: HashMap::new(),
+                pool_width: HashMap::new(),
+                given: regset_empty(),
+                given_at: HashMap::new(),
+                lane_taken: HashMap::new(),
+                scratch_taken: HashMap::new(),
+                mem_regs: HashMap::new(),
+                base_reg: None,
+                spilled: HashMap::new(),
+                lower_item_idx: None,
+                top_again: None,
+                entry_sets_r1: false,
+                compact: None,
+                folded_ur: None,
+            };
+            let items = translate_one(&mut ctx, 0, &d).unwrap();
+            assert_eq!(items.len(), 2, "sub-word ULDC should emit MOV + 1 PRMT");
+            let d0 = ctx.dec70.decode(items[0].word).unwrap();
+            let d1 = ctx.dec70.decode(items[1].word).unwrap();
+            assert_eq!(d0.mnemonic, "MOV");
+            assert_eq!(d1.mnemonic, "PRMT");
+            assert_eq!(d1.op_or(OP_RC, 0), 255);
+            let sel = d1.op_or(OP_SB, 0);
+            for &tw in &test_words {
+                let got = eval_prmt(tw, sel);
+                let expected = match (bits, signed) {
+                    (8, false) => ((tw >> (8 * at)) & 0xff) as u8 as u32,
+                    (8, true) => (((tw >> (8 * at)) & 0xff) as u8 as i8 as i32) as u32,
+                    (16, false) => ((tw >> (8 * at)) & 0xffff) as u16 as u32,
+                    (16, true) => (((tw >> (8 * at)) & 0xffff) as u16 as i16 as i32) as u32,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    got, expected,
+                    "PRMT mismatch for bits={bits} signed={signed} at={at} sel=0x{sel:04x} word=0x{tw:08x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_uniform_address_emits_iadd3_and_lea() {
+    use super::context::{Ctx, Predicates};
+    use super::matrix::translate_uniform_address;
+
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let mut place = HashMap::new();
+    place.insert(4u32, 12u32);
+    let predicates = Predicates {
+        stand: HashMap::new(),
+        scratch_at: HashMap::new(),
+        saves: HashMap::new(),
+        restores: HashMap::new(),
+        save_slots: 0,
+        save_runs: Vec::new(),
+        held: HashMap::new(),
+        held_lives: Vec::new(),
+        lives: Vec::new(),
+        held_predicates: Vec::new(),
+        delayed: HashMap::new(),
+        slow_predicates: 0,
+    };
+    let hold_at = HashMap::new();
+    let base_lds_ur: u128 = 0x000fe80008001800_00000004ff007984; // LDS.U R0, [UR4]
+    let cls = dec75.decode(base_lds_ur).unwrap().name;
+    for (stride, expected_mnemonic, expected_shift) in [
+        (0u32, "IADD3", None),
+        (1, "LEA", Some(2u32)),
+        (2, "LEA", Some(3)),
+        (3, "LEA", Some(4)),
+    ] {
+        let mut word = put_sm75_op(cls, base_lds_ur, "Rd", 6);
+        word = put_sm75_op(cls, word, "Ra", 4);
+        word = put_sm75_op(cls, word, "Ra_URb", 4);
+        word = put_sm75_op(cls, word, "stride", u64::from(stride));
+        let d = dec75.decode(word).unwrap();
+        let src = [d.clone()];
+        let mut ctx = Ctx {
+            dec70: &mut dec70,
+            place: &place,
+            pool_at: Some(14),
+            save_at: None,
+            lane_at: None,
+            kept_at: None,
+            gathered_at: None,
+            scratch_at_reg: None,
+            src: &src,
+            entered: None,
+            holds: None,
+            holds_a: None,
+            next_register: 16,
+            predicates: &predicates,
+            at: 0,
+            q: None,
+            rows_at: HashMap::new(),
+            kept_rows: HashMap::new(),
+            row_layouts: Default::default(),
+            aligned_rows: true,
+            hold_at: &hold_at,
+            borrow: None,
+            pool_taken: HashMap::new(),
+            pool_width: HashMap::new(),
+            given: regset_empty(),
+            given_at: HashMap::new(),
+            lane_taken: HashMap::new(),
+            scratch_taken: HashMap::new(),
+            mem_regs: HashMap::new(),
+            base_reg: None,
+            spilled: HashMap::new(),
+            lower_item_idx: None,
+            top_again: None,
+            entry_sets_r1: false,
+            compact: None,
+            folded_ur: None,
+        };
+        let items = translate_uniform_address(&mut ctx, 0, &d, "lds__sImmOffset").unwrap();
+        assert_eq!(items.len(), 2);
+        let addr = ctx.dec70.decode(items[0].word).unwrap();
+        let load = ctx.dec70.decode(items[1].word).unwrap();
+        assert_eq!(addr.mnemonic, expected_mnemonic);
+        if let Some(shift) = expected_shift {
+            assert_eq!(addr.op_or_name("scaleU5", 0), shift);
+        }
+        assert_eq!(load.mnemonic, "LDS");
+        assert_eq!(load.op_or(OP_RA, 255), 14);
+    }
+}
+
+#[test]
+fn exact_scratch_needs_hole_packing_and_ur_coloring() {
+    use super::liveness::{UrSlot, color_uniforms};
+    use super::parse::{ldsm_scratch_need, placement_with_holes};
+
+    // 1. Exact LDSM scratch sizing across x1/x2/x4, plain/transposed, with/without UR.
+    let mut dec75 = Decoder::new(75);
+    let base_ldsm: u128 = 0x000fc20000000200_000000000008783b;
+    let base_ldsm_ur: u128 = put_sm75_op("ldsm__URsIR", 0x000e220008000100_00000004ff02783b, "Ra", 4);
+    for (num, mode, with_ur, expected) in [
+        (0u32, 0u32, false, 2u32),
+        (0, 0, true, 4),
+        (1, 0, false, 4),
+        (1, 0, true, 4),
+        (2, 0, false, 6),
+        (2, 0, true, 6),
+        (0, 1, false, 4),
+        (0, 1, true, 4),
+        (1, 1, false, 6),
+        (1, 1, true, 6),
+        (2, 1, false, 8),
+        (2, 1, true, 8),
+    ] {
+        let (cls, base) = if with_ur {
+            ("ldsm__URsIR", base_ldsm_ur)
+        } else {
+            ("ldsm__sImmOffset", base_ldsm)
+        };
+        let mut w = put_sm75_op(cls, base, "num", u64::from(num));
+        w = put_sm75_op(cls, w, "mode", u64::from(mode));
+        let d = dec75.decode(w).unwrap();
+        assert_eq!(
+            ldsm_scratch_need(&d),
+            expected,
+            "num={num} mode={mode} with_ur={with_ur}"
+        );
+    }
+
+    // 2. Hole packing < base keeps free == base when unused holes cover all allocations.
+    let mut holes = regset_empty();
+    for r in 4..12u32 {
+        regset_set(&mut holes, r);
+    }
+    let (place, pool, _, lane, _, _, scratch, free, _, _, _) =
+        placement_with_holes(20, &mut holes, &[4, 5, 6], &[4], 1, 0, true, 2, 2, false, None, &[], &[]).unwrap();
+    assert_eq!(free, 20, "all translation regs should pack into holes 4..12");
+    assert!(place[&4] < 20 && place[&5] == place[&4] + 1 && place[&6] < 20);
+    assert!(pool.unwrap() < 20 && lane.unwrap() < 20 && scratch.unwrap() < 20);
+
+    // 3. UR coloring merges non-interfering fast URs and separates interfering or slow URs.
+    let base_uldc: u128 = 0x000fe40000000800_0000580000047ab9; // ULDC.32 UR4, c[0x0][0x160]
+    let uldc4 = base_uldc;
+    let uldc6 = put_sm75_op("uldc_const__RCR", base_uldc, "URd", 6);
+    let use_u4 = assemble::assemble(
+        "iadd3_noimm__RRR_RRR",
+        &[
+            ("Rd", assemble::OpVal::Int(2)),
+            ("Ra", assemble::OpVal::Int(2)),
+            ("Rb", assemble::OpVal::Int(255)),
+            ("Rc", assemble::OpVal::Int(255)),
+        ],
+    )
+    .unwrap();
+    let mut d_u4_use = dec75.decode(use_u4).unwrap();
+    d_u4_use.reads.push((LETTER_U, 4, 0));
+    let mut d_u6_use = dec75.decode(use_u4).unwrap();
+    d_u6_use.reads.push((LETTER_U, 6, 0));
+    let exit_d = dec75.decode(0x000fc20003800000_000000000000794d).unwrap();
+    // Disjoint: UR4 live [0..=1], UR6 live [2..=3] -> 1 single slot.
+    let fd_disjoint = FuncData {
+        name: "disjoint".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![
+            dec75.decode(uldc4).unwrap(),
+            d_u4_use.clone(),
+            dec75.decode(uldc6).unwrap(),
+            d_u6_use.clone(),
+            exit_d.clone(),
+        ],
+        uniform: vec![4, 6],
+        pairs: vec![],
+        pool_need: 0,
+        uniform_predicates: vec![],
+        highest: 2,
+        scratch_need: 0,
+        ampere_scratch_need: 0,
+        scratch_align: 2,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let c_disjoint = color_uniforms(&fd_disjoint, &[4, 6], &[]);
+    assert_eq!(c_disjoint.num_singles, 1, "disjoint URs should share 1 virtual single");
+    assert!(matches!(c_disjoint.slots[&4], UrSlot::Single(0)));
+    assert!(matches!(c_disjoint.slots[&6], UrSlot::Single(0)));
+
+    // Overlapping: UR4 live [0..=2], UR6 live [1..=3] -> 2 single slots.
+    let fd_overlap = FuncData {
+        src: vec![
+            dec75.decode(uldc4).unwrap(),
+            dec75.decode(uldc6).unwrap(),
+            d_u4_use,
+            d_u6_use,
+            exit_d,
+        ],
+        ..fd_disjoint
+    };
+    let c_overlap = color_uniforms(&fd_overlap, &[4, 6], &[]);
+    assert_eq!(c_overlap.num_singles, 2, "overlapping URs must stay separate");
+}
+
+#[test]
+fn converted_removes_global_drain_and_enforces_hmma_floor() {
+    let mut dec70 = Decoder::new(70);
+    // 1. Real cubins with accumulator conversion (g_once, g_shared, g_partial): zero WAIT(63) and no drain NOP.
+    let cubin = include_bytes!("../../../../tests/kernels/k_groups.135.sm75.cubin");
+    let res = translate_with_options(cubin, true, &Options::default()).unwrap();
+    let elf = crate::elf::Elf::parse(&res.bytes).unwrap();
+    let map = res.map.unwrap();
+    for func in ["g_once", "g_shared", "g_partial"] {
+        let body = &elf.sections[elf.section(&format!(".text.{func}")).unwrap()].data;
+        for chunk in body.chunks_exact(16) {
+            let w = u128::from_le_bytes(chunk.try_into().unwrap());
+            assert_ne!((w >> WAIT) & 63, 63, "{func} must not emit global WAIT(63) drain");
+        }
+        assert!(
+            !map.iter().any(|(f, _, _, what)| f == func && what == "conversion"),
+            "{func} must not emit legacy conversion drain NOP"
+        );
+    }
+
+    // 2. Schedule enforces >= 8c after HMMA.884.F32 STEP3 (even when SHFL reads STEP0's Rd)
+    //    and >= 13c after HMMA.884.F16 STEP1 before SHFL.
+    let hmma_f32 = |step: u32, rd: u32, sb: Option<u32>| {
+        let mut ops = vec![
+            ("size", assemble::OpVal::Int(0)),
+            ("dstfmt", assemble::OpVal::Int(1)),
+            ("srcfmt", assemble::OpVal::Int(1)),
+            ("step", assemble::OpVal::Int(step)),
+            ("satfinite", assemble::OpVal::Int(0)),
+            ("Rd", assemble::OpVal::Int(rd)),
+            ("Ra", assemble::OpVal::Int(4)),
+            ("tnspA", assemble::OpVal::Int(0)),
+            ("Rb", assemble::OpVal::Int(6)),
+            ("tnspB", assemble::OpVal::Int(1)),
+            ("Rc", assemble::OpVal::Int(rd)),
+        ];
+        if let Some(b) = sb {
+            ops.push(("dst_wr_sb", assemble::OpVal::Int(b)));
+        }
+        with_no_yield(assemble::assemble("hmma__884_f32", &ops).unwrap(), 2, 0)
+    };
+    let shfl_read = |r: u32| {
+        assemble::assemble(
+            "shfl__RRI",
+            &[
+                ("shflmd", assemble::OpVal::Int(0)),
+                ("Pu", assemble::OpVal::Int(7)),
+                ("Rd", assemble::OpVal::Int(r)),
+                ("Ra", assemble::OpVal::Int(r)),
+                ("Rb", assemble::OpVal::Int(20)),
+                ("Sc", assemble::OpVal::Int(31)),
+                ("dst_wr_sb", assemble::OpVal::Int(SEQUENCE)),
+            ],
+        )
+        .unwrap()
+            | (1u128 << (WAIT + SEQUENCE))
+    };
+    let nop = assemble::assemble("nop_", &[]).unwrap();
+    let mut items: Vec<Item> = [
+        (hmma_f32(0, 16, None), true),
+        (hmma_f32(1, 18, None), true),
+        (hmma_f32(2, 20, None), true),
+        (hmma_f32(3, 22, Some(SEQUENCE)), false),
+        (shfl_read(16), false), // reads STEP0's output R16!
+        (nop, false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, (w, cov))| {
+        let mut it = Item::new(w, idx, "half of a pair", true);
+        it.covered = cov;
+        it.first = true;
+        it.d = Some(dec70.decode(w).unwrap());
+        it
+    })
+    .collect();
+    super::schedule::schedule(&mut items, &[]).unwrap();
+    assert!(
+        stalls(&items)[3] >= 8,
+        "HMMA.884.F32 STEP3 -> SHFL must enforce >= 8c Volta floor (got {})",
+        stalls(&items)[3]
+    );
+}
+
+#[test]
+fn ldsm_x2_paired_function_translates_to_valid_sm70() {
+    use super::context::stand_ins;
+    use super::function::translate_function;
+    use super::parse::placement_with_holes;
+
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let base_ldsm: u128 = 0x000fc20000000200_000000000008783b;
+    let base_hmma: u128 = 0x000fc200000010ff_0000000c0810723c;
+    let make_ldsm = |rd: u128, ra: u128| {
+        (base_ldsm & !(0xff << 16) & !(0xff << 24) & !(3 << 72) & !(1 << 78)) | (rd << 16) | (ra << 24) | (1 << 72)
+    };
+    let make_hmma = |rd: u128, ra: u128, rb: u128| {
+        (base_hmma & !(0xff << 16) & !(0xff << 24) & !(0xff << 32)) | (rd << 16) | (ra << 24) | (rb << 32)
+    };
+    let ld_a = make_ldsm(6, 0);
+    let ld_b = make_ldsm(10, 1);
+    let hmma0 = make_hmma(16, 6, 10);
+    let hmma1 = make_hmma(20, 6, 11);
+    let exit: u128 = 0x000fc20003800000_000000000000794d;
+    let src: Vec<Decoded> = [ld_a, ld_b, hmma0, hmma1, exit]
+        .into_iter()
+        .map(|w| dec75.decode(w).unwrap())
+        .collect();
+    let plan = crate::pairing::plan(&src, &[], &Some(HashSet::new())).unwrap();
+    let fd = FuncData {
+        name: "ldsm_x2_pair".into(),
+        registers: 32,
+        tables: vec![],
+        src,
+        uniform: vec![],
+        pairs: vec![],
+        pool_need: 0,
+        uniform_predicates: vec![],
+        highest: 23,
+        scratch_need: 4,
+        ampere_scratch_need: 0,
+        scratch_align: 2,
+        needs_lane: true,
+        product_count: 2,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+    };
+    let preds = stand_ins(&fd).unwrap();
+    let rows = plan.rows();
+    let row_kept: Vec<&'static str> = crate::pairing::ROW_KEPT
+        .iter()
+        .copied()
+        .filter(|&k| plan.kept().contains(k))
+        .collect();
+    let mut holes = regset_empty();
+    let (place, pool, save, _, kept, gathered, scratch, free, rows_at, kept_rows, hold_at) =
+        placement_with_holes(24, &mut holes, &[], &[], 0, 0, false, 2, 2, false, Some(&rows), &row_kept, &[]).unwrap();
+    let tr = translate_function(
+        &mut dec70,
+        &fd,
+        &preds,
+        &place,
+        pool,
+        save,
+        scratch.map(|s| s + 1),
+        kept,
+        gathered,
+        scratch,
+        free,
+        Some(&plan),
+        rows_at,
+        kept_rows,
+        true,
+        false,
+        &hold_at,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(tr.paired);
+    let mut lds64 = 0usize;
+    let mut hmma = 0usize;
+    for chunk in tr.code.chunks_exact(16) {
+        let d = dec70.decode(u128::from_le_bytes(chunk.try_into().unwrap())).unwrap();
+        if d.mnemonic == "LDS" && d.op_or(OP_SZ, 0) == 0xd {
+            lds64 += 1;
+        }
+        if d.mnemonic == "HMMA" {
+            hmma += 1;
+        }
+    }
+    // 2 LDSM.x2 loads (A and B), each emits 2 LDS.U.64 -> 4 total; 1 pair -> 8 HMMA.884 steps.
+    assert_eq!(lds64, 4);
+    assert_eq!(hmma, 8);
+}
+
+#[test]
+fn placement_with_holes_handles_base_254_and_255_overflow_without_panicking() {
+    use super::parse::placement_with_holes;
+    use std::collections::BTreeMap;
+
+    // 1. base = 254 / 255 with no holes and requests pushing `free > 255` must return
+    //    `Err("more registers than there are")` without any out-of-bounds panic in `regset_*`.
+    for base in [254u32, 255] {
+        let mut empty_holes = regset_empty();
+        let rows = BTreeMap::from([(8u32, 4u32)]);
+        let err = placement_with_holes(
+            base,
+            &mut empty_holes,
+            &[4, 5, 6],
+            &[4],
+            2,
+            1,
+            true,
+            4,
+            4,
+            false,
+            Some(&rows),
+            &["kA"],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "more registers than there are");
+
+        // Even a single odd-alignment request at base=255 pushing aligned=256 must not panic.
+        let mut empty_holes2 = regset_empty();
+        let err2 = placement_with_holes(
+            base,
+            &mut empty_holes2,
+            &[4, 5],
+            &[4],
+            0,
+            0,
+            false,
+            0,
+            2,
+            false,
+            None,
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err2.0, "more registers than there are");
+    }
+
+    // 2. When holes exist below 253 (at max legal base = 253, since finish adds +2 for B0/B1),
+    //    allocations fitting in those holes succeed without bumping `free` past 253.
+    let mut holes = regset_empty();
+    regset_set(&mut holes, 10);
+    regset_set(&mut holes, 11);
+    regset_set(&mut holes, 14);
+    let placed = placement_with_holes(
+        253,
+        &mut holes,
+        &[4, 5, 6],
+        &[4],
+        0,
+        0,
+        false,
+        0,
+        2,
+        false,
+        None,
+        &[],
+        &[],
+    )
+    .expect("holes below 253 should satisfy placement at base=253");
+    assert_eq!(placed.0[&4], 10);
+    assert_eq!(placed.0[&5], 11);
+    assert_eq!(placed.0[&6], 14);
+    assert_eq!(placed.7, 253);
+}
+
+#[test]
+fn borrowed_internal_call_rel_and_break_do_not_poison_liveness() {
+    use super::borrowed::Borrowed;
+    use super::parse::parse_function;
+
+    // Synthetic sm_75 function with:
+    //   0: UMOV UR4, 0x7
+    //   1: UIADD3 UR4, UR4, 0x1, URZ
+    //   2: CALL.REL 0x50 (pc=5)
+    //   3: MOV R8, 0x1 (R6 is dead everywhere!)
+    //   4: EXIT
+    //   5: BSSY B0, 0x80 (pc=8)
+    //   6: @P0 BREAK B0
+    //   7: @P0 BRA 0x80 (pc=8)
+    //   8: BSYNC B0
+    //   9: RET.REL.NODEC R2 0x0
+    let umov_ur4: u128 = 0x000fe20000000f00_0000000700047882;
+    let uiadd3_ur4: u128 = 0x000fe2000fffe03f_0000000104047890;
+    // CALL.REL.NOINC target = pc 5 (offset 0x50, from pc 2 next=0x30 -> delta = +0x20)
+    let call_rel_5: u128 = 0x000fea0003c00000_0000002000007944;
+    let mov_r8: u128 = 0x000fe40000000f00_0000000100087802;
+    let exit_w: u128 = 0x000fc20003800000_000000000000794d;
+    // BSSY B0, target = pc 8 (from pc 5 next=0x60 -> delta = +0x20)
+    let bssy_8: u128 = 0x000fe20000000000_0000002000007945;
+    // @P0 BREAK B0
+    let break_b0: u128 = 0x000fe20000000000_0000000000000942;
+    // @P0 BRA pc 8 (from pc 7 next=0x80 -> delta = 0x0)
+    let bra_8: u128 = 0x000fe20003800000_0000000000000947;
+    // BSYNC B0
+    let bsync_b0: u128 = 0x000fe20000000000_0000000000007941;
+    // RET.REL.NODEC R2 0x0
+    let ret_rel: u128 = 0x000fe20003800000_0000000002007950;
+
+    let words = [
+        umov_ur4, uiadd3_ur4, call_rel_5, mov_r8, exit_w, bssy_8, break_b0, bra_8, bsync_b0, ret_rel,
+    ];
+    let mut code = Vec::with_capacity(words.len() * 16);
+    for w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut dec75 = Decoder::new(75);
+    let fd = parse_function(&mut dec75, "call_rel_break_test", &code, 10, Vec::new()).unwrap();
+    assert_eq!(fd.src[2].name, "call_rel__RIR");
+    assert_eq!(fd.src[6].mnemonic, "BREAK");
+    assert_eq!(fd.src[9].name, "ret__REL");
+
+    let b = Borrowed::new(&fd, false, None).unwrap();
+    assert!(
+        b.homes.contains_key(&4),
+        "internal CALL.REL + BREAK + RET.REL must not poison UR4 homing (homes={:?})",
+        b.homes
+    );
+    let home = b.homes[&4];
+    assert!(home >= 2 && home <= fd.highest, "home R{home} must be inside 2..={}", fd.highest);
+}
+
+#[test]
+fn compact_volta_tier_thresholds_and_warps_per_sm() {
+    use super::compact::{volta_tier_ceiling, volta_warps_per_sm};
+
+    assert_eq!(volta_warps_per_sm(32), 64);
+    assert_eq!(volta_warps_per_sm(40), 48);
+    assert_eq!(volta_warps_per_sm(48), 40);
+    assert_eq!(volta_warps_per_sm(56), 36);
+    assert_eq!(volta_warps_per_sm(64), 32);
+    assert_eq!(volta_warps_per_sm(72), 28);
+    assert_eq!(volta_warps_per_sm(80), 24);
+    assert_eq!(volta_warps_per_sm(96), 20);
+    assert_eq!(volta_warps_per_sm(128), 16);
+    assert_eq!(volta_warps_per_sm(162), 12);
+    assert_eq!(volta_warps_per_sm(168), 12);
+    assert_eq!(volta_warps_per_sm(169), 8);
+    assert_eq!(volta_warps_per_sm(244), 8);
+    assert_eq!(volta_warps_per_sm(255), 8);
+
+    assert_eq!(volta_tier_ceiling(32), 32);
+    assert_eq!(volta_tier_ceiling(64), 64);
+    assert_eq!(volta_tier_ceiling(128), 128);
+    assert_eq!(volta_tier_ceiling(155), 168);
+    assert_eq!(volta_tier_ceiling(162), 168);
+    assert_eq!(volta_tier_ceiling(168), 168);
+    assert_eq!(volta_tier_ceiling(169), 255);
+    assert_eq!(volta_tier_ceiling(255), 255);
+}
+
+#[test]
+fn compact_sese_region_parking_and_stl128_ldl128_valid_sm70() {
+    use super::borrowed::Borrowed;
+    use super::compact::plan_compact;
+    use super::context::{entries, stand_ins};
+    use super::function::translate_function;
+    use super::parse::{parse_function, placement_with_holes};
+    use std::collections::BTreeMap;
+
+    // Build a synthetic sm_75 kernel that:
+    //  0: MOV R1, c[0x0][0x28]          (sets stack pointer once at entry)
+    //  1..3: initialize R20..R35 (16 regs = 4 untouched 4-blocks live across the SESE region!)
+    //  4: UMOV UR4, 0x10                (uniform register read inside & outside SESE region)
+    //  5: UMOV UR6, 0x20                (uniform register read only outside SESE region)
+    //  6: LDSM.16.M88.4 R4, [R0]        (SESE Region entry = pc 6)
+    //  7: LDSM.16.M88.4 R8, [R2]
+    //  8: UIADD3 UR4, UR4, 0x4, URZ     (writes promoted UR4 inside region)
+    //  9: HMMA.1688.F32 R12, R4, R8, RZ
+    // 10: HMMA.1688.F32 R16, R4, R9, RZ (SESE Region hi = pc 10)
+    // 11: IADD3 R20, R20, R24, R28      (exit = pc 11; reads parked regs R20, R24, R28, R32!)
+    // 12: IADD3 R21, R21, R25, R29
+    // 13: IADD3 R22, R22, R26, R30
+    // 14: IADD3 R23, R23, R27, R31
+    // 15: IADD3 R32, R32, R33, R34
+    // 16: IADD3 R35, R35, R12, RZ
+    // 17: UIADD3 UR4, UR4, UR6, URZ     (reads UR4 & UR6 after exit)
+    // 18: EXIT
+    let mov_r1_top: u128 = 0x000fe80000000f00_00000a0000017a02; // MOV R1, c[0x0][0x28]
+    let mov_imm = |rd: u128, imm: u128| 0x000fe20000000f00_0000000000007802u128 | (imm << 32) | (rd << 16);
+    let umov_imm = |ud: u128, imm: u128| 0x000fe20000000f00_0000000000007882u128 | (imm << 32) | (ud << 16);
+    let uiadd3_imm = |ud: u128, ua: u128, imm: u128| {
+        0x000fe2000fffe03f_0000000000007890u128 | (imm << 32) | (ua << 24) | (ud << 16)
+    };
+    let uiadd3_rrr = |ud: u128, ua: u128, ub: u128| {
+        0x000fe2000fffe03f_0000000000007290u128 | (ub << 32) | (ua << 24) | (ud << 16)
+    };
+    let iadd3_rrr = |rd: u128, ra: u128, rb: u128, rc: u128| {
+        0x000fe20007ffe000_0000000000007210u128 | (rc << 64) | (rb << 32) | (ra << 24) | (rd << 16)
+    };
+    let base_ldsm: u128 = 0x000fc20000000200_000000000008783b;
+    let make_ldsm = |rd: u128, ra: u128| (base_ldsm & !(0xff << 16) & !(0xff << 24)) | (rd << 16) | (ra << 24);
+    let base_hmma: u128 = 0x000fc200000010ff_0000000c0810723c;
+    let make_hmma = |rd: u128, ra: u128, rb: u128| {
+        (base_hmma & !(0xff << 16) & !(0xff << 24) & !(0xff << 32)) | (rd << 16) | (ra << 24) | (rb << 32)
+    };
+    let exit_w: u128 = 0x000fc20003800000_000000000000794d;
+
+    let mut words = vec![mov_r1_top];
+    for r in 20..=35u128 {
+        words.push(mov_imm(r, r));
+    }
+    words.push(umov_imm(4, 0x10));
+    words.push(umov_imm(6, 0x20));
+    // SESE matrix region (reads both q=0 and q=1 of R4 and R8 so rows_at is live across UIADD3):
+    words.push(make_ldsm(4, 0));
+    words.push(make_ldsm(8, 2));
+    words.push(uiadd3_imm(4, 4, 4));
+    words.push(make_hmma(12, 4, 8));
+    words.push(make_hmma(16, 4, 9));
+    words.push(make_hmma(12, 6, 10));
+    words.push(make_hmma(16, 6, 11));
+    // Exit uses all R20..R35 + R12 + UR4 + UR6:
+    words.push(iadd3_rrr(20, 20, 24, 28));
+    words.push(iadd3_rrr(21, 21, 25, 29));
+    words.push(iadd3_rrr(22, 22, 26, 30));
+    words.push(iadd3_rrr(23, 23, 27, 31));
+    words.push(iadd3_rrr(32, 32, 33, 34));
+    words.push(iadd3_rrr(35, 35, 12, 255));
+    words.push(uiadd3_rrr(4, 4, 6));
+    words.push(exit_w);
+
+    let mut code = Vec::with_capacity(words.len() * 16);
+    for w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let fd = parse_function(&mut dec75, "sese_park_test", &code, 38, Vec::new()).unwrap();
+    let ent = entries(&fd);
+    let plan = crate::pairing::plan(&fd.src, &fd.tables, &ent).expect("should plan paired HMMA");
+    let preds = stand_ins(&fd).unwrap();
+    let mut borrow = Borrowed::new(&fd, false, None).unwrap();
+    // Force UR4/UR6 unhomed so compact mode exercises region UR promotion + writeback too.
+    borrow.homes.clear();
+    borrow.spans.clear();
+    borrow.web_homes.clear();
+    borrow.fully_homed.clear();
+    borrow.taken.iter_mut().for_each(|t| *t = regset_empty());
+    borrow.used.clear();
+
+    let rows: BTreeMap<u32, u32> = plan.rows();
+    let row_kept: Vec<&'static str> = crate::pairing::ROW_KEPT
+        .iter()
+        .copied()
+        .filter(|&k| plan.kept().contains(k))
+        .collect();
+    // Tight target = 41 regs (plain takes ~58 regs; compact keeps <= 41 with 0 rows/kept above base!).
+    let cp = plan_compact(&fd, &preds, Some(&plan), &mut borrow, 41, 4, 2, false, &rows, &row_kept)
+        .expect("plan_compact should discover SESE region and park untouched 4-blocks");
+    assert_eq!(cp.overlay.regions.len(), 1);
+    assert!(
+        !cp.overlay.regions[0].parked.is_empty(),
+        "live untouched 4-blocks must be parked via STL.128/LDL.128"
+    );
+    assert!(cp.remaining_scratch <= 3);
+    assert!(cp.remaining_rows.is_empty());
+    assert!(cp.remaining_row_kept.is_empty());
+    assert!(borrow.frame_bytes > 0 && borrow.frame_bytes.is_multiple_of(16));
+
+    let mut holes = regset_empty();
+    let placed = placement_with_holes(
+        fd.highest + 1,
+        &mut holes,
+        &cp.kept_uniform,
+        &cp.kept_pairs,
+        0,
+        cp.remaining_saves,
+        false,
+        cp.remaining_scratch,
+        2,
+        false,
+        None,
+        &cp.remaining_row_kept,
+        &cp.remaining_held,
+    )
+    .unwrap();
+    let hold_at = HashMap::new();
+    let tr = translate_function(
+        &mut dec70,
+        &fd,
+        &preds,
+        &placed.0,
+        None,
+        placed.2,
+        None,
+        None,
+        None,
+        placed.6,
+        placed.7,
+        Some(&plan),
+        HashMap::new(),
+        HashMap::new(),
+        true,
+        false,
+        &hold_at,
+        Some(&mut borrow),
+        Some(&cp.overlay),
+    )
+    .unwrap();
+    assert!(tr.paired);
+    assert!(tr.count <= 41, "compact count {} must fit target 41", tr.count);
+    let mut stl128 = 0usize;
+    let mut ldl128 = 0usize;
+    for chunk in tr.code.chunks_exact(16) {
+        let d = dec70.decode(u128::from_le_bytes(chunk.try_into().unwrap())).unwrap();
+        if d.mnemonic == "STL" && d.op_or_name("sz", 0) == 6 {
+            assert_eq!(d.op_or_name("Ra_offset", 0) % 16, 0, "STL.128 offset must be 16B aligned");
+            stl128 += 1;
+        }
+        if d.mnemonic == "LDL" && d.op_or_name("sz", 0) == 6 {
+            assert_eq!(d.op_or_name("Ra_offset", 0) % 16, 0, "LDL.128 offset must be 16B aligned");
+            ldl128 += 1;
+        }
+    }
+    assert_eq!(stl128, cp.overlay.regions[0].parked.len());
+    assert_eq!(ldl128, cp.overlay.regions[0].parked.len());
+    assert!(stl128 > 0);
+}
+
+#[test]
+fn pair4half_layout_translates_to_lds_u64_and_avoids_clobber() {
+    use super::context::{entries, stand_ins};
+    use super::function::translate_function;
+    use super::parse::parse_function;
+
+    // LDSM.x4 R8,[R0]; LDSM.x4 R12,[R1]; MOV R10,0 (clobbers R8+2); HMMA R16,R8,R12,RZ; HMMA R20,R8,R13,RZ; EXIT
+    let words: [u128; 6] = [
+        0x000fc20000000200_000000000008783b,
+        0x000fc20000000200_00000000010c783b,
+        0x000fe40000000f00_00000000000a7802,
+        0x000fc200000010ff_0000000c0810723c,
+        0x000fc200000010ff_0000000d0814723c,
+        0x000fc20003800000_000000000000794d,
+    ];
+    let mut code = Vec::with_capacity(words.len() * 16);
+    for w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let fd = parse_function(&mut dec75, "pair4half_test", &code, 32, Vec::new()).unwrap();
+    let plan = crate::pairing::plan(&fd.src, &fd.tables, &entries(&fd)).unwrap();
+    assert_eq!(plan.layouts[&8], crate::pairing::RowLayout::Pair4Half);
+    assert_eq!(plan.layouts[&12], crate::pairing::RowLayout::Pair4);
+    let preds = stand_ins(&fd).unwrap();
+    let rows_at = HashMap::from([(8u32, 24u32), (12u32, 28u32)]);
+    let kept_rows = HashMap::from([
+        ("kA", 32u32),
+        ("kA2", 33u32),
+        ("kB", 34u32),
+        ("kB2", 35u32),
+        ("inv", 36u32),
+    ]);
+    let tr = translate_function(
+        &mut dec70,
+        &fd,
+        &preds,
+        &HashMap::new(),
+        None,
+        None,
+        Some(37),
+        None,
+        None,
+        Some(38),
+        40,
+        Some(&plan),
+        rows_at,
+        kept_rows,
+        true,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(tr.paired);
+    // R8 (Pair4Half) emits 4x LDS.U.64 (q=0,h=0->R8, q=0,h=1->R24, q=1,h=0->R10, q=1,h=1->R26),
+    // while R12 (Pair4) emits 2x LDS.U.128!
+    let mut lds64 = 0usize;
+    let mut lds128 = 0usize;
+    for chunk in tr.code.chunks_exact(16) {
+        let d = dec70.decode(u128::from_le_bytes(chunk.try_into().unwrap())).unwrap();
+        if d.mnemonic == "LDS" {
+            match d.op_or(OP_SZ, 0) {
+                0xd => lds64 += 1,
+                0xe => lds128 += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(lds64, 4, "Pair4Half load should emit 4x LDS.U.64");
+    assert_eq!(lds128, 2, "Pair4 load should emit 2x LDS.U.128");
+}
+
+/// Test helper: assemble a non-alternate `sm_75` instruction word directly from `SM75_CLASSES`.
+fn assemble_tu_class(name: &str, operands: &[(&str, u32)]) -> u128 {
+    use crate::field;
+    use crate::generated::classes::*;
+    use crate::generated::fields::OP_NAMES;
+
+    let cls = SM75_CLASSES
+        .iter()
+        .find(|c| !c.2 && c.0 == name)
+        .unwrap_or_else(|| panic!("sm_75 class not found: {name}"));
+    let mut word = 0u128;
+    word = field::put(cls.4, word, cls.5 as u64);
+    for &(fid, expected) in &SM75_CONST_CHECKS[cls.6 as usize..(cls.6 + cls.7) as usize] {
+        word = field::put(fid, word, expected as u64);
+    }
+    let ops_slice = &SM75_OPERANDS[cls.10 as usize..(cls.10 + cls.11) as usize];
+    for &(name_id, field_id, scale, op_kind) in ops_slice {
+        let op_name = OP_NAMES[name_id as usize];
+        if op_name.starts_with("TABLES_opex_") {
+            continue;
+        }
+        let given = operands
+            .iter()
+            .find(|&&(n, _)| n == op_name || (op_name.contains('@') && n == op_name.replace('@', "_")))
+            .map(|&(_, v)| v);
+        let value = match given {
+            Some(v) => v,
+            None => match op_name {
+                "Pg" | "Pp" | "Pu" | "Pv" | "Pr" | "UPg" | "UPp" | "UPu" | "UPv" | "src_rel_sb" | "dst_wr_sb" => 7,
+                "Rd" | "Ra" | "Rb" | "Rc" => 255,
+                "URd" | "URa" | "URb" | "URc" | "Ra_URb" | "Ra_URc" => 63,
+                "PixMaskU04" => 0xf,
+                _ => 0,
+            },
+        };
+        let actual = if op_kind == 2 && scale > 0 {
+            value / scale as u32
+        } else {
+            value
+        };
+        word = field::put(field_id, word, actual as u64);
+    }
+    word |= 1u128 << USCHED;
+    word
+}
+
+/// Helper to translate a slice of `sm_75` words through `parse_function` + `translate_function_with_options`.
+fn translate_sm75_snippet(
+    words: &[u128],
+    reg_count: u32,
+    tables: Vec<(u64, Vec<u64>)>,
+    pair_trans_b: bool,
+    list_schedule: bool,
+) -> TransResult {
+    use super::context::{entries, stand_ins};
+    use super::function::translate_function_with_options;
+    use super::parse::parse_function;
+
+    let mut code = Vec::with_capacity(words.len() * 16);
+    for &w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let fd = parse_function(&mut dec75, "snippet", &code, reg_count, tables).expect("parse_function");
+    let preds = stand_ins(&fd).expect("stand_ins");
+    let ent = entries(&fd);
+    let plan = crate::pairing::plan_with_options(&fd.src, &fd.tables, &ent, pair_trans_b);
+    let has_hmma = fd.product_count > 0;
+    let rows = plan.as_ref().map(|p| p.rows()).unwrap_or_default();
+    let row_kept: Vec<&'static str> = plan
+        .as_ref()
+        .map(|p| {
+            crate::pairing::ROW_KEPT
+                .iter()
+                .copied()
+                .filter(|&k| p.kept().contains(k))
+                .collect()
+        })
+        .unwrap_or_default();
+    let base = (fd.highest + 1).max(2);
+    let save_count = preds.saves.values().flatten().map(|&(_, k)| k + 1).max().unwrap_or(0);
+    let (place, saves, pool, lane, kept, gathered, scratch, free, rows_at, kept_rows, held_at) = placement(
+        base,
+        &fd.uniform,
+        &fd.pairs,
+        fd.pool_need > 0,
+        save_count,
+        fd.needs_lane,
+        fd.scratch_need,
+        has_hmma,
+        if rows.is_empty() { None } else { Some(&rows) },
+        &row_kept,
+        &preds.held_predicates,
+    )
+    .expect("placement");
+    let empty_relocs = HashSet::new();
+    let tr = translate_function_with_options(
+        &mut dec70,
+        &fd,
+        &preds,
+        &place,
+        saves,
+        pool,
+        lane,
+        kept,
+        gathered,
+        scratch,
+        free,
+        plan.as_ref(),
+        rows_at,
+        kept_rows,
+        true,
+        has_hmma && plan.is_none(),
+        &held_at,
+        None,
+        None,
+        list_schedule,
+        &empty_relocs,
+    )
+    .expect("translate_function_with_options");
+    for chunk in tr.code.chunks_exact(16) {
+        let w = u128::from_le_bytes(chunk.try_into().unwrap());
+        assert!(dec70.decode(w).is_some(), "invalid sm_70 word 0x{w:032x}");
+    }
+    tr
+}
+
+/// Phase 1B: `MOVM.16.MT88` lowers to 2× `SHFL.IDX` + `PRMT`, decodes cleanly on sm_70,
+/// and matches the bit-exact 32-lane 8×8 16-bit transpose (both out-of-place and in-place `Rd == Ra`).
+#[test]
+fn movm_mt88_translates_and_matches_32lane_transpose() {
+    let words: [u128; 4] = [
+        // MOV R1, c[0x0][0x28]
+        0x000fe40000000f00_00000a0000017a02,
+        // MOVM.16.MT88 R8, R4 (out-of-place)
+        0x000e620000000000_000000000408723a,
+        // MOVM.16.MT88 R4, R4 (in-place aliasing Rd == Ra!)
+        0x000e620000000000_000000000404723a,
+        // EXIT
+        0x000fea0003800000_000000000000794d,
+    ];
+    let tr = translate_sm75_snippet(&words, 16, Vec::new(), true, false);
+    let mut dec70 = Decoder::new(70);
+    let decoded: Vec<Decoded> = tr
+        .code
+        .chunks_exact(16)
+        .map(|c| dec70.decode(u128::from_le_bytes(c.try_into().unwrap())).unwrap())
+        .collect();
+    let shfl_idx_count = decoded
+        .iter()
+        .filter(|d| d.mnemonic == "SHFL" && d.op_or_name("shflmd", 99) == 0)
+        .count();
+    let prmt_count = decoded.iter().filter(|d| d.mnemonic == "PRMT").count();
+    assert_eq!(shfl_idx_count, 4, "two MOVMs should emit 4x SHFL.IDX");
+    assert_eq!(prmt_count, 2, "two MOVMs should emit 2x PRMT");
+
+    // Simulate all 32 lanes executing the exact emitted sm_70 instructions!
+    let mut regs = [[0u32; 256]; 32];
+    let mut mat = [[0u16; 8]; 8];
+    for r in 0..8usize {
+        for c in 0..8usize {
+            mat[r][c] = ((r as u16 + 1) << 8) | (0x10 + c as u16);
+        }
+    }
+    for lane in 0..32usize {
+        let g = lane / 4;
+        let t = lane % 4;
+        regs[lane][4] = u32::from(mat[g][2 * t]) | (u32::from(mat[g][2 * t + 1]) << 16);
+    }
+    let reg_of = |lanes: &[[u32; 256]; 32], lane: usize, d: &Decoded, op: u16| -> u32 {
+        let r = d.op_or(op, 255);
+        if r == 255 { 0 } else { lanes[lane][r as usize] }
+    };
+    let signed_fmt = dec70
+        .decode(
+            assemble::assemble(
+                "shf__RuIR_RIR",
+                &[
+                    ("Rd", assemble::OpVal::Int(0)),
+                    ("Ra", assemble::OpVal::Int(255)),
+                    ("Sb", assemble::OpVal::Int(1)),
+                    ("Rc", assemble::OpVal::Int(0)),
+                    ("dir", assemble::OpVal::Str("R")),
+                    ("hilo", assemble::OpVal::Str("HI")),
+                    ("fmt", assemble::OpVal::Str("S32")),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .op(OP_FMT);
+    for d in &decoded {
+        match d.mnemonic {
+            "MOV" | "EXIT" | "NOP" => {}
+            "S2R" => {
+                let rd = d.op_or(OP_RD, 255) as usize;
+                for lane in 0..32usize {
+                    regs[lane][rd] = lane as u32;
+                }
+            }
+            "LOP3" => {
+                let rd = d.op_or(OP_RD, 255) as usize;
+                let imm = d.op_or(OP_SB, 0);
+                let lut = d.op_or_name("imm8", 0);
+                for lane in 0..32usize {
+                    let a = reg_of(&regs, lane, d, OP_RA);
+                    let c = reg_of(&regs, lane, d, OP_RC);
+                    let mut out = 0u32;
+                    for bit in 0..32 {
+                        let idx = ((a >> bit) & 1) << 2 | ((imm >> bit) & 1) << 1 | ((c >> bit) & 1);
+                        out |= ((lut >> idx) & 1) << bit;
+                    }
+                    regs[lane][rd] = out;
+                }
+            }
+            "SHF" => {
+                let rd = d.op_or(OP_RD, 255) as usize;
+                let sh = d.op_or(OP_SB, 0) & 31;
+                let is_left = d.op(OP_RC) == Some(255);
+                let is_signed = d.op(OP_FMT) == signed_fmt;
+                for lane in 0..32usize {
+                    let v = if is_left {
+                        reg_of(&regs, lane, d, OP_RA) << sh
+                    } else if is_signed {
+                        ((reg_of(&regs, lane, d, OP_RC) as i32) >> sh) as u32
+                    } else {
+                        reg_of(&regs, lane, d, OP_RC) >> sh
+                    };
+                    regs[lane][rd] = v;
+                }
+            }
+            "LEA" => {
+                let rd = d.op_or(OP_RD, 255) as usize;
+                let sc = d.op_or_name("scaleU5", 0);
+                for lane in 0..32usize {
+                    let a = reg_of(&regs, lane, d, OP_RA);
+                    let b = reg_of(&regs, lane, d, OP_RB);
+                    regs[lane][rd] = (a << sc).wrapping_add(b);
+                }
+            }
+            "SHFL" => {
+                let rd = d.op_or(OP_RD, 255) as usize;
+                let snap = regs;
+                for lane in 0..32usize {
+                    let src_lane = (reg_of(&snap, lane, d, OP_RB) & 31) as usize;
+                    regs[lane][rd] = reg_of(&snap, src_lane, d, OP_RA);
+                }
+            }
+            "PRMT" => {
+                let rd = d.op_or(OP_RD, 255) as usize;
+                for lane in 0..32usize {
+                    let a = reg_of(&regs, lane, d, OP_RA);
+                    let sel = reg_of(&regs, lane, d, OP_RB);
+                    let c = reg_of(&regs, lane, d, OP_RC);
+                    let bytes = u64::from(a) | (u64::from(c) << 32);
+                    let mut out = 0u32;
+                    for b in 0..4 {
+                        let idx = (sel >> (4 * b)) & 7;
+                        out |= (((bytes >> (8 * idx)) & 0xff) as u32) << (8 * b);
+                    }
+                    regs[lane][rd] = out;
+                }
+            }
+            other => panic!("unexpected sm_70 op in MOVM translation: {other}"),
+        }
+    }
+    for lane in 0..32usize {
+        let g = lane / 4;
+        let t = lane % 4;
+        let expected_t = u32::from(mat[2 * t][g]) | (u32::from(mat[2 * t + 1][g]) << 16);
+        assert_eq!(regs[lane][8], expected_t, "out-of-place MOVM mismatch at lane {lane}");
+        assert_eq!(regs[lane][4], expected_t, "in-place MOVM mismatch at lane {lane}");
+    }
+}
+
+/// Phase 1B: `IMMA.8816` lowers all sign combinations (`S8/U8`), `.SAT`, zero-C, and
+/// `Rd` aliasing `Ra`/`Rb`/`Rc` to valid Volta `IDP.4A` (`dp4a`) sequences.
+#[test]
+fn imma_8816_translates_all_sign_modes_sat_and_aliasing() {
+    let words: [u128; 8] = [
+        // MOV R1, c[0x0][0x28]
+        0x000fe40000000f00_00000a0000017a02,
+        // IMMA.8816.U8.S8 R10, R4.ROW, R12.COL, RZ (zero-C)
+        0x0c1e2800000044ff_0000000c040a7237,
+        // IMMA.8816.S8.U8.SAT R14, R4.ROW, R12.COL, R6 (saturating)
+        0x0c0ea80000041406_0000000c040e7237,
+        // IMMA.8816.S8.S8 R2, R4.ROW, R12.COL, R6
+        0x000ee40000005406_0000000c04027237,
+        // IMMA.8816.U8.U8 R6, R4.ROW, R12.COL, R6 (in-place Rd == Rc)
+        0x000e240000000406_0000000c04067237,
+        // IMMA.8816.S8.S8 R4, R4.ROW, R12.COL, R6 (aliased Rd == Ra!)
+        0x000ee40000005406_0000000c04047237,
+        // IMMA.8816.S8.S8.SAT R12, R4.ROW, R12.COL, R6 (aliased Rd == Rb + SAT!)
+        0x000ee40000045406_0000000c040c7237,
+        // EXIT
+        0x000fea0003800000_000000000000794d,
+    ];
+    let tr = translate_sm75_snippet(&words, 20, Vec::new(), true, false);
+    let mut dec70 = Decoder::new(70);
+    let mut idp_count = 0usize;
+    for chunk in tr.code.chunks_exact(16) {
+        let d = dec70.decode(u128::from_le_bytes(chunk.try_into().unwrap())).unwrap();
+        if d.mnemonic == "IDP" {
+            idp_count += 1;
+        }
+    }
+    // Each IMMA.8816 emits 8x IDP.4A (4 k-chunks x 2 columns) -> 6 * 8 = 48 IDP instructions.
+    assert_eq!(idp_count, 48, "6x IMMA.8816 must emit 48 IDP.4A instructions");
+}
+
+/// Phase 4A: `I2IP` (all bit widths `S16/U8/S4/U2` including extract modes `24`/`28`) and
+/// `IMAD.HI.X` translate to valid `sm_70` SASS.
+#[test]
+fn i2ip_all_modes_and_imad_hi_x_translate_to_valid_sm70() {
+    let imad_hi_x = assemble_tu_class(
+        "imad_hi_x__RRR_RRR",
+        &[
+            ("Rd", 12),
+            ("Pu", 1),
+            ("Ra", 4),
+            ("Rb", 5),
+            ("Rc", 6),
+            ("Pp", 0),
+            ("fmt", 0),
+            ("X", 1),
+        ],
+    );
+    let words: [u128; 7] = [
+        // MOV R1, c[0x0][0x28]
+        0x000fe40000000f00_00000a0000017a02,
+        // I2IP.S16.S32.SAT R8, R4, R5, RZ
+        0x000fe200000030ff_0000000504087239,
+        // I2IP.U8.S32.SAT R9, R4, R5, R6
+        0x1c0fe40000000006_0000000504097239,
+        // I2IP.S4.S32.SAT R10, R4, R5, R6.24 (extract = 2)
+        0x0c0fe20000007206_00000005040a7239,
+        // I2IP.U2.S32.SAT R11, R4, R5, R6.28 (extract = 3)
+        0x0c0fe40000004306_00000005040b7239,
+        // IMAD.HI.X.U32 R12, P1, R4, R5, R6, P0
+        imad_hi_x,
+        // EXIT
+        0x000fea0003800000_000000000000794d,
+    ];
+    let tr = translate_sm75_snippet(&words, 16, Vec::new(), true, false);
+    let mut dec70 = Decoder::new(70);
+    let mut has_wide_x = false;
+    let mut prmt_count = 0usize;
+    let mut isetp_count = 0usize;
+    for chunk in tr.code.chunks_exact(16) {
+        let d = dec70.decode(u128::from_le_bytes(chunk.try_into().unwrap())).unwrap();
+        if d.name.starts_with("imad_wide_x__") {
+            has_wide_x = true;
+        }
+        if d.mnemonic == "PRMT" {
+            prmt_count += 1;
+        }
+        if d.mnemonic == "ISETP" {
+            isetp_count += 1;
+        }
+    }
+    assert!(has_wide_x, "IMAD.HI.X must lower to IMAD.WIDE.X");
+    assert!(prmt_count >= 3, "I2IP S16/U8 must emit PRMT packs");
+    assert!(isetp_count >= 16, "4x I2IP must emit clamp comparisons");
+}
+
+/// Phase 4A: `UP2UR`, `UR2UP`, `BRXU` (with jump table via `ULDC c[0x2][UR + off]`),
+/// and uniform-source `F2F` downconvert translate cleanly to sm_70.
+#[test]
+fn up2ur_ur2up_brxu_and_ur_convert_translate_to_valid_sm70() {
+    let umov_ur2 = assemble_tu_class("umov__UI", &[("URd", 2), ("Sb", 0)]);
+    let ur2up = assemble_tu_class("ur2up__Imm", &[("URa", 2), ("Sb", 0x05)]);
+    let up2ur = assemble_tu_class("up2ur__Imm", &[("URd", 6), ("URa", 63), ("Sb", 0x01)]);
+    // f2f_f32_downconvert__RUR_RUR: F2F.F16.F32 R8, UR6 (dstfmt.srcfmt = 0x11 -> bit 85=1, bit 75=1, bit 77=0)
+    let f2f_ur = assemble_tu_class(
+        "f2f_f32_downconvert__RUR_RUR",
+        &[("Rd", 8), ("URb", 6), ("dstfmt.srcfmt", 0x11)],
+    );
+    // ULDC UR4, c[0x2][UR2 + 0x20] -> lowers to LDC R, c[0x2][R + 0x20] so BRXU's table is proved!
+    let uldc_c2 = assemble_tu_class(
+        "uldc_ur_offset_",
+        &[("URd", 4), ("URa", 2), ("Sa_bank", 2), ("Sa_offset", 0x20), ("sz", 4)],
+    );
+    let brxu = assemble_tu_class("brxu_", &[("URa", 4)]);
+    let exit_w: u128 = 0x000fea0003800000_000000000000794d;
+
+    let words = [
+        0x000fe40000000f00_00000a0000017a02,
+        umov_ur2,
+        ur2up,
+        up2ur,
+        f2f_ur,
+        uldc_c2,
+        brxu,
+        exit_w,
+    ];
+    let tr = translate_sm75_snippet(&words, 16, vec![(6 * 16, vec![7 * 16])], true, false);
+    assert_eq!(tr.relocate, vec![(0x20, vec![7 * 16])], "BRXU must relocate jump table at c[0x2][0x20]");
+    let mut dec70 = Decoder::new(70);
+    let mut saw_brx = false;
+    let mut saw_f2f = false;
+    for chunk in tr.code.chunks_exact(16) {
+        let d = dec70.decode(u128::from_le_bytes(chunk.try_into().unwrap())).unwrap();
+        if d.mnemonic == "BRX" {
+            saw_brx = true;
+        }
+        if d.mnemonic == "F2F" {
+            saw_f2f = true;
+        }
+    }
+    assert!(saw_brx, "BRXU must translate to Volta BRX");
+    assert!(saw_f2f, "uniform-source F2F must translate to Volta F2F");
+}
+
+/// Phase 4A: `BSSY`/`BREAK` diamond jump-table offset proof succeeds and a 255-register kernel
+/// (`highest = 252`) with predicate saves translates without overflowing `R255`.
+#[test]
+fn diamond_brx_table_and_255_reg_saves_translate_without_overflow() {
+    use super::context::stand_ins;
+    use super::function::translate_function;
+    use super::parse::parse_function;
+
+    // Part A: Diamond BSSY/BREAK between `LDC R4, c[0x2][R2 + 0x40]` and `BRX R4, 0x0`.
+    // Both arms of the diamond preserve R4 (neither overwrites it), so `prove_brx_table_offset`
+    // proves the jump table sits at c[0x2][0x40] and emits `tr.relocate = [(0x40, [0x90])]`.
+    let ldc_c2 = assemble::assemble_vf_class(
+        "ldc__RaNonRZ",
+        &[("Rd", 4), ("Ra", 2), ("Sa_bank", 2), ("Ra_offset", 0x40), ("sz", 4)],
+    )
+    .unwrap();
+    let bssy = 0x000fe60003800000_0000004000007945u128; // target = 0x20 + 0x10 + 0x40 = 0x70
+    let bra_p0 = 0x000fc20003800000_0000002000000947u128; // @P0 BRA 0x60 (0x30 + 0x10 + 0x20)
+    let mov_r6_a = assemble::assemble_vf_class("mov__RuIR_RI", &[("Rd", 6), ("Sb", 1)]).unwrap();
+    let brk = 0x000fe20003800000_0000000000007942u128; // BREAK B0 (jumps to 0x70)
+    let mov_r6_b = assemble::assemble_vf_class("mov__RuIR_RI", &[("Rd", 6), ("Sb", 2)]).unwrap();
+    let bsync = 0x000fea0003800000_0000000000007941u128; // BSYNC B0 at 0x70
+    let brx = 0x000fc20003800000_0000000004007949u128; // BRX R4, 0x0 at 0x80
+    let exit_w = 0x000fea0003800000_000000000000794du128; // EXIT at 0x90
+    let diamond = [
+        0x000fe40000000f00_00000a0000017a02,
+        ldc_c2,
+        bssy,
+        bra_p0,
+        mov_r6_a,
+        brk,
+        mov_r6_b,
+        bsync,
+        brx,
+        exit_w,
+    ];
+    let tr_brx = translate_sm75_snippet(&diamond, 16, vec![(8 * 16, vec![9 * 16])], true, false);
+    assert_eq!(
+        tr_brx.relocate,
+        vec![(0x40, vec![9 * 16])],
+        "diamond BSSY/BREAK BRX offset should prove c[0x2][0x40] jump table"
+    );
+
+    let mut dec75 = Decoder::new(75);
+    // Part B: 255-register function (`highest = 252`, `reg_count = 255`) using uniform reg + all P0..P6
+    // so Level-3 save_frame_slots + uniform slot spills execute without ever touching R255/R256!
+    let mut words: Vec<u128> = vec![
+        // MOV R1, c[0x0][0x28]
+        0x000fe40000000f00_00000a0000017a02,
+        // UMOV UR4, 7
+        assemble_tu_class("umov__UI", &[("URd", 4), ("Sb", 7)]),
+        // UMOV UR5, 9
+        assemble_tu_class("umov__UI", &[("URd", 5), ("Sb", 9)]),
+        // UISETP.NE.U32.AND UP0, UPT, UR4, UR5, UPT
+        assemble_tu_class(
+            "uisetp__URURUR_URURUR",
+            &[("UPu", 0), ("URa", 4), ("URb", 5), ("icmp", 5), ("bop", 0)],
+        ),
+    ];
+    // Touch P0..P6 and R252 so all 7 predicates are live and highest == 252.
+    for p in 0..7u32 {
+        words.push(
+            assemble::assemble(
+                "isetp__RRR_RR",
+                &[
+                    ("Pu", assemble::OpVal::Int(p)),
+                    ("Ra", assemble::OpVal::Int(2)),
+                    ("Rb", assemble::OpVal::Int(3)),
+                    ("icmp", assemble::OpVal::Str("NE")),
+                    ("fmt", assemble::OpVal::Str("U32")),
+                    ("bop", assemble::OpVal::Str("AND")),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    words.push(assemble_tu_class(
+        "uiadd3__URURUR_URURUR",
+        &[("UPg", 0), ("URd", 4), ("URa", 4), ("URb", 5)],
+    ));
+    // Use R252 and P0..P6 so none are dead.
+    words.push(assemble::assemble_vf_class("mov__RuIR_RI", &[("Rd", 252), ("Sb", 1)]).unwrap());
+    words.push(assemble_tu_class("iadd3_noimm__RUR_RUR", &[("Rd", 252), ("Ra", 252), ("URb", 4)]));
+    for p in 0..7u32 {
+        words.push(
+            assemble::assemble(
+                "sel__RRR_RRR",
+                &[
+                    ("Rd", assemble::OpVal::Int(252)),
+                    ("Ra", assemble::OpVal::Int(252)),
+                    ("Rb", assemble::OpVal::Int(2)),
+                    ("Pp", assemble::OpVal::Int(p)),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    words.push(exit_w);
+
+    let mut code = Vec::with_capacity(words.len() * 16);
+    for w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    let fd = parse_function(&mut dec75, "reg255_test", &code, 255, Vec::new()).unwrap();
+    assert_eq!(fd.highest, 252);
+    let preds = stand_ins(&fd).unwrap();
+    let mut borrow = Borrowed::new(&fd, true, None).unwrap();
+    borrow.everything = true;
+    let pairs_set: HashSet<u32> = fd.pairs.iter().copied().collect();
+    let mut sorted_uniform = fd.uniform.clone();
+    sorted_uniform.sort();
+    borrow.assign_slots(&sorted_uniform, &pairs_set);
+    borrow.room = true;
+    borrow.from_r1 = true;
+    for &q in &preds.held_predicates {
+        let slot = borrow.slot_count();
+        borrow.predicate_slots.insert(q, slot);
+        borrow.frame_bytes = (4 * borrow.slot_count()).next_multiple_of(16);
+    }
+    for &(i0, i1, k) in &preds.save_runs {
+        let span: Vec<usize> = (i0..=i1).collect();
+        if let Some(r) = borrow.kept(&span) {
+            for j in i0..=i1 {
+                borrow.save_regs.insert((j, k), r);
+            }
+            borrow.save_needs_wait.insert((i0, k));
+        } else {
+            let slot = borrow.slot_count();
+            borrow.save_frame_slots.entry(k).or_insert(slot);
+            borrow.frame_bytes = (4 * borrow.slot_count()).next_multiple_of(16);
+        }
+    }
+    let place = borrow.homes.clone();
+    let mut dec70 = Decoder::new(70);
+    let tr = translate_function(
+        &mut dec70,
+        &fd,
+        &preds,
+        &place,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        borrow.top + 1,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        true,
+        false,
+        &HashMap::new(),
+        Some(&mut borrow),
+        None,
+    )
+    .unwrap();
+    assert!(tr.count <= 255, "255-reg kernel overflowed register file: {}", tr.count);
+    assert!(tr.frame_bytes > 0, "Level-3 255-reg kernel should use frame slots");
+    for chunk in tr.code.chunks_exact(16) {
+        let w = u128::from_le_bytes(chunk.try_into().unwrap());
+        assert!(dec70.decode(w).is_some(), "invalid sm_70 word in 255-reg translation");
+    }
+}
+
+/// Phase 4C: Per-web UR splitting, pure-constant operand folding (`fold_const_ur_word`),
+/// and 1-register odd-`Rd` `IMAD.HI` keep a 30-reg kernel at `<= 32` regs with 0 spills!
+#[test]
+fn per_web_ur_homing_const_fold_and_imad_hi_single_reg_avoid_32_reg_cliff() {
+    use super::context::stand_ins;
+    use super::function::translate_function;
+    use super::parse::parse_function;
+
+    // Initialize R6..R27 live across UR6's entire life so no free register exists to home UR6
+    // (forcing Level 5 to fold pure-constant ULDC UR6 directly into IADD3 c[0x0][0x160]!).
+    // Meanwhile R4 is dead at odd-Rd IMAD.HI R5, and R6..R27 die before Web 2 of UR4!
+    let mut words: Vec<u128> = vec![
+        // 0: MOV R1, c[0x0][0x28]
+        0x000fe40000000f00_00000a0000017a02,
+        // 1: Pure read-only 32-bit ULDC UR6, c[0x0][0x160] (live across all live R2..R29 -> folds!)
+        assemble_tu_class("uldc_const__RCR", &[("URd", 6), ("Sa_bank", 0), ("Sa_addr", 0x160), ("sz", 4)]),
+    ];
+    for r in 2..=29u32 {
+        if r == 4 {
+            continue;
+        }
+        words.push(assemble::assemble_vf_class("mov__RuIR_RI", &[("Rd", r), ("Sb", r)]).unwrap());
+    }
+    // Web 1 of UR4: 1-word ULDC.U8 UR4, c[0x0][0x170] (can home in dead R4!)
+    words.push(assemble_tu_class(
+        "uldc_const__RCR",
+        &[("URd", 4), ("Sa_bank", 0), ("Sa_addr", 0x170), ("sz", 0)],
+    ));
+    words.push(assemble_tu_class("iadd3_noimm__RUR_RUR", &[("Rd", 2), ("Ra", 2), ("URb", 4)]));
+    // Odd-Rd IMAD.HI.U32 R5, R2, R3, RZ while R4 is dead again -> 1-insn IMAD.WIDE R4, R2, R3, RZ!
+    let imad_hi_pc = words.len();
+    words.push(0x000fe200078e00ff_0000000302057227);
+    // Consume all R6..R29 into R2 so they were genuinely live across UR6, then die!
+    for r in (6..=29u32).step_by(2) {
+        words.push(
+            assemble::assemble(
+                "iadd3_noimm__RRR_RRR",
+                &[
+                    ("Rd", assemble::OpVal::Int(2)),
+                    ("Ra", assemble::OpVal::Int(2)),
+                    ("Rb", assemble::OpVal::Int(r)),
+                    ("Rc", assemble::OpVal::Int(r + 1)),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    // Now fold UR6 directly into R3 = R3 + c[0x0][0x160]!
+    words.push(assemble_tu_class("iadd3_noimm__RUR_RUR", &[("Rd", 3), ("Ra", 3), ("URb", 6)]));
+    // Web 2 of UR4: disjoint 64-bit ULDC.64 UR4, c[0x0][0x180] (independent of web 1!)
+    words.push(assemble_tu_class(
+        "uldc_const__RCR",
+        &[("URd", 4), ("Sa_bank", 0), ("Sa_addr", 0x180), ("sz", 5)],
+    ));
+    words.push(assemble_tu_class("iadd3_noimm__RUR_RUR", &[("Rd", 29), ("Ra", 5), ("URb", 4)]));
+    words.push(assemble_tu_class("iadd3_noimm__RUR_RUR", &[("Rd", 28), ("Ra", 29), ("URb", 5)]));
+    words.push(0x000fea0003800000_000000000000794d);
+
+    let mut code = Vec::with_capacity(words.len() * 16);
+    for w in words {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let fd = parse_function(&mut dec75, "cliff_test", &code, 30, Vec::new()).unwrap();
+    let preds = stand_ins(&fd).unwrap();
+    // Level 5 with ceiling = 29 (tier_top = 32 - 3), reserve_pool = true, allow_remat = true!
+    let empty_blocked = HashSet::new();
+    let mut borrow = Borrowed::new_with_options(&fd, false, Some(29), true, true, &empty_blocked).unwrap();
+    let place = borrow.homes.clone();
+    let tr = translate_function(
+        &mut dec70,
+        &fd,
+        &preds,
+        &place,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        30,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        true,
+        false,
+        &HashMap::new(),
+        Some(&mut borrow),
+        None,
+    )
+    .unwrap();
+    assert!(tr.count <= 32, "must stay at or below 32-reg occupancy tier, got {}", tr.count);
+    assert_eq!(tr.frame_bytes, 0, "must achieve <= 32 regs with 0 spills");
+    assert!(
+        tr.items.iter().any(|it| it.what == "constant folded"),
+        "expected pure-constant ULDC UR6 to fold directly into IADD3 c[0x0][0x160]"
+    );
+    let imad_hi_items: Vec<&Item> = tr.items.iter().filter(|it| it.origin == imad_hi_pc).collect();
+    assert_eq!(
+        imad_hi_items.len(),
+        1,
+        "odd-Rd IMAD.HI with dead buddy R4 should emit a single IMAD.WIDE instruction"
+    );
+    for chunk in tr.code.chunks_exact(16) {
+        assert!(dec70.decode(u128::from_le_bytes(chunk.try_into().unwrap())).is_some());
+    }
+}
+
+/// Phase 4C: `Options::pair_trans_b` toggles `LDSM.16.MT88` + `HMMA.1688` pairing, halving
+/// Volta `HMMA.884` count when enabled while preserving unpaired translation when disabled.
+#[test]
+fn pair_trans_b_option_toggles_ldsm_trans_pairing() {
+    assert!(Options::default().pair_trans_b);
+    assert!(!Options::default().list_schedule);
+    assert!(!Options::default().ampere_extended);
+
+    let ldsm_a: u128 = 0x000fc20000000200_000000000004783b; // LDSM.16.M88.4 R4, [R0]
+    let ldsm_b_trans: u128 = 0x000fc20000004200_000000000108783b; // LDSM.16.MT88.4 R8, [R1] (mode=1!)
+    let base_hmma: u128 = 0x000fc200000010ff_00000008040c723c;
+    let make_hmma = |rd: u128, ra: u128, rb: u128| {
+        (base_hmma & !(0xff << 16) & !(0xff << 24) & !(0xff << 32)) | (rd << 16) | (ra << 24) | (rb << 32)
+    };
+    let words = [
+        0x000fe40000000f00_00000a0000017a02,
+        ldsm_a,
+        ldsm_b_trans,
+        make_hmma(12, 4, 8),
+        make_hmma(16, 4, 9),
+        make_hmma(12, 6, 10),
+        make_hmma(16, 6, 11),
+        0x000fea0003800000_000000000000794d,
+    ];
+    let tr_on = translate_sm75_snippet(&words, 24, Vec::new(), true, false);
+    let tr_off = translate_sm75_snippet(&words, 24, Vec::new(), false, false);
+    assert!(tr_on.paired, "pair_trans_b=true should pair LDSM.16.MT88 HMMAs");
+    assert!(!tr_off.paired, "pair_trans_b=false must disable LDSM.16.MT88 pairing");
+    let count_hmma = |code: &[u8]| {
+        let mut d = Decoder::new(70);
+        code.chunks_exact(16)
+            .filter(|c| d.decode(u128::from_le_bytes((*c).try_into().unwrap())).unwrap().mnemonic == "HMMA")
+            .count()
+    };
+    assert_eq!(count_hmma(&tr_off.code), 32, "4 unpaired HMMA.1688.F32 = 32 HMMA.884");
+    assert_eq!(count_hmma(&tr_on.code), 16, "paired LDSM.trans halves HMMA.884 count 32 -> 16");
+}
+
+/// Phase 4C: Local basic-block DAG list scheduler reduces stalls by interleaving independent ALU
+/// ops into latency shadows while strictly preserving RAW/WAR/WAW, scoreboard waits, and atomic
+/// 2-step (`.F16`) & 4-step (`.F32`) `HMMA` groups (`NO-YIELD` + `REUSE`).
+#[test]
+fn list_scheduler_reduces_stalls_and_preserves_hazards_and_hmma_groups() {
+    use super::schedule::schedule_with_options;
+
+    let mut dec70 = Decoder::new(70);
+    let make_iadd = |dec: &mut Decoder, rd: u32, ra: u32, rb: u32, sb_wait: u32| -> Item {
+        let mut w = assemble::assemble(
+            "iadd3_noimm__RRR_RRR",
+            &[
+                ("Rd", assemble::OpVal::Int(rd)),
+                ("Ra", assemble::OpVal::Int(ra)),
+                ("Rb", assemble::OpVal::Int(rb)),
+                ("Rc", assemble::OpVal::Int(255)),
+            ],
+        )
+        .unwrap();
+        if sb_wait < 6 {
+            w |= 1u128 << (WAIT + sb_wait);
+        }
+        let mut it = Item::new(w, rd as usize, "alu", true);
+        it.first = true;
+        it.d = Some(dec.decode(w).unwrap());
+        it
+    };
+    // Part A: Dependent chain R4->R5->R6 + LDS.U.128 R20 (SB0) -> WAIT(SB0) R24=R20+R2 + independent R10..R13.
+    let lds_w = assemble::assemble(
+        "lds__sImmOffset",
+        &[
+            ("sz", assemble::OpVal::Str("U.128")),
+            ("Rd", assemble::OpVal::Int(20)),
+            ("Ra", assemble::OpVal::Int(2)),
+            ("dst_wr_sb", assemble::OpVal::Int(0)),
+        ],
+    )
+    .unwrap();
+    let lds_d = dec70.decode(lds_w).unwrap();
+
+    let exit_w = 0x000fea0003800000_000000000000794du128;
+    let exit_d = dec70.decode(exit_w).unwrap();
+
+    let build_block = |dec: &mut Decoder| -> Vec<Item> {
+        let mut lds_item = Item::new(lds_w, 100, "lds", true);
+        lds_item.first = true;
+        lds_item.d = Some(lds_d.clone());
+        let mut exit_item = Item::new(exit_w, 200, "exit", false);
+        exit_item.first = true;
+        exit_item.d = Some(exit_d.clone());
+        vec![
+            // Anchor instruction (a == 0 is pinned by scheduler)
+            make_iadd(dec, 1, 2, 3, 7),
+            // Dependent chain that suffers 4c RAW stalls if kept back-to-back:
+            make_iadd(dec, 4, 2, 3, 7),
+            make_iadd(dec, 5, 4, 2, 7),
+            make_iadd(dec, 6, 5, 3, 7),
+            // Scoreboarded LDS -> WAIT(SB0) consumer:
+            lds_item,
+            make_iadd(dec, 24, 20, 2, 0),
+            // Independent ALU ops that the list scheduler can hoist into the RAW/LDS shadows:
+            make_iadd(dec, 10, 2, 3, 7),
+            make_iadd(dec, 11, 2, 3, 7),
+            make_iadd(dec, 12, 2, 3, 7),
+            make_iadd(dec, 13, 2, 3, 7),
+            exit_item,
+        ]
+    };
+    let mut items_off = build_block(&mut dec70);
+    let mut items_on = build_block(&mut dec70);
+    let empty_relocs = HashSet::new();
+    schedule_with_options(&mut items_off, &[], &[], false, &empty_relocs).unwrap();
+    schedule_with_options(&mut items_on, &[], &[], true, &empty_relocs).unwrap();
+
+    let total_off: u32 = items_off.iter().map(|it| stall_of(it.word)).sum();
+    let total_on: u32 = items_on.iter().map(|it| stall_of(it.word)).sum();
+    assert!(
+        total_on < total_off,
+        "list scheduler should strictly reduce stalls ({total_on} vs {total_off})"
+    );
+    // Verify RAW chain R4 -> R5 -> R6 and LDS(SB0) -> R24(WAIT SB0) ordering are preserved!
+    let pos_of = |items: &[Item], rd: u32| -> usize {
+        items
+            .iter()
+            .position(|it| it.d.as_ref().is_some_and(|d| d.op(OP_RD) == Some(rd)))
+            .unwrap()
+    };
+    assert!(pos_of(&items_on, 4) < pos_of(&items_on, 5));
+    assert!(pos_of(&items_on, 5) < pos_of(&items_on, 6));
+    assert!(pos_of(&items_on, 20) < pos_of(&items_on, 24));
+    assert_ne!(
+        (items_on[pos_of(&items_on, 24)].word >> WAIT) & 1,
+        0,
+        "WAIT(SB0) must stay on consumer of LDS R20"
+    );
+
+    // Part B: 2-step (.F16) and 4-step (.F32) HMMA supernodes stay contiguous with NO-YIELD + stall=2.
+    let hmma_pair: [u128; 7] = [
+        0x000fe40000000f00_00000a0000017a02,
+        0x000fc20000000200_000000000004783b,
+        0x000fc20000004200_000000000108783b,
+        // HMMA.1688.F32 (4-step group)
+        0x000fc200000010ff_00000008040c723c,
+        // HMMA.1688.F16 (2-step group: dstfmt bit 76 == 0, Rc = R16)
+        0x000fc20000000010_000000090410723c,
+        // Independent ALU ops in the same block
+        0x000fe20007ffe0ff_0000000302187210,
+        0x000fea0003800000_000000000000794d,
+    ];
+    let tr_no_ls = translate_sm75_snippet(&hmma_pair, 28, Vec::new(), false, false);
+    let tr_ls = translate_sm75_snippet(&hmma_pair, 28, Vec::new(), false, true);
+    let stalls_no_ls: u32 = tr_no_ls.items.iter().map(|it| stall_of(it.word)).sum();
+    let stalls_ls: u32 = tr_ls.items.iter().map(|it| stall_of(it.word)).sum();
+    assert!(
+        stalls_ls <= stalls_no_ls,
+        "list scheduler must never regress stalls on HMMA block ({stalls_ls} vs {stalls_no_ls})"
+    );
+    // Every HMMA run must stay grouped in atomic 2-step (.F16) or 4-step (.F32) units (even if
+    // two 4-step halves sit back-to-back as len=8), preserving NO-YIELD + stall=2 on inner steps!
+    let mut k = 0usize;
+    let mut f32_steps = 0usize;
+    let mut f16_steps = 0usize;
+    while k < tr_ls.items.len() {
+        if tr_ls.items[k].d.as_ref().is_some_and(|d| d.kind == Kind::HMMA) {
+            let start = k;
+            let origin = tr_ls.items[k].origin;
+            while k < tr_ls.items.len()
+                && tr_ls.items[k].d.as_ref().is_some_and(|d| d.kind == Kind::HMMA)
+                && tr_ls.items[k].origin == origin
+            {
+                k += 1;
+            }
+            let len = k - start;
+            let step_unit = if origin == 3 { 4 } else { 2 };
+            assert_eq!(len % step_unit, 0, "HMMA supernode split to length {len} (unit {step_unit})");
+            for chunk in (start..k).step_by(step_unit) {
+                for step in chunk..chunk + step_unit - 1 {
+                    let usched = ((tr_ls.items[step].word >> USCHED) & 31) as u32;
+                    assert_ne!(usched & 16, 0, "HMMA inner step must preserve NO-YIELD (usched={usched})");
+                    assert!((usched & 15) >= 2, "HMMA inner step stall must be >= 2 (usched={usched})");
+                }
+            }
+            if step_unit == 4 {
+                f32_steps += len;
+            } else {
+                f16_steps += len;
+            }
+        } else {
+            k += 1;
+        }
+    }
+    assert_eq!(f32_steps, 8, "unpaired HMMA.1688.F32 emits 8 HMMA.884 steps");
+    assert_eq!(f16_steps, 4, "unpaired HMMA.1688.F16 emits 4 HMMA.884 steps");
+}
+
+/// Regression tests for the hazard fixes in `list_schedule_blocks` / `schedule_with_options`:
+/// 1. MIO FIFO ordering (`STS -> SHFL(WR=SEQUENCE) -> WAIT(SEQUENCE) -> IADD3` overwriting STS src)
+///    must never let `SHFL` overtake `STS` or let the writer hoist before `WAIT(SEQUENCE)`.
+/// 2. Loop headers that are both fall-through targets (`goes_on == true`) and branch targets must
+///    keep their cross-block live-in entry cycle floor (`min_entry_t`), and fast writers (`FXU`)
+///    overwriting an unwaited late reader's operand (`LDS`/`STS`) in a reordered subregion must
+///    keep >= 9 cycles WAR spacing.
+/// 3. Unmodified native subregions (`!item.changed`) are left completely untouched (preserving
+///    native `REUSE` and RF-bank schedules).
+#[test]
+fn list_scheduler_preserves_mio_fifo_loop_header_entry_floor_war_and_native_reuse() {
+    use super::schedule::schedule_with_options;
+
+    let mut dec70 = Decoder::new(70);
+    let make_iadd = |dec: &mut Decoder, rd: u32, ra: u32, rb: u32, sb_wait: u32, origin: usize, changed: bool| -> Item {
+        let mut w = assemble::assemble(
+            "iadd3_noimm__RRR_RRR",
+            &[
+                ("Rd", assemble::OpVal::Int(rd)),
+                ("Ra", assemble::OpVal::Int(ra)),
+                ("Rb", assemble::OpVal::Int(rb)),
+                ("Rc", assemble::OpVal::Int(255)),
+            ],
+        )
+        .unwrap();
+        if sb_wait < 6 {
+            w |= 1u128 << (WAIT + sb_wait);
+        }
+        let mut it = Item::new(w, origin, "alu", changed);
+        it.first = true;
+        it.d = Some(dec.decode(w).unwrap());
+        it
+    };
+    let exit_w = 0x000fea0003800000_000000000000794du128;
+    let exit_d = dec70.decode(exit_w).unwrap();
+    let make_exit = |origin: usize| -> Item {
+        let mut it = Item::new(exit_w, origin, "exit", false);
+        it.first = true;
+        it.d = Some(exit_d.clone());
+        it
+    };
+    let empty_relocs = HashSet::new();
+
+    // Case 1: STS [R2], R10 (no READ_BARRIER) -> SHFL.IDX R12, R3, R4 (WR=SEQUENCE) ->
+    //         IADD3 R14, R5, R6 (WAIT=SEQUENCE) -> IADD3 R10, R5, R6 (overwrites STS src R10!)
+    //         plus independent ALU ops R16..R19 to trigger list scheduling.
+    let sts_w = assemble::assemble(
+        "sts__sImmOffset",
+        &[
+            ("sz", assemble::OpVal::Str("U.32")),
+            ("Ra", assemble::OpVal::Int(2)),
+            ("Rb", assemble::OpVal::Int(10)),
+        ],
+    )
+    .unwrap();
+    let mut sts_it = Item::new(sts_w, 1, "sts", false);
+    sts_it.first = true;
+    sts_it.d = Some(dec70.decode(sts_w).unwrap());
+
+    let shfl_w = assemble::assemble(
+        "shfl__RRI",
+        &[
+            ("shflmd", assemble::OpVal::Int(0)),
+            ("Pu", assemble::OpVal::Int(7)),
+            ("Rd", assemble::OpVal::Int(12)),
+            ("Ra", assemble::OpVal::Int(3)),
+            ("Rb", assemble::OpVal::Int(4)),
+            ("Sc", assemble::OpVal::Int(31)),
+            ("dst_wr_sb", assemble::OpVal::Int(SEQUENCE)),
+        ],
+    )
+    .unwrap();
+    let mut shfl_it = Item::new(shfl_w, 2, "shfl", true);
+    shfl_it.first = true;
+    shfl_it.d = Some(dec70.decode(shfl_w).unwrap());
+
+    let mut items1 = vec![
+        make_iadd(&mut dec70, 1, 2, 3, 7, 0, true),
+        sts_it,
+        shfl_it,
+        make_iadd(&mut dec70, 14, 5, 6, SEQUENCE, 3, true),
+        make_iadd(&mut dec70, 10, 5, 6, 7, 4, true),
+        make_iadd(&mut dec70, 16, 5, 6, 7, 5, true),
+        make_iadd(&mut dec70, 17, 16, 5, 7, 6, true),
+        make_iadd(&mut dec70, 18, 5, 6, 7, 7, true),
+        make_iadd(&mut dec70, 19, 5, 6, 7, 8, true),
+        make_exit(9),
+    ];
+    schedule_with_options(&mut items1, &[], &[], true, &empty_relocs).unwrap();
+    let pos_sts = items1.iter().position(|it| it.origin == 1).unwrap();
+    let pos_shfl = items1.iter().position(|it| it.origin == 2).unwrap();
+    let pos_wait = items1.iter().position(|it| it.origin == 3).unwrap();
+    let pos_clobber = items1.iter().position(|it| it.origin == 4).unwrap();
+    assert!(pos_sts < pos_shfl, "SHFL must never overtake STS in MIO FIFO ({pos_sts} vs {pos_shfl})");
+    assert!(pos_shfl < pos_wait, "WAIT(SEQUENCE) must stay after SHFL ({pos_shfl} vs {pos_wait})");
+    assert!(pos_wait < pos_clobber, "writer of STS source R10 must stay after WAIT(SEQUENCE) ({pos_wait} vs {pos_clobber})");
+    // Also verify WAR cycle spacing from STS to writer of R10 is >= 9 cycles.
+    let war_cycles: u32 = items1[pos_sts..pos_clobber].iter().map(|it| stall_of(it.word)).sum();
+    assert!(war_cycles >= 9, "fast writer overwriting unwaited STS source must wait >= 9c (got {war_cycles})");
+
+    // Case 2: Loop header at origin 1 (target = 0x10) with fall-through predecessor (`goes_on == true`):
+    //         origin 1 has stall=7 before origin 2 reads live-in R20; list scheduler must preserve
+    //         at least 7 cycles from block entry before origin 2 executes!
+    let mut header_first = make_iadd(&mut dec70, 2, 3, 4, 7, 1, true);
+    header_first.word = with_stall(header_first.word, 7, false);
+    let mut items2 = vec![
+        make_iadd(&mut dec70, 1, 3, 4, 7, 0, false),
+        // Loop header (target 0x10):
+        header_first,
+        make_iadd(&mut dec70, 6, 20, 3, 7, 2, true),
+        make_iadd(&mut dec70, 7, 6, 3, 7, 3, true),
+        make_iadd(&mut dec70, 8, 7, 3, 7, 4, true),
+        make_iadd(&mut dec70, 9, 3, 4, 7, 5, true),
+        make_iadd(&mut dec70, 10, 3, 4, 7, 6, true),
+        make_exit(7),
+    ];
+    schedule_with_options(&mut items2, &[16], &[], true, &empty_relocs).unwrap();
+    let hdr_start = items2.iter().position(|it| it.origin == 1).unwrap();
+    let livein_reader = items2.iter().position(|it| it.origin == 2).unwrap();
+    let cycles_to_reader: u32 = items2[hdr_start..livein_reader].iter().map(|it| stall_of(it.word)).sum();
+    assert!(
+        cycles_to_reader >= 7,
+        "loop-header live-in reader must keep >= 7c from block entry (got {cycles_to_reader})"
+    );
+
+    // Case 3: Purely unmodified native subregion (`changed == false`) with REUSE bits set must not be touched.
+    let mut n1 = make_iadd(&mut dec70, 4, 2, 3, 7, 1, false);
+    n1.word = with_no_yield(n1.word, 4, REUSE_A);
+    let mut n2 = make_iadd(&mut dec70, 5, 4, 2, 7, 2, false);
+    n2.word = with_no_yield(n2.word, 4, REUSE_A);
+    let mut n3 = make_iadd(&mut dec70, 6, 5, 3, 7, 3, false);
+    n3.word = with_no_yield(n3.word, 1, 0);
+    let mut n4 = make_iadd(&mut dec70, 10, 2, 3, 7, 4, false);
+    n4.word = with_no_yield(n4.word, 1, 0);
+    let mut items3 = vec![
+        make_iadd(&mut dec70, 1, 2, 3, 7, 0, false),
+        n1,
+        n2,
+        n3,
+        n4,
+        make_exit(5),
+    ];
+    let orig_words: Vec<u128> = items3.iter().map(|it| it.word).collect();
+    schedule_with_options(&mut items3, &[], &[], true, &empty_relocs).unwrap();
+    let after_words: Vec<u128> = items3.iter().map(|it| it.word).collect();
+    assert_eq!(after_words, orig_words, "unmodified native subregion must keep exact order and REUSE marks");
 }

@@ -84,7 +84,8 @@ fn an_fp16_product_becomes_two_volta_products() {
     assert_eq!(products[0][1], "{%a0, %a1}");
     assert_eq!(products[0][3], "{%c0, %c1, %c2, %c3, %c0, %c1, %c2, %c3}");
     assert_eq!(products[1][3], products[0][0]);
-    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 3);
+    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 2);
+    assert_eq!(count(&lowered, "prmt.b32"), 2);
     assert_eq!(count(&lowered, "shfl.sync."), 5);
     // Even threads take the registers 0..3 of the result, odd ones 4..7.
     let result: Vec<&str> = products[1][0].trim_matches(['{', '}']).split(", ").collect();
@@ -111,7 +112,7 @@ fn operands_used_again_are_gathered_once() {
     let lowered = lower(&text);
     assert_eq!(count(&lowered, VOLTA_F32), 6);
     assert_eq!(count(&lowered, GATHER), 1);
-    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 1 + 2 + 2);
+    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 2 + 2);
     // A statement that writes the B register between two uses.
     let text = format!(
         "{{\n{}\tmov.u32 %b, %other;\n{}}}",
@@ -120,14 +121,14 @@ fn operands_used_again_are_gathered_once() {
     );
     let lowered = lower(&text);
     assert_eq!(count(&lowered, GATHER), 2);
-    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 2 + 2);
+    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 2);
     // One that only reads it.
     let lowered = lower(&text.replace("mov.u32 %b, %other;", "mov.u32 %other, %b;"));
     assert_eq!(count(&lowered, GATHER), 1);
     // A label: the second instruction can be reached from elsewhere.
     let lowered = lower(&text.replace("mov.u32 %b, %other;", "$L__BB0_2:"));
     assert_eq!(count(&lowered, GATHER), 2);
-    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 4 + 2);
+    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 4);
     // A register written as part of a vector, as a second result, by a call.
     for write in [
         "ld.global.v2.u32 {%other, %b}, [%rd1];",
@@ -188,7 +189,8 @@ fn long_blocks_are_ended_by_branches_never_taken() {
     assert!(lowered.contains("\n\tbra $vf_body;\n$vf_never:\n\ttrap;\n$vf_body:\n"));
     assert!(lowered.contains(".reg .pred %vf_n;"));
     // What was derived before a branch is still used after it: the A registers are swapped once.
-    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 2 + 20);
+    assert_eq!(count(&lowered, "shf.l.wrap.b32"), 2);
+    assert_eq!(count(&lowered, "prmt.b32"), 2 * 20);
     assert_eq!(undeclared(&lowered), Vec::<String>::new());
     // A chain of 20 on the same accumulator: each product uses 4 shuffles (the chain form),
     // plus the extraction at the end.
@@ -287,7 +289,7 @@ fn ldmatrix_becomes_a_shuffle_of_the_row_address_and_a_load() {
 fn movmatrix_becomes_two_shuffles() {
     let lowered = lower("{\n\tmovmatrix.sync.aligned.m8n8.trans.b16 %r1, %r2;\n}");
     assert_eq!(count(&lowered, "shfl.sync.idx.b32"), 2);
-    assert!(lowered.contains("shf.r.wrap.b32 %r1, "));
+    assert!(lowered.contains("prmt.b32 %r1, ") && lowered.contains(", %vf_vm;"), "{lowered}");
     assert_eq!(undeclared(&lowered), Vec::<String>::new());
 }
 
@@ -336,16 +338,12 @@ fn refuses_the_instructions_of_later_targets_it_has_no_sequence_for() {
             "ld.shared::cluster.L2::cache_hint.u32: no Volta sequence for this form",
         ),
         (
-            "mbarrier.arrive_drop.shared::cta.b64 %rd0, [%r1];",
-            "mbarrier.arrive_drop.shared::cta.b64: no Volta sequence for this form",
-        ),
-        (
             "fence.proxy.async.shared::cta;",
             "fence.proxy.async.shared::cta: no Volta sequence for this form",
         ),
         (
-            "{ .reg .u32 r4;cvt.pack.sat.s8.s32.b32 r4, %r1, %r2, 0;}",
-            "cvt.pack.sat.s8.s32.b32: no Volta sequence for this form",
+            "{ .reg .u32 r4;cvt.pack.sat.s4.s32.b32 r4, %r1, %r2, 0;}",
+            "cvt.pack.sat.s4.s32.b32: no Volta sequence for this form",
         ),
         (
             "wmma.load.a.sync.aligned.row.m16n16k16.shared.s8 {%r1, %r2}, [%r3], %r4;",
@@ -353,20 +351,12 @@ fn refuses_the_instructions_of_later_targets_it_has_no_sequence_for() {
         ),
         // The types of later targets in forms the layer has no sequence for.
         (
-            "{cvt.rz.satfinite.e4m3x2.f32 %rs1, %f1, %f2;}",
-            "cvt.rz.satfinite.e4m3x2.f32: no Volta sequence for this form",
-        ),
-        (
             "{cvt.rn.satfinite.ue8m0x2.f32 %rs1, %f1, %f2;}",
             "cvt.rn.satfinite.ue8m0x2.f32: no Volta sequence for this form",
         ),
         (
             "add.rn.e5m2x4.e4m3x4.satfinite %r1, %r2, %r3;",
             "add.rn.e5m2x4.e4m3x4.satfinite: no Volta sequence for this form",
-        ),
-        (
-            "cvt.rna.tf32.f32 %r1, %f1;",
-            "cvt.rna.tf32.f32: no Volta sequence for this form",
         ),
         (
             "mma.sync.aligned.m16n8k16.row.col.f16.e4m3.e4m3.f16 {%r1, %r2}, {%r1, %r2}, {%r3}, {%r1, %r2};",
@@ -427,7 +417,7 @@ fn refuses_what_it_has_no_sequence_for() {
             "address register not recognised",
         ),
         (
-            "ldmatrix.sync.aligned.m16n16.x1.trans.b8 {%r1, %r2}, [%rd1];".to_string(),
+            "ldmatrix.sync.aligned.m16n16.x1.trans.b8x16.b4x16_p64 {%r1, %r2}, [%rd1];".to_string(),
             "no Volta sequence",
         ),
         ("movmatrix.sync.aligned.m8n8.trans.b16 %r1, 5;".to_string(), "operands"),
@@ -1179,7 +1169,7 @@ fn an_asynchronous_copy_is_made_where_it_starts() {
     let lowered = lower(text);
     assert_eq!(count(&lowered, "cp.async"), 0);
     assert!(lowered.contains(
-        "\tld.global.v4.u32 {%vf_r0, %vf_r1, %vf_r2, %vf_r3}, [%rd1+32];\n\
+        "\tld.global.cg.v4.u32 {%vf_r0, %vf_r1, %vf_r2, %vf_r3}, [%rd1+32];\n\
              \tst.shared.v4.u32 [%r1+0], {%vf_r0, %vf_r1, %vf_r2, %vf_r3};\n"
     ));
     assert!(
@@ -1191,7 +1181,7 @@ fn an_asynchronous_copy_is_made_where_it_starts() {
     assert!(lowered.contains("\tmov.b32 %vf_r6, 0;\n\tst.shared.u32 [%r1+24], %vf_r6;\n"));
     assert_eq!(count(&lowered, "[%rd1+8]"), 0);
     // A predicate says whether the source is ignored.
-    assert!(lowered.contains("\t@!%p1 ld.global.v4.u32 {%vf_r7, %vf_r8, %vf_r9, %vf_r10}, [%rd1+48];\n"));
+    assert!(lowered.contains("\t@!%p1 ld.global.cg.v4.u32 {%vf_r7, %vf_r8, %vf_r9, %vf_r10}, [%rd1+48];\n"));
     assert_eq!(count(&lowered, "$vf_c"), 0);
     assert_eq!(undeclared(&lowered), Vec::<String>::new());
 
@@ -1199,8 +1189,8 @@ fn an_asynchronous_copy_is_made_where_it_starts() {
     let partial = "{\n\t.reg .b32 %r<4>;\n\t.reg .b64 %rd<2>;\n\
             \tcp.async.cg.shared.global [%r1], [%rd1], 16, %r2;\n\tret;\n}";
     let lowered = lower(partial);
-    assert!(lowered.contains("\tsetp.eq.u32 %vf_n, %r2, 16;\n\t@%vf_n ld.global.v4.u32 {"));
-    assert_eq!(count(&lowered, "@%vf_n ld.global.u8 "), 15);
+    assert!(lowered.contains("\tsetp.eq.u32 %vf_n, %r2, 16;\n\t@%vf_n ld.global.cg.v4.u32 {"));
+    assert_eq!(count(&lowered, "@%vf_n ld.global.cg.u8 "), 15);
     assert_eq!(count(&lowered, "@%vf_n st.shared.u8 [%r1+"), 15);
     assert!(lowered.contains("\t@!%vf_n bra $vf_c0;\n"));
     assert!(lowered.contains("\n$vf_c0:\n\tret;"));
@@ -1230,7 +1220,7 @@ fn an_asynchronous_copy_is_made_where_it_starts() {
     let guarded = lower(
         "{\n\t.reg .b32 %r<4>;\n\t{\n\t.reg .pred p;\n\tsetp.ne.b32 p, %r2, 0;\n\t@p cp.async.cg.shared.global.L2::128B [%r1], [%rd1+32], 16;\n\t}\n\tret;\n}",
     );
-    assert!(guarded.contains("\t@p ld.global.v4.u32 {%vf_r0, %vf_r1, %vf_r2, %vf_r3}, [%rd1+32];"));
+    assert!(guarded.contains("\t@p ld.global.cg.v4.u32 {%vf_r0, %vf_r1, %vf_r2, %vf_r3}, [%rd1+32];"));
     assert!(guarded.contains("\t@p st.shared.v4.u32 [%r1+0], {%vf_r0, %vf_r1, %vf_r2, %vf_r3};"));
     assert_eq!(count(&guarded, "cp.async"), 0);
     // A copy of a part of its source that ends its block: its last label has an instruction to
@@ -1274,7 +1264,7 @@ fn an_amount_chosen_between_nothing_and_all_takes_no_byte_loop() {
     let lowered = lower(&function("", chosen, copy));
     assert!(
         lowered.contains(
-            "\tsetp.eq.u32 %vf_n, %r2, 16;\n\t@%vf_n ld.global.v4.u32 {%vf_r0, %vf_r1, %vf_r2, %vf_r3}, [%rd1+0];\n\
+            "\tsetp.eq.u32 %vf_n, %r2, 16;\n\t@%vf_n ld.global.cg.v4.u32 {%vf_r0, %vf_r1, %vf_r2, %vf_r3}, [%rd1+0];\n\
              \tst.shared.v4.u32 [%r1+0], {%vf_r0, %vf_r1, %vf_r2, %vf_r3};\n"
         ),
         "{lowered}"
@@ -1286,22 +1276,23 @@ fn an_amount_chosen_between_nothing_and_all_takes_no_byte_loop() {
     assert!(lowered.contains(".reg .pred %vf_n;"));
     assert_eq!(undeclared(&lowered), Vec::<String>::new());
     // The other order, other spellings of the two numbers, and an 8-byte copy.
-    for (choice, statement) in [
-        ("\tselp.u32 %r2, 0, 16, %p1;\n", copy),
-        ("\tselp.s32 %r2, 0x10, 00, %p1;\n", copy),
+    for (choice, statement, expected_ld) in [
+        ("\tselp.u32 %r2, 0, 16, %p1;\n", copy, "@%vf_n ld.global.cg.v4"),
+        ("\tselp.s32 %r2, 0x10, 00, %p1;\n", copy, "@%vf_n ld.global.cg.v4"),
         (
             "\tselp.b32 %r2, 8, 0, %p1;\n",
             "cp.async.ca.shared.global [%r1], [%rd1], 8, %r2;",
+            "@%vf_n ld.global.v2",
         ),
     ] {
         let lowered = lower(&function("", choice, statement));
         assert_eq!(count(&lowered, ".u8 "), 0, "{choice}: {lowered}");
-        assert_eq!(count(&lowered, "@%vf_n ld.global.v"), 1, "{choice}: {lowered}");
+        assert_eq!(count(&lowered, expected_ld), 1, "{choice}: {lowered}");
     }
     // Under a predicate: the load under both, the store under the predicate, the zeros always.
     let guarded = lower(&function("", chosen, &format!("@!%p2 {copy}")));
     assert!(
-        guarded.contains("\tmov.pred %vf_n, 0;\n\t@!%p2 setp.eq.u32 %vf_n, %r2, 16;\n\t@%vf_n ld.global.v4.u32 {"),
+        guarded.contains("\tmov.pred %vf_n, 0;\n\t@!%p2 setp.eq.u32 %vf_n, %r2, 16;\n\t@%vf_n ld.global.cg.v4.u32 {"),
         "{guarded}"
     );
     assert!(guarded.contains("\t@!%p2 st.shared.v4.u32 [%r1+0], {"), "{guarded}");
@@ -1324,7 +1315,7 @@ fn an_amount_chosen_between_nothing_and_all_takes_no_byte_loop() {
         ),
     ] {
         let lowered = lower(&function(declared, before, copy));
-        assert_eq!(count(&lowered, "@%vf_n ld.global.u8 "), 15, "{why}: {lowered}");
+        assert_eq!(count(&lowered, "@%vf_n ld.global.cg.u8 "), 15, "{why}: {lowered}");
         assert!(lowered.contains("@!%vf_n bra $vf_c0;"), "{why}: {lowered}");
     }
 }
@@ -1336,13 +1327,12 @@ fn packed_conversions_and_nan_bounds_use_what_volta_has() {
     let lowered = lower(text);
     // The first input in the upper half.
     assert!(lowered.contains(
-        "\tcvt.rn.f16.f32 %vf_x0, %f1;\n\tcvt.rn.f16.f32 %vf_x1, %f2;\n\tcvt.u32.u16 %vf_r0, %vf_x0;\n\
-             \tcvt.u32.u16 %vf_r1, %vf_x1;\n\tshl.b32 %vf_r0, %vf_r0, 16;\n\tor.b32 %r1, %vf_r0, %vf_r1;\n"
+        "\tcvt.rn.f16.f32 %vf_x0, %f1;\n\tcvt.rn.f16.f32 %vf_x1, %f2;\n\tmov.b32 %r1, {%vf_x1, %vf_x0};\n"
     ));
     assert!(lowered.contains(
-        "\tmax.f32 %vf_r2, %f1, %f2;\n\tsetp.nan.f32 %vf_n, %f1, %f2;\n\tselp.f32 %f3, 0f7FFFFFFF, %vf_r2, %vf_n;\n"
+        "\tmax.f32 %vf_r0, %f1, %f2;\n\tsetp.nan.f32 %vf_n, %f1, %f2;\n\tselp.f32 %f3, 0f7FFFFFFF, %vf_r0, %vf_n;\n"
     ));
-    assert!(lowered.contains("\tmin.ftz.f32 %vf_r3, %f3, 0f3F800000;\n"));
+    assert!(lowered.contains("\tmin.ftz.f32 %vf_r1, %f3, 0f3F800000;\n"));
     assert!(lowered.contains(".reg .b16 %vf_x<2>;"));
     assert_eq!(count(&lowered, ".NaN."), 0);
     assert_eq!(undeclared(&lowered), Vec::<String>::new());
@@ -1351,7 +1341,6 @@ fn packed_conversions_and_nan_bounds_use_what_volta_has() {
         "cvt.rn.relu.f16x2.f32 %r1, %f1, %f2;",
         "cvt.rn.satfinite.bf16.f32 %r1, %f1;",
         "add.rp.bf16 %r1, %r1, %r0;",
-        "redux.sync.add.s32 %r1, %r0, %r1;",
         "max.NaN.abs.f32 %f3, %f1, %f2, %f0;",
         // Not instructions of the PTX ISA: a sum of floats (ptxas refuses it), and operations on
         // types that they do not take.
@@ -1387,16 +1376,17 @@ fn instructions_of_later_targets_get_their_plain_equivalents() {
     // Nearest even on the lower half, a NaN kept a NaN, the guard on what the program reads.
     assert!(lowered.contains(
             "\tmov.b32 %vf_r1, %f1;\n\tshr.u32 %vf_r2, %vf_r1, 16;\n\tand.b32 %vf_r2, %vf_r2, 1;\n\
-             \tadd.u32 %vf_r2, %vf_r2, 32767;\n\tadd.u32 %vf_r1, %vf_r1, %vf_r2;\n\tshr.u32 %vf_r1, %vf_r1, 16;\n\
-             \tsetp.nan.f32 %vf_n, %f1, %f1;\n\tselp.b32 %vf_r1, 32767, %vf_r1, %vf_n;\n\t@%p1 cvt.u16.u32 %h0, %vf_r1;\n"
+             \tadd.u32 %vf_r2, %vf_r2, 32767;\n\tadd.u32 %vf_r1, %vf_r1, %vf_r2;\n\
+             \tsetp.nan.f32 %vf_n, %f1, %f1;\n\tselp.b32 %vf_r1, 0x7fff0000, %vf_r1, %vf_n;\n\
+             \tshr.u32 %vf_r1, %vf_r1, 16;\n\t@%p1 cvt.u16.u32 %h0, %vf_r1;\n"
         ));
     // Truncation adds nothing; the first input goes to the upper half.
     assert_eq!(count(&lowered, "add.u32 "), 2);
-    assert!(lowered.contains("\tshl.b32 %vf_r3, %vf_r3, 16;\n\tor.b32 %r4, %vf_r3, %vf_r5;\n"));
-    assert!(lowered.contains("\tcvt.u32.u16 %vf_r7, %h1;\n\tshl.b32 %vf_r7, %vf_r7, 16;\n\tmov.b32 %f0, %vf_r7;\n"));
+    assert!(lowered.contains("\tprmt.b32 %r4, %vf_r4, %vf_r3, 0x7632;\n"));
+    assert!(lowered.contains("\tcvt.u32.u16 %vf_r5, %h1;\n\tshl.b32 %vf_r5, %vf_r5, 16;\n\tmov.b32 %f0, %vf_r5;\n"));
     // Five exchanges reach every lane.
     assert_eq!(count(&lowered, "shfl.sync.bfly.b32"), 5);
-    assert_eq!(count(&lowered, "max.s32 %vf_r8, %vf_r8, "), 6);
+    assert_eq!(count(&lowered, "max.s32 %vf_r6, %vf_r6, "), 6);
     assert!(lowered.contains(
         "\tld.global.v4.b32 {%r1, %r2, %r3, %r4}, [%rd1+32];\n\tld.global.v4.b32 {%r5, %r6, %r7, %r8}, [%rd1+48];\n"
     ));
@@ -1437,10 +1427,9 @@ fn instructions_of_later_targets_get_their_plain_equivalents() {
                     $L__tmp2:\n\tredux.sync.min.u32 %r2, %r3, %r1;\n$L__BB0_2:\n\tadd.s32 %r1, %r1, 1;\n\t\
                     setp.lt.s32 %p1, %r1, 9;\n\t@%p1 bra $L__BB0_2;\n$L__BB0_4:\n\tret;\n}";
     assert_eq!(count(&lower(reaching), "shfl.sync.bfly.b32"), 10, "{reaching}");
-    // Not when the register can hold something else where the instruction reads it: another
-    // statement writes it and a label that a branch names lies between (before or after the
-    // instruction in the text, or a label of a list of branch targets), the `mov` is guarded, an
-    // inner scope declares a register of that name, or the register is written between.
+    // When the register may hold a non-all-ones mask, it still lowers cleanly using the dynamic
+    // mask register (`vote.sync.ballot.b32 ..., 1, %r1;` and non-uniform `bra`) rather than
+    // assuming `-1` and `bra.uni`.
     for unknown in [
         "{\n\t.reg .b32 %r<4>;\n\t.reg .pred %p1;\n\tmov.b32 %r1, -1;\n$L1:\n\tredux.sync.add.s32 %r2, %r3, %r1;\n\tadd.s32 %r1, %r1, 1;\n\t@%p1 bra $L1;\n\tret;\n}",
         "{\n\t.reg .b32 %r<4>;\n\t.reg .pred %p1;\n\tmov.b32 %r1, -1;\n\t@%p1 bra $L1;\n\tmov.b32 %r1, 5;\n$L1:\n\tredux.sync.add.s32 %r2, %r3, %r1;\n\tret;\n}",
@@ -1452,10 +1441,12 @@ fn instructions_of_later_targets_get_their_plain_equivalents() {
         // (The outer register holds 15; the one set to -1 is the inner scope's, of a family declared again there.)
         "{\n\t.reg .b32 %r<4>;\n\tmov.b32 %r1, 15;\n\t{\n\t.reg .b32 %r<2>;\n\tmov.b32 %r1, -1;\n\t}\n\tredux.sync.add.s32 %r2, %r3, %r1;\n\tret;\n}",
     ] {
+        let out = lower(unknown);
         assert!(
-            refusal(unknown).ends_with("no Volta sequence for this form"),
-            "{unknown}"
+            out.contains("vote.sync.ballot.b32 %vf_r1, 1, %r1;"),
+            "{unknown}\n---\n{out}"
         );
+        assert!(!out.contains("bra.uni"), "{unknown}\n---\n{out}");
     }
     // A group instruction that ends its block leaves something for a label to stand on.
     let last = lower("{\n\t.reg .b32 %r<2>;\n$L1:\n\tcp.async.wait_all;\n}");
@@ -1600,7 +1591,7 @@ fn fp8_values_become_halves_where_they_are() {
     assert_eq!(count(&e4m3, "mul.rn.f16x2 "), 1);
     assert_eq!(count(&e4m3, ", 0x5c005c00;"), 1);
     assert_eq!(count(&e4m3, "cvt.rn.f16.f32 "), 0);
-    assert_eq!(count(&e4m3, "0x00010001"), 1);
+    assert_eq!(count(&e4m3, "0x00800080"), 1);
     // The guard is on the statement that writes the register of the program, and only there.
     assert_eq!(count(&e4m3, "@%p1 "), 1);
     assert!(e4m3.contains("\t@%p1 mov.b32 %r1, %vf_r"));
@@ -1825,11 +1816,12 @@ fn an_fp8_product_is_four_fp16_products_of_the_halves() {
         // Eight of Volta's products, and nothing computed outside the tensor cores.
         assert_eq!(count(&lowered, VOLTA), 8, "{a_type} {b_type}");
         assert_eq!(count(&lowered, "fma."), 0);
-        // The bytes are decoded where they are: six registers, two pairs each; an e4m3 pair by
-        // one multiplication of its two halves, an e5m2 pair by one permutation of bytes.
+        // The bytes are decoded where they are: six registers, two pairs each; every pair uses one
+        // `prmt.b32` (12 total), each e4m3 pair also uses one `mul.rn.f16x2`, plus 2 `prmt.b32` per
+        // B register (4 B pairs = 8 `prmt.b32`) inside `columns()`.
         let multiplied = 2 * (4 * (a_type == "e4m3") as usize + 2 * (b_type == "e4m3") as usize);
         assert_eq!(count(&lowered, "mul.rn.f16x2 "), multiplied, "{a_type} {b_type}");
-        assert_eq!(count(&lowered, "prmt.b32 "), 12 - multiplied, "{a_type} {b_type}");
+        assert_eq!(count(&lowered, "prmt.b32 "), 12 + 8, "{a_type} {b_type}");
         assert_eq!(count(&lowered, "mul.f32 "), 0);
         // The shuffles are those of four FP16 products: five for each B operand.
         assert_eq!(count(&lowered, "shfl."), 4 * 5, "{a_type} {b_type}");
@@ -2160,8 +2152,8 @@ fn bf16_arithmetic_through_f32() {
     // neg.bf16: flip the sign bit.
     let neg = lower(&bf16_fn("neg.bf16 %rs1, %rs2;"));
     assert_eq!(count(&neg, "neg.bf16"), 0);
-    assert_eq!(count(&neg, "xor.b32"), 1);
-    assert!(neg.contains("0x8000"));
+    assert_eq!(count(&neg, "xor.b16"), 1);
+    assert!(neg.contains("xor.b16 %rs1, %rs2, 0x8000;"));
     assert_eq!(undeclared(&neg), Vec::<String>::new());
     // add.bf16: widen, add in f32, round to bf16.
     let add = lower(&bf16_fn("add.bf16 %rs1, %rs2, %rs3;"));
@@ -2545,7 +2537,7 @@ fn xla_bf16_arithmetic_and_three_input_max() {
     assert!(text.contains("@%p cvt.u16.u32 %h0,"));
     assert!(text.contains("and.b16 %h0, %h0, 0x7fff;"));
     assert_eq!(count(&text, "mul.rn.f32 "), 3);
-    assert!(text.contains("@%p or.b32 %r1,"));
+    assert!(text.contains("@%p prmt.b32 %r1,"));
     assert_eq!(count(&text, "max.f32 "), 2);
     assert_eq!(undeclared(&text), Vec::<String>::new());
     assert!(!text.contains(".bf16"));
@@ -2636,7 +2628,7 @@ fn ninfer_packed_bf16_weights() {
                   \t@%p sub.rn.bf16x2 %r0, %r0, %r1;\n\tcvt.rn.f16.bf16 %h2, %h1;\n\tret;\n}";
     let text = lower(source);
     assert_eq!(count(&text, "sub.rn.f32 "), 2);
-    assert!(text.contains("@%p or.b32 %r0,"));
+    assert!(text.contains("@%p prmt.b32 %r0,"));
     assert!(text.contains("cvt.rn.f16.f32 %h2,"));
     assert!(!text.contains(".bf16"));
     assert_eq!(undeclared(&text), Vec::<String>::new());
@@ -3584,7 +3576,6 @@ fn cta_barriers_preserve_guards_and_separate_the_immutable_count_from_progress()
 #[test]
 fn other_barrier_operations_refuse_the_whole_body() {
     for instruction in [
-        "mbarrier.arrive_drop.shared.b64 token, [r]",
         "mbarrier.arrive.expect_tx.shared.b64 token, [r], 16",
         "mbarrier.test_wait.shared.b64 p, [r], token",
         "mbarrier.test_wait.parity.shared::cluster.b64 p, [r], 0",
@@ -4530,4 +4521,3583 @@ fn fp8_m16n8k32_f16_accumulator_lowers_and_keeps_halves() {
         !lowered.contains("trap;"),
         "must not trap:\n{lowered}"
     );
+}
+
+#[test]
+fn cvt_pack_lowers_8bit_and_16bit_forms_and_refuses_others() {
+    let text = "{\n\
+        \t.reg .s32 %a, %b;\n\
+        \t.reg .u32 r4;\n\
+        \t.reg .b32 %c, %d<4>;\n\
+        \t.reg .pred %p;\n\
+        \tcvt.pack.sat.s8.s32.b32 r4, %a, %b, 0;\n\
+        \tcvt.pack.sat.s8.s32.b32 %d0, %a, %b, %c;\n\
+        \tcvt.pack.sat.u8.s32.b32 %d1, %a, %b, 0;\n\
+        \t@%p cvt.pack.sat.u8.s32.b32 %d1, %a, %b, %d1;\n\
+        \tcvt.pack.sat.s16.s32 %d2, %a, %b;\n\
+        \t@!%p cvt.pack.sat.u16.s32 %d3, %a, %b;\n\
+        \tret;\n\
+    }";
+    let (lowered, counts) = body(text, 64, Options::default()).unwrap();
+    assert_eq!(counts.other, 6);
+    assert!(!lowered.contains("cvt.pack."), "{lowered}");
+    assert!(lowered.contains("max.s32 ") && lowered.contains(", -128;"), "{lowered}");
+    assert!(lowered.contains("min.s32 ") && lowered.contains(", 127;"), "{lowered}");
+    assert!(lowered.contains("min.s32 ") && lowered.contains(", 255;"), "{lowered}");
+    assert!(lowered.contains("max.s32 ") && lowered.contains(", -32768;"), "{lowered}");
+    assert!(lowered.contains("min.s32 ") && lowered.contains(", 32767;"), "{lowered}");
+    assert!(lowered.contains("min.s32 ") && lowered.contains(", 65535;"), "{lowered}");
+    // u8 with c == 0 uses the 1-prmt fast path 0x1140.
+    assert!(lowered.contains("prmt.b32 %d1, ") && lowered.contains("0x1140;"), "{lowered}");
+    // Predicated forms keep their guard on the write to destination.
+    assert!(lowered.contains("@%p prmt.b32 %d1, ") && lowered.contains(", %d1, 0x5410;"), "{lowered}");
+    assert!(lowered.contains("@!%p prmt.b32 %d3, ") && lowered.contains("0x5410;"), "{lowered}");
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+
+    // Unsupported cvt.pack forms remain refused.
+    for bad in [
+        "cvt.pack.sat.s4.s32.b32 %d0, %a, %b, %c;",
+        "cvt.pack.sat.u4.s32.b32 %d0, %a, %b, %c;",
+        "cvt.pack.sat.s2.s32.b32 %d0, %a, %b, %c;",
+        "cvt.pack.sat.u2.s32.b32 %d0, %a, %b, %c;",
+        "cvt.pack.s8.s32.b32 %d0, %a, %b, %c;",
+        "cvt.pack.sat.s8.s32.b32 %d0, %a, %b;",
+        "cvt.pack.sat.s16.s32 %d0, %a, %b, %c;",
+    ] {
+        let src = format!("{{\n\t.reg .s32 %a, %b;\n\t.reg .b32 %c, %d0;\n\t{bad}\n\tret;\n}}");
+        assert!(body(&src, 64, Options::default()).is_err(), "{bad}");
+    }
+
+    // Host bit-exact simulation of the lowered max/min/prmt sequences.
+    fn prmt(a: u32, b: u32, sel: u32) -> u32 {
+        let bytes = [
+            (a & 0xff) as u8,
+            ((a >> 8) & 0xff) as u8,
+            ((a >> 16) & 0xff) as u8,
+            ((a >> 24) & 0xff) as u8,
+            (b & 0xff) as u8,
+            ((b >> 8) & 0xff) as u8,
+            ((b >> 16) & 0xff) as u8,
+            ((b >> 24) & 0xff) as u8,
+        ];
+        let mut out = 0u32;
+        for i in 0..4 {
+            let idx = ((sel >> (4 * i)) & 7) as usize;
+            out |= u32::from(bytes[idx]) << (8 * i);
+        }
+        out
+    }
+    let vals = [i32::MIN, -50000, -32769, -32768, -129, -128, -1, 0, 1, 127, 128, 255, 256, 32767, 32768, 65535, 65536, i32::MAX];
+    for &a in &vals {
+        for &b in &vals {
+            for &c in &[0u32, 0x1234_5678, 0xaabb_ccdd, 0xffff_ffff] {
+                // s8
+                let ta = a.clamp(-128, 127) as u32;
+                let tb = b.clamp(-128, 127) as u32;
+                let got_s8 = prmt(prmt(tb, ta, 0x0040), c, 0x5410);
+                let exp_s8 = ((c & 0xffff) << 16) | ((ta & 0xff) << 8) | (tb & 0xff);
+                assert_eq!(got_s8, exp_s8);
+                // u8
+                let ta = a.clamp(0, 255) as u32;
+                let tb = b.clamp(0, 255) as u32;
+                let got_u8 = if c == 0 {
+                    prmt(tb, ta, 0x1140)
+                } else {
+                    prmt(prmt(tb, ta, 0x0040), c, 0x5410)
+                };
+                let exp_u8 = ((c & 0xffff) << 16) | ((ta & 0xff) << 8) | (tb & 0xff);
+                assert_eq!(got_u8, exp_u8);
+            }
+            // s16
+            let ta = a.clamp(-32768, 32767) as u32;
+            let tb = b.clamp(-32768, 32767) as u32;
+            assert_eq!(prmt(tb, ta, 0x5410), ((ta & 0xffff) << 16) | (tb & 0xffff));
+            // u16
+            let ta = a.clamp(0, 65535) as u32;
+            let tb = b.clamp(0, 65535) as u32;
+            assert_eq!(prmt(tb, ta, 0x5410), ((ta & 0xffff) << 16) | (tb & 0xffff));
+        }
+    }
+}
+
+#[test]
+fn fp8_e4m3_decode_matches_reference_bit_for_bit_across_all_256_values() {
+    // Exact IEEE-754 binary16 multiplication by 256.0 (0x5c00) for any binary16 input that is
+    // zero, subnormal, or normal with biased exponent <= 22 (max here is exp=15, 1.875 * 256 = 480).
+    fn f16_mul_256(h: u16) -> u16 {
+        let sign = h & 0x8000;
+        let exp = (h >> 10) & 0x1f;
+        let mant = h & 0x03ff;
+        if exp == 0 && mant == 0 {
+            return sign; // +-0.0 * 256 = +-0.0
+        }
+        if exp == 0 {
+            // Subnormal: value = mant * 2^-24; times 2^8 = mant * 2^-16.
+            // Normalize so the leading 1 sits at bit 10.
+            let lz = (mant as u16).leading_zeros() as i32; // 6..15
+            let shift = lz - 5; // 1..10
+            let norm_mant = (mant << shift) & 0x03ff;
+            // Value = (1 + norm_mant/1024) * 2^(10 - shift - 16) = ... * 2^(-6 - shift)
+            // Biased f16 exponent = 15 + (-6 - shift) = 9 - shift (in -1..=8).
+            // Wait: min nonzero E4M3 subnormal has mant=0x080 (bit 7), so lz=8, shift=3 -> exp=6!
+            let biased_exp = (9 - shift) as u16;
+            debug_assert!(biased_exp >= 1 && biased_exp <= 30);
+            return sign | (biased_exp << 10) | norm_mant;
+        }
+        debug_assert!(exp + 8 <= 30);
+        sign | ((exp + 8) << 10) | mant
+    }
+
+    // Reference E4M3 -> f16 bit pattern (exact IEEE value; 0x7f -> 0x7f80, 0xff -> 0xff80).
+    fn ref_e4m3_to_f16(byte: u8) -> u16 {
+        let sign = ((byte & 0x80) as u16) << 8;
+        let exp = (byte >> 3) & 0x0f;
+        let mant = byte & 0x07;
+        if exp == 0 && mant == 0 {
+            return sign;
+        }
+        if exp == 0xf && mant == 0x7 {
+            // Canonical E4M3 NaN preserving sign (matches old 35-op decode: 0x5f80|0x7e00 = 0x7f80).
+            return sign | 0x7f80;
+        }
+        if exp == 0 {
+            // E4M3 subnormal: mant * 2^-9
+            let shift = (mant.leading_zeros() as i32) - 4; // mant in 1..7 -> lz in 5..7 -> shift in 1..3
+            let norm_mant = ((mant as u16) << (shift + 7)) & 0x03ff;
+            let biased_exp = (9 - shift) as u16;
+            return sign | (biased_exp << 10) | norm_mant;
+        }
+        // E4M3 normal: (1 + mant/8) * 2^(exp - 7) -> f16 biased exp = (exp - 7) + 15 = exp + 8.
+        sign | (((exp as u16) + 8) << 10) | ((mant as u16) << 7)
+    }
+
+    // Exact simulation of the 8-op pair sequence in `convert.rs::fp8_pair_selected`.
+    fn sim_new_pair(word: u32, high_pair: bool) -> u32 {
+        let b0 = if high_pair { (word >> 16) & 0xff } else { word & 0xff };
+        let b1 = if high_pair { (word >> 24) & 0xff } else { (word >> 8) & 0xff };
+        // prmt.b32 u, source, 0, 0x1404 / 0x3424
+        let u = (b1 << 24) | (b0 << 8);
+        // shr.u32 shifted, u, 1
+        let shifted = u >> 1;
+        // and.b32 rest, shifted, 0x3f803f80
+        let rest = shifted & 0x3f80_3f80;
+        // lop3.b32 placed, rest, u, 0x80008000, 0xf8  => rest | (u & 0x80008000)
+        let placed = rest | (u & 0x8000_8000);
+        // mul.rn.f16x2 halves, placed, 0x5c005c00
+        let h_lo = f16_mul_256((placed & 0xffff) as u16);
+        let h_hi = f16_mul_256((placed >> 16) as u16);
+        let halves = u32::from(h_lo) | (u32::from(h_hi) << 16);
+        // add.u32 nan, rest, 0x00800080
+        let nan = rest.wrapping_add(0x0080_0080);
+        // shr.u32 nan, nan, 1
+        let nan = nan >> 1;
+        // lop3.b32 halves, halves, nan, 0x20002000, 0xf8 => halves | (nan & 0x20002000)
+        halves | (nan & 0x2000_2000)
+    }
+
+    // Old 17-op pair sequence for cross-checking bit-for-bit equality on all 65,536 byte pairs.
+    fn sim_old_pair(pair: u32) -> u32 {
+        let low = pair & 0xff;
+        let high = (pair & 0xff00) << 8;
+        let bytes = high | low;
+        let sign = (bytes & 0x0080_0080) << 8;
+        let rest = bytes & 0x007f_007f;
+        let placed = (rest << 7) | sign;
+        let h_lo = f16_mul_256((placed & 0xffff) as u16);
+        let h_hi = f16_mul_256((placed >> 16) as u16);
+        let halves = u32::from(h_lo) | (u32::from(h_hi) << 16);
+        let nan = rest.wrapping_add(0x0001_0001) & 0x0080_0080;
+        let above = nan << 8;
+        let below = nan << 2;
+        halves | above.wrapping_sub(below)
+    }
+
+    // Exhaustive check across all 65,536 byte pairs (every combination of lo & hi bytes,
+    // including +-0, all subnormals, all normals, +-448, and +-NaN 0x7f/0xff).
+    for b0 in 0u16..=255 {
+        for b1 in 0u16..=255 {
+            let pair = u32::from(b0) | (u32::from(b1) << 8);
+            let expected = u32::from(ref_e4m3_to_f16(b0 as u8)) | (u32::from(ref_e4m3_to_f16(b1 as u8)) << 16);
+            let old = sim_old_pair(pair);
+            let new_lo = sim_new_pair(pair | (0xffff_0000), false);
+            let new_hi = sim_new_pair((pair << 16) | 0xffff, true);
+            assert_eq!(old, expected, "old mismatch for ({b0:#04x}, {b1:#04x})");
+            assert_eq!(new_lo, expected, "new_lo mismatch for ({b0:#04x}, {b1:#04x})");
+            assert_eq!(new_hi, expected, "new_hi mismatch for ({b0:#04x}, {b1:#04x})");
+        }
+    }
+
+    // Verify lowered PTX instruction count: 17 ops for 4 E4M3 bytes (1 mov + 2 * 8 ops).
+    let lowered = lower(
+        "{\n\t.reg .b16 %h;\n\t.reg .b32 %r;\n\tcvt.rn.f16x2.e4m3x2 %r, %h;\n\tret;\n}",
+    );
+    assert_eq!(count(&lowered, "prmt.b32 "), 1, "{lowered}");
+    assert_eq!(count(&lowered, "lop3.b32 "), 2, "{lowered}");
+    assert_eq!(count(&lowered, "mul.rn.f16x2 "), 1, "{lowered}");
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+}
+
+#[test]
+fn pairs_accept_zero_initialized_c_at_k0_and_reject_negative_zero() {
+    // Triton Q @ K^T pattern: k=0 initializes C from literal 0f00000000 (or a zero register),
+    // followed by an in-place K-loop accumulating into the same D registers.
+    let literal_k0 = format!(
+        "{{
+\t.reg .pred %p<2>;
+\t.reg .b32 %r<32>;
+\t.reg .b64 %rd<4>;
+\t{LD}.x4.b16 {{%r0, %r1, %r2, %r3}}, [%rd0];
+\t{LD}.x4.b16 {{%r4, %r5, %r6, %r7}}, [%rd1];
+\t{K16_F32} {{%r10, %r11, %r12, %r13}}, {{%r0, %r1, %r2, %r3}}, {{%r4, %r5}}, {{0f00000000, 0f00000000, 0f00000000, 0f00000000}};
+\t{K16_F32} {{%r14, %r15, %r16, %r17}}, {{%r0, %r1, %r2, %r3}}, {{%r6, %r7}}, {{0f00000000, 0f00000000, 0f00000000, 0f00000000}};
+$L_k:
+\t{LD}.x4.b16 {{%r20, %r21, %r22, %r23}}, [%rd0];
+\t{LD}.x4.b16 {{%r24, %r25, %r26, %r27}}, [%rd1];
+\t{K16_F32} {{%r10, %r11, %r12, %r13}}, {{%r20, %r21, %r22, %r23}}, {{%r24, %r25}}, {{%r10, %r11, %r12, %r13}};
+\t{K16_F32} {{%r14, %r15, %r16, %r17}}, {{%r20, %r21, %r22, %r23}}, {{%r26, %r27}}, {{%r14, %r15, %r16, %r17}};
+\t@%p0 bra $L_k;
+\tst.global.v4.f32 [%rd2], {{%r10, %r11, %r12, %r13}};
+\tst.global.v4.f32 [%rd3], {{%r14, %r15, %r16, %r17}};
+\tret;
+}}"
+    );
+    let lowered = lower_paired(&literal_k0);
+    // Two paired m16n8k16 pairs -> 4 + 4 = 8 Volta m8n8k4 (vs 16 unpaired).
+    assert_eq!(count(&lowered, HALVES_F32), 8, "{lowered}");
+    // First pair starts directly from 0f00000000 (no QForward shuffles anywhere).
+    assert_eq!(count(&lowered, "%vf_yq"), 0, "{lowered}");
+    assert!(
+        lowered.contains("{0f00000000, 0f00000000, 0f00000000, 0f00000000, 0f00000000, 0f00000000, 0f00000000, 0f00000000}"),
+        "{lowered}"
+    );
+    // Only the 8 QBack conversions after the loop.
+    assert_eq!(count(&lowered, "%vf_yt, 31, -1;"), 8, "{lowered}");
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+
+    // Zero register variant: `mov.f32 %z, 0f00000000;` used as C at k=0.
+    let reg_k0 = literal_k0
+        .replace(".reg .b32 %r<32>;", ".reg .b32 %r<32>;\n\t.reg .f32 %z;\n\tmov.f32 %z, 0f00000000;")
+        .replace(
+            "{0f00000000, 0f00000000, 0f00000000, 0f00000000}",
+            "{%z, %z, %z, %z}",
+        );
+    let lowered_reg = lower_paired(&reg_k0);
+    assert_eq!(count(&lowered_reg, HALVES_F32), 8, "{lowered_reg}");
+    assert_eq!(count(&lowered_reg, "%vf_yq"), 0, "{lowered_reg}");
+    assert_eq!(count(&lowered_reg, "%vf_yt, 31, -1;"), 8, "{lowered_reg}");
+    assert_eq!(undeclared(&lowered_reg), Vec::<String>::new());
+
+    // Negative zero (`0f80000000` / `-0.0`) is NOT treated as positive zero: rejected from pairing.
+    let neg_zero = literal_k0.replace("0f00000000", "0f80000000");
+    let lowered_neg = lower_paired(&neg_zero);
+    assert_eq!(count(&lowered_neg, HALVES_F32), 16, "{lowered_neg}");
+}
+
+#[test]
+fn mov_alias_propagation_preserves_ldmatrix_origins_and_rejects_unsafe_copies() {
+    // 1-hop and 2-hop single-def mov.b32 aliases keep in_halves and pairing intact.
+    let aliased_pair = format!(
+        "{{
+\t.reg .b32 %r<32>;
+\t.reg .b64 %rd<4>;
+\t{LD}.x4.b16 {{%r0, %r1, %r2, %r3}}, [%rd0];
+\tmov.b32 %r8, %r0;
+\tmov.b32 %r9, %r1;
+\tmov.b32 %r18, %r2;
+\tmov.b32 %r19, %r3;
+\tmov.b32 %r10, %r18;
+\tmov.b32 %r11, %r19;
+\t{LD}.x4.b16 {{%r4, %r5, %r6, %r7}}, [%rd1];
+\tmov.b32 %r12, %r4;
+\tmov.b32 %r13, %r5;
+\tmov.b32 %r14, %r6;
+\tmov.b32 %r15, %r7;
+\t{K16_F32} {{%r20, %r21, %r22, %r23}}, {{%r8, %r9, %r10, %r11}}, {{%r12, %r13}}, {{0f00000000, 0f00000000, 0f00000000, 0f00000000}};
+\t{K16_F32} {{%r24, %r25, %r26, %r27}}, {{%r8, %r9, %r10, %r11}}, {{%r14, %r15}}, {{0f00000000, 0f00000000, 0f00000000, 0f00000000}};
+\tst.global.v4.f32 [%rd2], {{%r20, %r21, %r22, %r23}};
+\tst.global.v4.f32 [%rd3], {{%r24, %r25, %r26, %r27}};
+\tret;
+}}"
+    );
+    let lowered = lower_paired(&aliased_pair);
+    // Paired into 4 Volta m8n8k4 instructions (not 8).
+    assert_eq!(count(&lowered, HALVES_F32), 4, "{lowered}");
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+
+    // Negative 1: loop-carried mov BEFORE ldmatrix must NOT inherit ldmatrix's origin.
+    let loop_carried = format!(
+        "{{
+\t.reg .pred %p0;
+\t.reg .b32 %r<16>;
+\t.reg .b64 %rd<4>;
+\tmov.b32 %r0, 0;
+\tmov.b32 %r1, 0;
+$L1:
+\tmov.b32 %r8, %r0;
+\tmov.b32 %r9, %r1;
+\t{LD}.x2.b16 {{%r0, %r1}}, [%rd0];
+\t{LD}.x1.b16 {{%r4}}, [%rd1];
+\t{F32} {{%r10, %r11, %r12, %r13}}, {{%r8, %r9}}, {{%r4}}, {{%r10, %r11, %r12, %r13}};
+\t@%p0 bra $L1;
+\tret;
+}}"
+    );
+    let lowered_lc = lower_aligned(&loop_carried);
+    // %r0/%r1 are written twice (mov + ldmatrix) AND mov is before ldmatrix -> not in_halves -> col.row.
+    assert_eq!(count(&lowered_lc, HALVES_F32), 0, "{lowered_lc}");
+    assert_eq!(count(&lowered_lc, VOLTA_F32), 2, "{lowered_lc}");
+
+    // Negative 2: use of dst between ldmatrix and mov rejects alias.
+    let use_between = format!(
+        "{{
+\t.reg .pred %p0;
+\t.reg .b32 %r<16>;
+\t.reg .b64 %rd<4>;
+$L1:
+\t{LD}.x2.b16 {{%r0, %r1}}, [%rd0];
+\t{LD}.x1.b16 {{%r4}}, [%rd1];
+\t{F32} {{%r10, %r11, %r12, %r13}}, {{%r8, %r9}}, {{%r4}}, {{%r10, %r11, %r12, %r13}};
+\tmov.b32 %r8, %r0;
+\tmov.b32 %r9, %r1;
+\t@%p0 bra $L1;
+\tret;
+}}"
+    );
+    let lowered_ub = lower_aligned(&use_between);
+    assert_eq!(count(&lowered_ub, HALVES_F32), 0, "{lowered_ub}");
+    assert_eq!(count(&lowered_ub, VOLTA_F32), 2, "{lowered_ub}");
+
+    // Negative 3: branch between ldmatrix and mov rejects alias.
+    let branch_between = format!(
+        "{{
+\t.reg .pred %p0;
+\t.reg .b32 %r<16>;
+\t.reg .b64 %rd<4>;
+\t{LD}.x2.b16 {{%r0, %r1}}, [%rd0];
+\t@%p0 bra $Lskip;
+\tmov.b32 %r8, %r0;
+\tmov.b32 %r9, %r1;
+\t{LD}.x1.b16 {{%r4}}, [%rd1];
+\t{F32} {{%r10, %r11, %r12, %r13}}, {{%r8, %r9}}, {{%r4}}, {{%r10, %r11, %r12, %r13}};
+$Lskip:
+\tret;
+}}"
+    );
+    let lowered_bb = lower_aligned(&branch_between);
+    assert_eq!(count(&lowered_bb, HALVES_F32), 0, "{lowered_bb}");
+    assert_eq!(count(&lowered_bb, VOLTA_F32), 2, "{lowered_bb}");
+}
+
+#[test]
+fn m16n8k16_chains_emit_two_volta_products_each_and_yield_to_pairs() {
+    // Two m16n8k16 on the same accumulator = 4 m16n8k8 halves (>= CHAIN_MIN), using ldmatrix direct
+    // ChainA/ChainB loads -> 4 Volta m8n8k4 total (vs 8 standard).
+    let direct_chain = format!(
+        "{{
+\t.reg .b32 %r<24>;
+\t.reg .b64 %rd<4>;
+\t{LD}.x4.b16 {{%r0, %r1, %r2, %r3}}, [%rd0];
+\t{LD}.x2.b16 {{%r4, %r5}}, [%rd1];
+\t{LD}.x4.b16 {{%r6, %r7, %r8, %r9}}, [%rd2];
+\t{LD}.x2.b16 {{%r10, %r11}}, [%rd3];
+\t{K16_F32} {{%r16, %r17, %r18, %r19}}, {{%r0, %r1, %r2, %r3}}, {{%r4, %r5}}, {{%r16, %r17, %r18, %r19}};
+\t{K16_F32} {{%r16, %r17, %r18, %r19}}, {{%r6, %r7, %r8, %r9}}, {{%r10, %r11}}, {{%r16, %r17, %r18, %r19}};
+\tret;
+}}"
+    );
+    let lowered = lower_aligned(&direct_chain);
+    assert_eq!(count(&lowered, HALVES_F32), 4, "{lowered}");
+    // Direct ChainA (4 x ld.shared.v2) and ChainB (4 x ld.shared.v2).
+    assert_eq!(count(&lowered, "ld.shared.v2.u32 "), 8, "{lowered}");
+    assert_eq!(count(&lowered, "ld.shared.u32 "), 0, "{lowered}");
+    assert!(lowered.contains("%vf_car0") && lowered.contains("%vf_cbc"), "{lowered}");
+    assert!(lowered.contains("%vf_co0") && lowered.contains("%vf_co1"), "{lowered}");
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+
+    // Register-gathered m16n8k16 chain (no ldmatrix, e.g. bf16_groups / decoded FP8).
+    let reg_chain = format!(
+        "{{
+\t.reg .b32 %a<8>, %b<4>, %d<4>;
+\t{K16_F32} {{%d0, %d1, %d2, %d3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};
+\t{K16_F32} {{%d0, %d1, %d2, %d3}}, {{%a4, %a5, %a6, %a7}}, {{%b2, %b3}}, {{%d0, %d1, %d2, %d3}};
+\tret;
+}}"
+    );
+    let lowered_reg = lower(&reg_chain);
+    assert_eq!(count(&lowered_reg, HALVES_F32), 4, "{lowered_reg}");
+    assert!(lowered_reg.contains("%vf_cw0") && lowered_reg.contains("%vf_cw1"), "{lowered_reg}");
+    assert_eq!(undeclared(&lowered_reg), Vec::<String>::new());
+
+    // K-unrolled paired loop with 2 m16n8k16 per accumulator prefers pairing over chaining.
+    let paired_k2 = format!(
+        "{{
+\t.reg .pred %p0;
+\t.reg .b32 %r<40>;
+\t.reg .b64 %rd<4>;
+\tmov.b32 %r30, 0f00000000;
+\tmov.b32 %r31, %r30;
+\tmov.b32 %r32, %r30;
+\tmov.b32 %r33, %r30;
+\tmov.b32 %r34, %r30;
+\tmov.b32 %r35, %r30;
+\tmov.b32 %r36, %r30;
+\tmov.b32 %r37, %r30;
+$L_k:
+\t{LD}.x4.b16 {{%r0, %r1, %r2, %r3}}, [%rd0];
+\t{LD}.x4.b16 {{%r4, %r5, %r6, %r7}}, [%rd1];
+\t{K16_F32} {{%r30, %r31, %r32, %r33}}, {{%r0, %r1, %r2, %r3}}, {{%r4, %r5}}, {{%r30, %r31, %r32, %r33}};
+\t{K16_F32} {{%r34, %r35, %r36, %r37}}, {{%r0, %r1, %r2, %r3}}, {{%r6, %r7}}, {{%r34, %r35, %r36, %r37}};
+\t{LD}.x4.b16 {{%r10, %r11, %r12, %r13}}, [%rd0];
+\t{LD}.x4.b16 {{%r14, %r15, %r16, %r17}}, [%rd1];
+\t{K16_F32} {{%r30, %r31, %r32, %r33}}, {{%r10, %r11, %r12, %r13}}, {{%r14, %r15}}, {{%r30, %r31, %r32, %r33}};
+\t{K16_F32} {{%r34, %r35, %r36, %r37}}, {{%r10, %r11, %r12, %r13}}, {{%r16, %r17}}, {{%r34, %r35, %r36, %r37}};
+\t@%p0 bra $L_k;
+\tst.global.v4.f32 [%rd2], {{%r30, %r31, %r32, %r33}};
+\tst.global.v4.f32 [%rd3], {{%r34, %r35, %r36, %r37}};
+\tret;
+}}"
+    );
+    let lowered_p = lower_paired(&paired_k2);
+    assert_eq!(count(&lowered_p, HALVES_F32), 8, "{lowered_p}");
+    assert_eq!(count(&lowered_p, "%vf_co0"), 0, "pairing should win over chaining:\n{lowered_p}");
+    assert_eq!(count(&lowered_p, "%vf_yt, 31, -1;"), 8, "{lowered_p}");
+    assert_eq!(undeclared(&lowered_p), Vec::<String>::new());
+}
+
+#[test]
+fn int8_b_direct_load_elides_column_pair_shuffles_and_groups_m16n8k32_by_b() {
+    // Both A (x4) and B (x2) loaded by plain ldmatrix into m16n8k32:
+    // A uses 4 shuffles + 4 ld.volatile.shared.v4.u32;
+    // B uses 4 shuffles (2 per matrix via ColumnOf) + 4 ld.shared.v4.u32 (2 per B, reused across a0/a1 and a2/a3).
+    let text = format!(
+        "{{
+\t.reg .b32 %a<4>, %b<2>, %d<4>;
+\t.reg .b64 %rd<2>;
+\t{LD}.x4.b16 {{%a0, %a1, %a2, %a3}}, [%rd0];
+\t{LD}.x2.b16 {{%b0, %b1}}, [%rd1];
+\t{A_S8_K32} {{%d0, %d1, %d2, %d3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};
+\tret;
+}}"
+    );
+    let lowered = lower_aligned(&text);
+    assert_eq!(count(&lowered, "dp4a.s32.s32 "), 32, "{lowered}");
+    assert_eq!(count(&lowered, "ld.shared.u32 "), 0, "{lowered}");
+    assert_eq!(count(&lowered, "ld.volatile.shared.v4.u32 "), 4, "{lowered}");
+    assert_eq!(count(&lowered, "ld.shared.v4.u32 "), 4, "{lowered}");
+    // 4 A row address shuffles + 4 B col-pair address shuffles = 8 total (was 4+2+16 = 22!).
+    assert_eq!(count(&lowered, "shfl.sync.idx.b32 "), 8, "{lowered}");
+    assert_eq!(count(&lowered, "%vf_ib"), 0, "{lowered}");
+    // Schedule check: b0's two ld.shared.v4.u32 appear before its 16 dp4a (a0,b0)+(a1,b0),
+    // and b1's two ld.shared.v4.u32 appear after those 16 dp4a and before the next 16 dp4a.
+    let mut seen_dp4a = 0usize;
+    let mut b_load_positions = Vec::new();
+    for line in lowered.lines().map(str::trim) {
+        if line.starts_with("dp4a.s32.s32 ") {
+            seen_dp4a += 1;
+        } else if line.starts_with("ld.shared.v4.u32 ") {
+            b_load_positions.push(seen_dp4a);
+        }
+    }
+    assert_eq!(b_load_positions, vec![0, 0, 16, 16], "{lowered}");
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+
+    // Without aligned_rows, or when shared memory may change between ldmatrix and mma, B falls back to gathered.
+    let unaligned = lower(&text);
+    assert_eq!(count(&unaligned, "ld.shared.v4.u32 "), 0, "{unaligned}");
+    assert!(unaligned.contains("%vf_ib7"), "{unaligned}");
+
+    let changed = text.replace(&format!("\t{A_S8_K32}"), &format!("\tbar.sync 0;\n\t{A_S8_K32}"));
+    let lowered_changed = lower_aligned(&changed);
+    assert_eq!(count(&lowered_changed, "ld.shared.v4.u32 "), 0, "{lowered_changed}");
+    assert_eq!(count(&lowered_changed, "ld.volatile.shared.v4.u32 "), 0, "{lowered_changed}");
+    assert_eq!(count(&lowered_changed, "ld.shared.u32 "), 6, "{lowered_changed}");
+
+    // Transposed ldmatrix for B must NOT use direct col_pair load.
+    let trans_b = text.replace(
+        &format!("{LD}.x2.b16 {{%b0, %b1}}"),
+        &format!("{LD}.x2.trans.b16 {{%b0, %b1}}"),
+    );
+    let lowered_trans = lower_aligned(&trans_b);
+    assert_eq!(count(&lowered_trans, "ld.shared.v4.u32 "), 0, "{lowered_trans}");
+    assert!(lowered_trans.contains("%vf_ib7"), "{lowered_trans}");
+
+    // satfinite m16n8k32 also groups by B: b0 loads before dp4a 0, b1 loads after dp4a 16.
+    let sat = text.replace(A_S8_K32, "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32");
+    let lowered_sat = lower_aligned(&sat);
+    let mut sat_dp4a = 0usize;
+    let mut sat_b_pos = Vec::new();
+    for line in lowered_sat.lines().map(str::trim) {
+        if line.starts_with("dp4a.s32.s32 ") {
+            sat_dp4a += 1;
+        } else if line.starts_with("ld.shared.v4.u32 ") {
+            sat_b_pos.push(sat_dp4a);
+        }
+    }
+    assert_eq!(sat_b_pos, vec![0, 0, 16, 16], "{lowered_sat}");
+    assert_eq!(count(&lowered_sat, "add.sat.s32 "), 4, "{lowered_sat}");
+    assert_eq!(undeclared(&lowered_sat), Vec::<String>::new());
+}
+
+#[test]
+fn micro_opts_zero_c_f16_ue8m0_fma_f64_set_bf16x2_and_bf16_groups_lop3() {
+    // 1. mma_f16 with zero-initialized C skips C shfl.sync.bfly.b32 exchange.
+    let f16_zero = "{\n\t.reg .b32 %a0, %a1, %b0, %d0, %d1;\n\tmov.b32 %d0, 0;\n\tmov.b32 %d1, 0;\n\tmma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%d0, %d1}, {%a0, %a1}, {%b0}, {%d0, %d1};\n\tret;\n}";
+    let lowered_zero = lower(f16_zero);
+    let f16_nonzero = "{\n\t.reg .b32 %a0, %a1, %b0, %c0, %c1, %d0, %d1;\n\tmma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%d0, %d1}, {%a0, %a1}, {%b0}, {%c0, %c1};\n\tret;\n}";
+    let lowered_nz = lower(f16_nonzero);
+    // Zero-C saves 1 shfl.sync.bfly.b32 (only the final output exchange remains, not the input C exchange).
+    assert_eq!(
+        count(&lowered_zero, "shfl.sync.bfly.b32 ") + 1,
+        count(&lowered_nz, "shfl.sync.bfly.b32 "),
+        "zero:\n{lowered_zero}\nnonzero:\n{lowered_nz}"
+    );
+    assert_eq!(undeclared(&lowered_zero), Vec::<String>::new());
+
+    // 2. UE8M0 scale_byte_f64 uses 32-bit selp 0x7ff80000 before mov.b64 and exact fma.rn.f64.
+    let mxf8 = "{\n\t.reg .b32 %a<4>, %b<2>, %d<4>, %sa, %sb;\n\tmma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.f32.e4m3.e4m3.f32.ue8m0 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3}, %sa, {0, 0}, %sb, {0, 0};\n\tret;\n}";
+    let lowered_mx = lower(mxf8);
+    assert!(lowered_mx.contains("selp.b32 ") && lowered_mx.contains("0x7ff80000"), "{lowered_mx}");
+    assert_eq!(count(&lowered_mx, "0x7ff8000000000000"), 0, "{lowered_mx}");
+    assert!(lowered_mx.contains("fma.rn.f64 "), "{lowered_mx}");
+    assert_eq!(count(&lowered_mx, "add.rn.f64 "), 0, "{lowered_mx}");
+    assert_eq!(undeclared(&lowered_mx), Vec::<String>::new());
+
+    // 3. set.lt.bf16x2.bf16x2 selects 0x3f80 directly and drops dead and/shr.
+    let set_bf16 = "{\n\t.reg .b32 %a, %b, %d;\n\tset.lt.bf16x2.bf16x2 %d, %a, %b;\n\tret;\n}";
+    let lowered_set = lower(set_bf16);
+    assert!(lowered_set.contains("selp.u32 ") && lowered_set.contains(", 0x3f80, 0, "), "{lowered_set}");
+    // Only the 2 input-unpacking `and.b32 ..., 0xffff0000` remain; the post-selp `and` and `shr` are gone.
+    assert_eq!(count(&lowered_set, "and.b32 "), 2, "{lowered_set}");
+    assert_eq!(count(&lowered_set, "shr.u32 "), 0, "{lowered_set}");
+    assert_eq!(undeclared(&lowered_set), Vec::<String>::new());
+
+    // 4. bf16_groups uses lop3.b32 0x2a for exponent guard and lop3.b32 0xc000c000, 0xf8 for shift/clamp,
+    // and the 4 converted f16 m16n8k16 products chain into 8 Volta m8n8k4 (instead of 16!).
+    let bf16_op = "\tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};\n";
+    let bf16_grp = format!("{{\n\t.reg .b32 %a<4>, %b<2>, %d<4>;\n{bf16_op}{bf16_op}{bf16_op}{bf16_op}\tret;\n}}");
+    let (lowered_bf16, _) = body(
+        &bf16_grp,
+        64,
+        Options {
+            bf16_tc_groups: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(lowered_bf16.contains("lop3.b32 ") && lowered_bf16.contains(",0x2a;"), "{lowered_bf16}");
+    assert!(lowered_bf16.contains(",0xc000c000,0xf8;"), "{lowered_bf16}");
+    assert_eq!(count(&lowered_bf16, HALVES_F32), 8, "{lowered_bf16}");
+    assert_eq!(undeclared(&lowered_bf16), Vec::<String>::new());
+}
+
+#[test]
+fn ptxas_sm70_compiles_all_optimized_lowerings() {
+    let ptxas = [
+        r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\ptxas.exe",
+        "ptxas",
+    ]
+    .into_iter()
+    .find(|candidate| {
+        std::process::Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    });
+    let Some(ptxas) = ptxas else {
+        return;
+    };
+
+    let aligned_paired = Options {
+        aligned_rows: true,
+        pairs: true,
+        ..Default::default()
+    };
+    let bf16_all = Options {
+        aligned_rows: true,
+        bf16_tc_groups: true,
+        bf16_tc_tiles: true,
+        bf16_column: crate::lower::Bf16Column::Ordered,
+        bf16_row: crate::lower::Bf16Row::Ordered,
+        ..Default::default()
+    };
+
+    let cases: [(&str, &str, Options); 14] = [
+        (
+            "cvt_pack",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_cvt_pack(.param .u64 out, .param .s32 pa, .param .s32 pb, .param .u32 pc) {
+    .reg .pred %p;
+    .reg .s32 %a, %b;
+    .reg .b32 %c, %d0, %d1, %d2, %d3, %d4, %d5;
+    .reg .u64 %rd;
+    ld.param.u64 %rd, [out];
+    ld.param.s32 %a, [pa];
+    ld.param.s32 %b, [pb];
+    ld.param.u32 %c, [pc];
+    setp.ne.s32 %p, %a, 0;
+    cvt.pack.sat.s8.s32.b32 %d0, %a, %b, %c;
+    cvt.pack.sat.u8.s32.b32 %d1, %a, %b, 0;
+    @%p cvt.pack.sat.u8.s32.b32 %d1, %a, %b, %d1;
+    cvt.pack.sat.s8.s32.b32 %d2, %a, %b, 0;
+    cvt.pack.sat.s16.s32 %d3, %a, %b;
+    @!%p cvt.pack.sat.u16.s32 %d4, %a, %b;
+    cvt.pack.sat.u16.s32 %d5, 70000, -5;
+    add.u32 %d0, %d0, %d1;
+    add.u32 %d0, %d0, %d2;
+    add.u32 %d0, %d0, %d3;
+    add.u32 %d0, %d0, %d4;
+    add.u32 %d0, %d0, %d5;
+    st.global.u32 [%rd], %d0;
+    ret;
+}
+"#,
+            Options::default(),
+        ),
+        (
+            "pack_bf16_plain",
+            r#".version 8.5
+.target sm_89
+.address_size 64
+.visible .entry k_pack_bf16(.param .u64 out, .param .f32 pf0, .param .f32 pf1, .param .u32 pu0, .param .u32 pu1) {
+    .reg .f32 %f0, %f1;
+    .reg .b16 %h0, %h1;
+    .reg .b32 %r0, %r1, %r2, %r3, %r4, %r5, %r6, %r7, %r8, %r9;
+    .reg .u64 %rd;
+    ld.param.u64 %rd, [out];
+    ld.param.f32 %f0, [pf0];
+    ld.param.f32 %f1, [pf1];
+    ld.param.u32 %r0, [pu0];
+    ld.param.u32 %r1, [pu1];
+    mov.b32 {%h0, %h1}, %r0;
+    cvt.rn.f16x2.f32 %r2, %f0, %f1;
+    cvt.rz.f16x2.f32 %r3, %f0, %f1;
+    cvt.rn.bf16x2.f32 %r4, %f0, %f1;
+    cvt.rz.bf16x2.f32 %r5, %f0, %f1;
+    cvt.rn.bf16x2.e4m3x2 %r6, %h0;
+    cvt.rn.bf16x2.e5m2x2 %r7, %h1;
+    add.rn.bf16x2 %r8, %r4, %r5;
+    fma.rn.bf16x2 %r8, %r6, %r7, %r8;
+    neg.bf16 %h0, %h1;
+    set.lt.bf16x2.bf16x2 %r9, %r4, %r8;
+    atom.global.add.noftz.bf16x2 %r4, [%rd], %r8;
+    mov.b32 %r5, {%h0, %h1};
+    xor.b32 %r2, %r2, %r3;
+    xor.b32 %r2, %r2, %r4;
+    xor.b32 %r2, %r2, %r5;
+    xor.b32 %r2, %r2, %r9;
+    st.global.u32 [%rd], %r2;
+    ret;
+}
+"#,
+            Options::default(),
+        ),
+        (
+            "columns_movmatrix_trans_f16zero",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_cols_mov_trans(.param .u64 out, .param .u32 pa0, .param .u32 pa1, .param .u32 pb0) {
+    .shared .align 16 .b8 smem[1024];
+    .reg .b32 %a0, %a1, %b0, %r0, %r1, %r2, %t0, %d0, %d1, %d2, %d3, %h0, %h1;
+    .reg .u64 %rd;
+    ld.param.u64 %rd, [out];
+    ld.param.u32 %a0, [pa0];
+    ld.param.u32 %a1, [pa1];
+    ld.param.u32 %b0, [pb0];
+    mov.b32 %d0, 0;
+    mov.b32 %d1, 0;
+    mov.b32 %d2, 0;
+    mov.b32 %d3, 0;
+    mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1}, {%b0}, {%d0, %d1, %d2, %d3};
+    movmatrix.sync.aligned.m8n8.trans.b16 %t0, %a0;
+    ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r0, %r1}, [smem];
+    add.u32 %r2, %r0, %r1;
+    mov.b32 %h0, 0;
+    mov.b32 %h1, 0;
+    mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%h0, %h1}, {%a0, %a1}, {%b0}, {%h0, %h1};
+    xor.b32 %d0, %d0, %d1;
+    xor.b32 %d0, %d0, %d2;
+    xor.b32 %d0, %d0, %d3;
+    xor.b32 %d0, %d0, %t0;
+    xor.b32 %d0, %d0, %r2;
+    xor.b32 %d0, %d0, %h0;
+    xor.b32 %d0, %d0, %h1;
+    st.global.u32 [%rd], %d0;
+    ret;
+}
+"#,
+            aligned_paired,
+        ),
+        (
+            "fp8_e4m3_e5m2",
+            r#".version 8.5
+.target sm_89
+.address_size 64
+.visible .entry k_fp8(.param .u64 out, .param .u32 p0, .param .u32 p1) {
+    .reg .b16 %h0, %h1;
+    .reg .b32 %a<4>, %b<2>, %d<4>, %f<2>, %c0, %c1;
+    .reg .u64 %rd;
+    ld.param.u64 %rd, [out];
+    ld.param.u32 %a0, [p0];
+    ld.param.u32 %b0, [p1];
+    mov.b32 %a1, %a0;
+    mov.b32 %a2, %a0;
+    mov.b32 %a3, %a0;
+    mov.b32 %b1, %b0;
+    mov.b32 {%h0, %h1}, %a0;
+    cvt.rn.f16x2.e4m3x2 %c0, %h0;
+    cvt.rn.f16x2.e5m2x2 %c1, %h1;
+    mov.b32 %d0, 0;
+    mov.b32 %d1, 0;
+    mov.b32 %d2, 0;
+    mov.b32 %d3, 0;
+    mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mov.b32 %f0, 0;
+    mov.b32 %f1, 0;
+    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e5m2.f16 {%f0, %f1}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%f0, %f1};
+    xor.b32 %d0, %d0, %d1;
+    xor.b32 %d0, %d0, %d2;
+    xor.b32 %d0, %d0, %d3;
+    xor.b32 %d0, %d0, %f0;
+    xor.b32 %d0, %d0, %f1;
+    xor.b32 %d0, %d0, %c0;
+    xor.b32 %d0, %d0, %c1;
+    st.global.u32 [%rd], %d0;
+    ret;
+}
+"#,
+            Options::default(),
+        ),
+        (
+            "ue8m0_block_scaled",
+            r#".version 8.7
+.target sm_100a
+.address_size 64
+.visible .entry k_ue8m0(.param .u64 out, .param .u32 p0, .param .u32 p1, .param .u32 psa, .param .u32 psb) {
+    .reg .b32 %a<4>, %b<2>, %d<4>, %sa, %sb;
+    .reg .u64 %rd;
+    ld.param.u64 %rd, [out];
+    ld.param.u32 %a0, [p0];
+    ld.param.u32 %b0, [p1];
+    ld.param.u32 %sa, [psa];
+    ld.param.u32 %sb, [psb];
+    mov.b32 %a1, %a0;
+    mov.b32 %a2, %a0;
+    mov.b32 %a3, %a0;
+    mov.b32 %b1, %b0;
+    mov.b32 %d0, 0;
+    mov.b32 %d1, 0;
+    mov.b32 %d2, 0;
+    mov.b32 %d3, 0;
+    mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.f32.e4m3.e4m3.f32.ue8m0 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3}, %sa, {0, 0}, %sb, {0, 0};
+    mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3}, %sa, {0, 0}, %sb, {0, 0};
+    xor.b32 %d0, %d0, %d1;
+    xor.b32 %d0, %d0, %d2;
+    xor.b32 %d0, %d0, %d3;
+    st.global.u32 [%rd], %d0;
+    ret;
+}
+"#,
+            Options::default(),
+        ),
+        (
+            "cp_async_cg",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_cp_async(.param .u64 src, .param .u32 nbytes, .param .u64 out) {
+    .shared .align 16 .b8 smem[256];
+    .reg .u64 %rd0, %rd1;
+    .reg .u32 %r0, %r1, %r2;
+    ld.param.u64 %rd0, [src];
+    ld.param.u32 %r0, [nbytes];
+    ld.param.u64 %rd1, [out];
+    mov.u32 %r1, smem;
+    cp.async.cg.shared.global [%r1], [%rd0], 16;
+    cp.async.cg.shared.global [%r1+16], [%rd0+16], 16, %r0;
+    cp.async.ca.shared.global [%r1+32], [%rd0+32], 8;
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    ld.shared.u32 %r2, [%r1];
+    st.global.u32 [%rd1], %r2;
+    ret;
+}
+"#,
+            Options::default(),
+        ),
+        (
+            "bf16_groups_lop3_and_chain",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_bf16_groups(.param .u64 out, .param .u32 p0, .param .u32 p1) {
+    .reg .b32 %a<4>, %b<2>, %d<4>;
+    .reg .u64 %rd;
+    ld.param.u64 %rd, [out];
+    ld.param.u32 %a0, [p0];
+    ld.param.u32 %b0, [p1];
+    mov.b32 %a1, %a0;
+    mov.b32 %a2, %a0;
+    mov.b32 %a3, %a0;
+    mov.b32 %b1, %b0;
+    mov.b32 %d0, 0;
+    mov.b32 %d1, 0;
+    mov.b32 %d2, 0;
+    mov.b32 %d3, 0;
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    xor.b32 %d0, %d0, %d1;
+    xor.b32 %d0, %d0, %d2;
+    xor.b32 %d0, %d0, %d3;
+    st.global.u32 [%rd], %d0;
+    ret;
+}
+"#,
+            bf16_all,
+        ),
+        (
+            "paired_zero_c_and_mov_alias",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_paired_zero_c(.param .u64 out0, .param .u64 out1, .param .u32 n) {
+    .shared .align 16 .b8 sa[1024];
+    .shared .align 16 .b8 sb[1024];
+    .reg .pred %p0;
+    .reg .b32 %r<40>, %cnt;
+    .reg .f32 %z;
+    .reg .u64 %rd0, %rd1, %rd2, %rd3;
+    ld.param.u64 %rd2, [out0];
+    ld.param.u64 %rd3, [out1];
+    ld.param.u32 %cnt, [n];
+    cvta.shared.u64 %rd0, sa;
+    cvta.shared.u64 %rd1, sb;
+    mov.f32 %z, 0f00000000;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%rd0];
+    mov.b32 %r8, %r0;
+    mov.b32 %r9, %r1;
+    mov.b32 %r10, %r2;
+    mov.b32 %r11, %r3;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r4, %r5, %r6, %r7}, [%rd1];
+    mov.b32 %r12, %r4;
+    mov.b32 %r13, %r5;
+    mov.b32 %r14, %r6;
+    mov.b32 %r15, %r7;
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r20, %r21, %r22, %r23}, {%r8, %r9, %r10, %r11}, {%r12, %r13}, {0f00000000, 0f00000000, 0f00000000, 0f00000000};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r24, %r25, %r26, %r27}, {%r8, %r9, %r10, %r11}, {%r14, %r15}, {%z, %z, %z, %z};
+$L_k:
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r28, %r29, %r30, %r31}, [%rd0];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r32, %r33, %r34, %r35}, [%rd1];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r20, %r21, %r22, %r23}, {%r28, %r29, %r30, %r31}, {%r32, %r33}, {%r20, %r21, %r22, %r23};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r24, %r25, %r26, %r27}, {%r28, %r29, %r30, %r31}, {%r34, %r35}, {%r24, %r25, %r26, %r27};
+    sub.u32 %cnt, %cnt, 1;
+    setp.ne.u32 %p0, %cnt, 0;
+    @%p0 bra $L_k;
+    st.global.v4.f32 [%rd2], {%r20, %r21, %r22, %r23};
+    st.global.v4.f32 [%rd3], {%r24, %r25, %r26, %r27};
+    ret;
+}
+"#,
+            aligned_paired,
+        ),
+        (
+            "m16n8k16_chain",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_m16n8k16_chain(.param .u64 out) {
+    .shared .align 16 .b8 sa[1024];
+    .shared .align 16 .b8 sb[1024];
+    .reg .b32 %r<20>;
+    .reg .u64 %rd0, %rd1, %rd2;
+    ld.param.u64 %rd2, [out];
+    cvta.shared.u64 %rd0, sa;
+    cvta.shared.u64 %rd1, sb;
+    mov.b32 %r16, 0;
+    mov.b32 %r17, 0;
+    mov.b32 %r18, 0;
+    mov.b32 %r19, 0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%rd0];
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r4, %r5}, [%rd1];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r6, %r7, %r8, %r9}, [%rd0+256];
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r10, %r11}, [%rd1+256];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r16, %r17, %r18, %r19}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%r16, %r17, %r18, %r19};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r16, %r17, %r18, %r19}, {%r6, %r7, %r8, %r9}, {%r10, %r11}, {%r16, %r17, %r18, %r19};
+    st.global.v4.f32 [%rd2], {%r16, %r17, %r18, %r19};
+    ret;
+}
+"#,
+            aligned_paired,
+        ),
+        (
+            "int8_direct_a_and_b_with_aliases",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_int8_direct(.param .u64 out) {
+    .shared .align 16 .b8 sa[1024];
+    .shared .align 16 .b8 sb[1024];
+    .reg .b32 %a<4>, %b<2>, %m<2>, %d<4>;
+    .reg .u64 %rd0, %rd1, %rd2;
+    ld.param.u64 %rd2, [out];
+    cvta.shared.u64 %rd0, sa;
+    cvta.shared.u64 %rd1, sb;
+    mov.b32 %d0, 0;
+    mov.b32 %d1, 0;
+    mov.b32 %d2, 0;
+    mov.b32 %d3, 0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%rd0];
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%b0, %b1}, [%rd1];
+    mov.b32 %m0, %b0;
+    mov.b32 %m1, %b1;
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%m0, %m1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    st.global.v4.u32 [%rd2], {%d0, %d1, %d2, %d3};
+    ret;
+}
+"#,
+            aligned_paired,
+        ),
+        (
+            "r2_fast_int8_sat",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_fast_sat(.param .u64 out) {
+    .shared .align 16 .b8 sa[1024];
+    .shared .align 16 .b8 sb[1024];
+    .reg .b32 %a<4>, %b<2>, %d<4>;
+    .reg .u64 %rd0, %rd1, %rd2;
+    ld.param.u64 %rd2, [out];
+    cvta.shared.u64 %rd0, sa;
+    cvta.shared.u64 %rd1, sb;
+    mov.b32 %d0, 0;
+    mov.b32 %d1, 0;
+    mov.b32 %d2, 0;
+    mov.b32 %d3, 0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%rd0];
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%b0, %b1}, [%rd1];
+    mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1}, {%a0}, {%b0}, {%d0, %d1};
+    mma.sync.aligned.m16n8k16.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1}, {%b0}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    st.global.v4.u32 [%rd2], {%d0, %d1, %d2, %d3};
+    ret;
+}
+"#,
+            Options {
+                aligned_rows: true,
+                fast_int8_sat: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "r2_pair_trans_b_and_q_alu_flash_pattern",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_pair_trans_b(.param .u64 out, .param .u32 n_iters)
+.reqntid 128
+{
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %r<48>, %d<8>, %scale, %k, %z;
+    .reg .pred %p<2>;
+    .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out];
+    ld.param.u32 %k, [n_iters];
+    mov.b32 %r30, smem;
+    add.u32 %r31, %r30, 512;
+    add.u32 %r32, %r30, 1024;
+    mov.b32 %scale, 0f3F000000;
+    setp.gt.s32 %p0, %k, 0;
+    @!%p0 bra $L__zero;
+    mov.b32 %d0, 0f00000000;
+    mov.b32 %d1, %d0; mov.b32 %d2, %d0; mov.b32 %d3, %d0;
+    mov.b32 %d4, %d0; mov.b32 %d5, %d0; mov.b32 %d6, %d0; mov.b32 %d7, %d0;
+$L__loop:
+    ld.shared.f32 %scale, [%r30];
+    mul.f32 %d0, %d0, %scale;
+    mul.f32 %d1, %d1, %scale;
+    mul.f32 %d2, %d2, %scale;
+    mul.f32 %d3, %d3, %scale;
+    mul.f32 %d4, %d4, %scale;
+    mul.f32 %d5, %d5, %scale;
+    mul.f32 %d6, %d6, %scale;
+    mul.f32 %d7, %d7, %scale;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r30];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r4, %r5, %r6, %r7}, [%r31];
+    ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r8, %r9}, [%r31];
+    ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r10, %r11}, [%r32];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%r0, %r1, %r2, %r3}, {%r6, %r7}, {%d4, %d5, %d6, %d7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%r0, %r1, %r2, %r3}, {%r8, %r9}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%r0, %r1, %r2, %r3}, {%r10, %r11}, {%d4, %d5, %d6, %d7};
+    add.s32 %k, %k, -1;
+    setp.gt.s32 %p1, %k, 0;
+    @%p1 bra $L__loop;
+    bra.uni $L__done;
+$L__zero:
+    mov.b32 %z, 0f00000000;
+    mov.b32 %d0, %z; mov.b32 %d1, %z; mov.b32 %d2, %z; mov.b32 %d3, %z;
+    mov.b32 %d4, %z; mov.b32 %d5, %z; mov.b32 %d6, %z; mov.b32 %d7, %z;
+$L__done:
+    st.global.v4.f32 [%rd0], {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd0+16], {%d4, %d5, %d6, %d7};
+    ret;
+}
+"#,
+            Options {
+                aligned_rows: true,
+                pairs: true,
+                pair_trans_b: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "r2_deferred_hoisted_ldmatrix",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_deferred(.param .u64 out)
+.reqntid 128
+{
+    .shared .align 16 .b8 smem[8192];
+    .reg .b32 %a<16>, %b<16>, %d<16>, %p<8>;
+    .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out];
+    mov.b32 %p0, smem;
+    add.u32 %p1, %p0, 512;
+    add.u32 %p2, %p0, 1024;
+    add.u32 %p3, %p0, 1536;
+    add.u32 %p4, %p0, 2048;
+    add.u32 %p5, %p0, 2560;
+    add.u32 %p6, %p0, 3072;
+    add.u32 %p7, %p0, 3584;
+    mov.b32 %d0, 0f00000000; mov.b32 %d1, %d0; mov.b32 %d2, %d0; mov.b32 %d3, %d0;
+    mov.b32 %d4, %d0; mov.b32 %d5, %d0; mov.b32 %d6, %d0; mov.b32 %d7, %d0;
+    mov.b32 %d8, %d0; mov.b32 %d9, %d0; mov.b32 %d10, %d0; mov.b32 %d11, %d0;
+    mov.b32 %d12, %d0; mov.b32 %d13, %d0; mov.b32 %d14, %d0; mov.b32 %d15, %d0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%p0];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4, %a5, %a6, %a7}, [%p1];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a8, %a9, %a10, %a11}, [%p2];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a12, %a13, %a14, %a15}, [%p3];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%p4];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4, %b5, %b6, %b7}, [%p5];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b8, %b9, %b10, %b11}, [%p6];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b12, %b13, %b14, %b15}, [%p7];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b4, %b5}, {%d4, %d5, %d6, %d7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d8, %d9, %d10, %d11}, {%a4, %a5, %a6, %a7}, {%b0, %b1}, {%d8, %d9, %d10, %d11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d12, %d13, %d14, %d15}, {%a4, %a5, %a6, %a7}, {%b4, %b5}, {%d12, %d13, %d14, %d15};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a8, %a9, %a10, %a11}, {%b8, %b9}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%a8, %a9, %a10, %a11}, {%b12, %b13}, {%d4, %d5, %d6, %d7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d8, %d9, %d10, %d11}, {%a12, %a13, %a14, %a15}, {%b8, %b9}, {%d8, %d9, %d10, %d11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d12, %d13, %d14, %d15}, {%a12, %a13, %a14, %a15}, {%b12, %b13}, {%d12, %d13, %d14, %d15};
+    st.global.v4.f32 [%rd0], {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd0+16], {%d4, %d5, %d6, %d7};
+    st.global.v4.f32 [%rd0+32], {%d8, %d9, %d10, %d11};
+    st.global.v4.f32 [%rd0+48], {%d12, %d13, %d14, %d15};
+    ret;
+}
+"#,
+            Options {
+                aligned_rows: true,
+                pairs: true,
+                pair_trans_b: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "r2_multi_def_double_buffered_int8",
+            r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry k_multi_int8(.param .u64 out, .param .u32 iters) {
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %a<4>, %b<4>, %h<4>, %d<2>, %p0, %p1, %k;
+    .reg .pred %more;
+    .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out];
+    ld.param.u32 %k, [iters];
+    mov.b32 %p0, smem;
+    add.u32 %p1, %p0, 512;
+    mov.b32 %d0, 0;
+    mov.b32 %d1, 0;
+    bar.sync 0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%p0];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%p1];
+$L__loop:
+    mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1}, {%a0}, {%b0}, {%d0, %d1};
+    mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1}, {%a1}, {%b1}, {%d0, %d1};
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%h0, %h1, %h2, %h3}, [%p0];
+    st.shared.u32 [%p0], %d0;
+    bar.sync 0;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%p0];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%p1];
+    mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1}, {%h0}, {%h1}, {%d0, %d1};
+    add.s32 %k, %k, -1;
+    setp.gt.s32 %more, %k, 0;
+    @%more bra $L__loop;
+    st.global.v2.u32 [%rd0], {%d0, %d1};
+    ret;
+}
+"#,
+            Options {
+                aligned_rows: true,
+                fast_int8_sat: true,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    let tmp_dir = std::env::temp_dir().join(format!("vf_ptx_sm70_val_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    for (name, src, opts) in cases {
+        let (mut lowered_bytes, info) = crate::lower_to_volta_with(src.as_bytes(), opts);
+        crate::retarget(&mut lowered_bytes, (8, 5), 70);
+        let lowered = String::from_utf8(lowered_bytes).unwrap();
+        assert!(
+            info.trapped.is_empty(),
+            "{name}: kernel was trapped: {:?}\n{lowered}",
+            info.trapped
+        );
+        let ptx_path = tmp_dir.join(format!("{name}.ptx"));
+        let cubin_path = tmp_dir.join(format!("{name}.cubin"));
+        std::fs::write(&ptx_path, &lowered).unwrap();
+        let output = std::process::Command::new(ptxas)
+            .args(["-arch=sm_70"])
+            .arg(&ptx_path)
+            .arg("-o")
+            .arg(&cubin_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: ptxas -arch=sm_70 failed!\nstdout:\n{}\nstderr:\n{}\nPTX:\n{lowered}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{name}: ptxas -arch=sm_70 emitted warnings:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Also validate real adversarial PTX cases from tests/kernels/ptx-cases/ through ptxas -arch=sm_70.
+    let repo_cases: [(&str, &str, Options); 15] = [
+        ("repo_bf16_row", include_str!("../../../../tests/kernels/ptx-cases/bf16-row.ptx"), bf16_all),
+        ("repo_bf16_column", include_str!("../../../../tests/kernels/ptx-cases/bf16-column.ptx"), bf16_all),
+        ("repo_bf16_group", include_str!("../../../../tests/kernels/ptx-cases/bf16-group.ptx"), bf16_all),
+        ("repo_bf16_tiles", include_str!("../../../../tests/kernels/ptx-cases/bf16-tiles.ptx"), bf16_all),
+        ("repo_pairs_adversarial", include_str!("../../../../tests/kernels/ptx-cases/pairs-adversarial.ptx"), aligned_paired),
+        ("repo_pairs_div_branch", include_str!("../../../../tests/kernels/ptx-cases/pairs-divergent-branch.ptx"), aligned_paired),
+        ("repo_pairs_div_loop", include_str!("../../../../tests/kernels/ptx-cases/pairs-divergent-loop.ptx"), aligned_paired),
+        ("repo_alias_a", include_str!("../../../../tests/kernels/ptx-cases/alias-a.ptx"), aligned_paired),
+        ("repo_alias_a_f16", include_str!("../../../../tests/kernels/ptx-cases/alias-a-f16.ptx"), aligned_paired),
+        ("repo_chain_nonconsec", include_str!("../../../../tests/kernels/ptx-cases/chain-nonconsecutive.ptx"), aligned_paired),
+        ("repo_packed_bf16_cvt", include_str!("../../../../tests/kernels/ptx-cases/packed-bf16-convert.ptx"), aligned_paired),
+        ("repo_zeros_renamed", include_str!("../../../../tests/kernels/ptx-cases/zeros-renamed.ptx"), aligned_paired),
+        ("repo_zeros_shadow", include_str!("../../../../tests/kernels/ptx-cases/zeros-shadow.ptx"), aligned_paired),
+        ("repo_trans_order", include_str!("../../../../tests/kernels/ptx-cases/trans-order.ptx"), aligned_paired),
+        ("repo_chosen_copy", include_str!("../../../../tests/kernels/ptx-cases/chosen-copy.ptx"), aligned_paired),
+    ];
+    for (name, src, opts) in repo_cases {
+        let (mut lowered_bytes, info) = crate::lower_to_volta_with(src.as_bytes(), opts);
+        crate::retarget(&mut lowered_bytes, (8, 5), 70);
+        let lowered = String::from_utf8(lowered_bytes).unwrap();
+        assert!(
+            info.trapped.is_empty(),
+            "{name}: kernel was trapped: {:?}",
+            info.trapped
+        );
+        let ptx_path = tmp_dir.join(format!("{name}.ptx"));
+        let cubin_path = tmp_dir.join(format!("{name}.cubin"));
+        std::fs::write(&ptx_path, &lowered).unwrap();
+        let output = std::process::Command::new(ptxas)
+            .args(["-arch=sm_70"])
+            .arg(&ptx_path)
+            .arg("-o")
+            .arg(&cubin_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: ptxas -arch=sm_70 failed!\nstdout:\n{}\nstderr:\n{}\nPTX:\n{lowered}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn fast_int8_sat_elides_add_sat_s32_and_defaults_off() {
+    let text = "{
+\t.reg .b32 %a<4>, %b<2>, %d<4>;
+\t.reg .u32 %p0, %p1;
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%p0];
+\tldmatrix.sync.aligned.m8n8.x2.shared.b16 {%b0, %b1}, [%p1];
+\tmma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1}, {%a0}, {%b0}, {%d0, %d1};
+\tmma.sync.aligned.m16n8k16.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1}, {%b0}, {%d0, %d1, %d2, %d3};
+\tmma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+\tret;
+}";
+    let default_opts = Options::default();
+    assert!(!default_opts.fast_int8_sat);
+    assert!(!default_opts.pair_trans_b);
+    let safe = body(
+        text,
+        64,
+        Options {
+            aligned_rows: true,
+            ..default_opts
+        },
+    )
+    .unwrap()
+    .0;
+    assert_eq!(count(&safe, "add.sat.s32 "), 2 + 4 + 4, "{safe}");
+    let fast = body(
+        text,
+        64,
+        Options {
+            aligned_rows: true,
+            fast_int8_sat: true,
+            ..default_opts
+        },
+    )
+    .unwrap()
+    .0;
+    assert_eq!(count(&fast, "add.sat.s32 "), 0, "{fast}");
+    assert_eq!(count(&fast, "dp4a.s32.s32 "), 8 + 16, "{fast}");
+    assert_eq!(count(&fast, "dp4a.u32.s32 "), 32, "{fast}");
+    assert!(undeclared(&fast).is_empty(), "{:?}", undeclared(&fast));
+}
+
+#[test]
+fn pair_trans_b_32_lane_numerical_simulation_matches_exact_matmul() {
+    // End-to-end 32-lane numerical simulation of `pair_trans_b` (`m8n8k4.row.row`) with:
+    //  1) single `ldmatrix.x4.trans` supplying both B_x and B_y,
+    //  2) two split `ldmatrix.x2.trans` supplying B_x and B_y separately,
+    //  3) in-place Q-layout `mul.f32` row-wise rescaling (`O *= alpha`) between K-steps,
+    //  4) `.reqntid 128` zero-trip loop bypass with `local_uniform` zero init (FlashAttention P@V).
+    let module = r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry flash_pv_sim(.param .u64 out, .param .u32 n_iters)
+.reqntid 128
+{
+    .shared .align 16 .b8 smem[4096];
+    .reg .b32 %r<32>, %d<8>, %alpha, %k, %z;
+    .reg .pred %p<2>;
+    .reg .u64 %rd0;
+    ld.param.u64 %rd0, [out];
+    ld.param.u32 %k, [n_iters];
+    mov.b32 %r20, smem;
+    add.u32 %r21, %r20, 512;
+    add.u32 %r22, %r20, 1024;
+    add.u32 %r23, %r20, 1536;
+    setp.gt.s32 %p0, %k, 0;
+    @!%p0 bra $L__zero;
+    mov.b32 %d0, 0f00000000;
+    mov.b32 %d1, %d0; mov.b32 %d2, %d0; mov.b32 %d3, %d0;
+    mov.b32 %d4, %d0; mov.b32 %d5, %d0; mov.b32 %d6, %d0; mov.b32 %d7, %d0;
+$L__loop:
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r20];
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%r4, %r5, %r6, %r7}, [%r21];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%r0, %r1, %r2, %r3}, {%r6, %r7}, {%d4, %d5, %d6, %d7};
+    ld.shared.f32 %alpha, [%r20];
+    mul.f32 %d0, %d0, %alpha;
+    mul.f32 %d1, %d1, %alpha;
+    mul.f32 %d2, %d2, %alpha;
+    mul.f32 %d3, %d3, %alpha;
+    mul.f32 %d4, %d4, %alpha;
+    mul.f32 %d5, %d5, %alpha;
+    mul.f32 %d6, %d6, %alpha;
+    mul.f32 %d7, %d7, %alpha;
+    ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r8, %r9}, [%r22];
+    ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r10, %r11}, [%r23];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%r0, %r1, %r2, %r3}, {%r8, %r9}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%d4, %d5, %d6, %d7}, {%r0, %r1, %r2, %r3}, {%r10, %r11}, {%d4, %d5, %d6, %d7};
+    add.s32 %k, %k, -1;
+    setp.gt.s32 %p1, %k, 0;
+    @%p1 bra $L__loop;
+    bra.uni $L__done;
+$L__zero:
+    mov.b32 %z, 0f00000000;
+    mov.b32 %d0, %z; mov.b32 %d1, %z; mov.b32 %d2, %z; mov.b32 %d3, %z;
+    mov.b32 %d4, %z; mov.b32 %d5, %z; mov.b32 %d6, %z; mov.b32 %d7, %z;
+$L__done:
+    st.global.v4.f32 [%rd0], {%d0, %d1, %d2, %d3};
+    st.global.v4.f32 [%rd0+16], {%d4, %d5, %d6, %d7};
+    ret;
+}
+"#;
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: true,
+        ..Default::default()
+    };
+    let (lowered_bytes, info) = crate::lower_to_volta_with(module.as_bytes(), opts);
+    assert!(info.trapped.is_empty(), "{:?}", info.trapped);
+    let lowered = String::from_utf8(lowered_bytes).unwrap();
+    let body_text = &lowered[lowered.find("{\n").unwrap()..];
+    // 2 pairs of m16n8k16 -> 8 m8n8k4.row.row total (vs 16 m8n8k4.col.row without pair_trans_b).
+    assert_eq!(count(body_text, "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32"), 8, "{body_text}");
+    assert_eq!(count(body_text, "mma.sync.aligned.m8n8k4.col.row.f32.f16.f16.f32"), 0, "{body_text}");
+    // Single QForward shuffle of %alpha reused across all 8 mul.f32 instructions!
+    assert_eq!(count(body_text, ", %vf_yq, 31, -1;"), 1, "{body_text}");
+    assert_eq!(count(body_text, ", %vf_yt, 31, -1;"), 8, "{body_text}");
+    assert!(undeclared(body_text).is_empty(), "{:?}", undeclared(body_text));
+
+    // Interpret the exact emitted lane prologue values.
+    let vals = lane_values(body_text);
+    let get = |name: &str| vals.get(name).unwrap_or_else(|| panic!("{name} missing from prologue"));
+    let yp01 = get("%vf_yp01");
+    let yp23 = get("%vf_yp23");
+    let yco = get("%vf_yco");
+    let yq = get("%vf_yq");
+    let yt = get("%vf_yt");
+    // Same-ldmatrix.x4.trans selectors for (m0=0, m2=2) and (m1=1, m3=3):
+    let yts02_0 = get("%vf_yts02_0");
+    let yts02_1 = get("%vf_yts02_1");
+    let yts13_0 = get("%vf_yts13_0");
+    let yts13_1 = get("%vf_yts13_1");
+    // Split-ldmatrix.x2.trans selectors for (m=0) and (m=1):
+    let ytr0_0 = get("%vf_k"); // canonical for QTransRowOf(0, 0)
+    let ytr0_1 = get("%vf_ytr0_1");
+    let ytr1_0 = get("%vf_ytr1_0");
+    let ytr1_1 = get("%vf_ytr1_1");
+
+    // Deterministic pseudo-random exact FP16-representable values (multiples of 1/16 in [-2, 2]).
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_f16 = || -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let q = ((rng >> 57) as i32) - 64; // [-64, 63]
+        (q as f32) * 0.03125
+    };
+    let a_mat: [[f32; 16]; 16] = std::array::from_fn(|_| std::array::from_fn(|_| next_f16()));
+    let bx1: [[f32; 8]; 16] = std::array::from_fn(|_| std::array::from_fn(|_| next_f16()));
+    let by1: [[f32; 8]; 16] = std::array::from_fn(|_| std::array::from_fn(|_| next_f16()));
+    let bx2: [[f32; 8]; 16] = std::array::from_fn(|_| std::array::from_fn(|_| next_f16()));
+    let by2: [[f32; 8]; 16] = std::array::from_fn(|_| std::array::from_fn(|_| next_f16()));
+    // Per-lane Turing alpha (arbitrary per-lane values to test exact QForward permutation!).
+    let alpha_turing: [f32; 32] = std::array::from_fn(|l| 0.25 + (l as f32) * 0.03125);
+
+    // Pack shared memory rows exactly as `ldmatrix.m8n8.x4` and `ldmatrix.m8n8.x{2,4}.trans` address them:
+    // A: 32 rows of 8 halves: m=0 (rows 0..7, k 0..7), m=1 (rows 8..15, k 0..7), m=2 (rows 0..7, k 8..15), m=3 (rows 8..15, k 8..15).
+    let mut smem_a = [[0.0f32; 8]; 32];
+    for r in 0..8 {
+        for c in 0..8 {
+            smem_a[r][c] = a_mat[r][c];
+            smem_a[8 + r][c] = a_mat[8 + r][c];
+            smem_a[16 + r][c] = a_mat[r][8 + c];
+            smem_a[24 + r][c] = a_mat[8 + r][8 + c];
+        }
+    }
+    // B1 (single ldmatrix.x4.trans): m=0 (bx1 k 0..7), m=1 (bx1 k 8..15), m=2 (by1 k 0..7), m=3 (by1 k 8..15).
+    let mut smem_b1 = [[0.0f32; 8]; 32];
+    for k in 0..8 {
+        for n in 0..8 {
+            smem_b1[k][n] = bx1[k][n];
+            smem_b1[8 + k][n] = bx1[8 + k][n];
+            smem_b1[16 + k][n] = by1[k][n];
+            smem_b1[24 + k][n] = by1[8 + k][n];
+        }
+    }
+    // B2x and B2y (two split ldmatrix.x2.trans): each has 16 rows (m=0: k 0..7, m=1: k 8..15).
+    let mut smem_b2x = [[0.0f32; 8]; 16];
+    let mut smem_b2y = [[0.0f32; 8]; 16];
+    for k in 0..8 {
+        for n in 0..8 {
+            smem_b2x[k][n] = bx2[k][n];
+            smem_b2x[8 + k][n] = bx2[8 + k][n];
+            smem_b2y[k][n] = by2[k][n];
+            smem_b2y[8 + k][n] = by2[8 + k][n];
+        }
+    }
+
+    // Independent hardware simulation of Volta `mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32`.
+    let volta_m8n8k4_row_row = |d: &mut [[f32; 8]; 32], a: &[[f32; 4]; 32], b: &[[f32; 4]; 32]| {
+        for q in 0..4 {
+            let mut aa = [[0.0f32; 4]; 8];
+            let mut bb = [[0.0f32; 8]; 4];
+            let mut cc = [[0.0f32; 8]; 8];
+            for h in 0..2 {
+                for k in 0..4 {
+                    let lane = 16 * h + 4 * q + k;
+                    for i in 0..4 {
+                        aa[k + 4 * h][i] = a[lane][i];
+                        bb[k][i + 4 * h] = b[lane][i];
+                    }
+                    for i in 0..8 {
+                        cc[(k & 1) + (i & 2) + 4 * h][(i & 4) + (k & 2) + (i & 1)] = d[lane][i];
+                    }
+                }
+            }
+            let mut dd = cc;
+            for r in 0..8 {
+                for c in 0..8 {
+                    let mut sum = cc[r][c];
+                    for kk in 0..4 {
+                        sum += aa[r][kk] * bb[kk][c];
+                    }
+                    dd[r][c] = sum;
+                }
+            }
+            for h in 0..2 {
+                for k in 0..4 {
+                    let lane = 16 * h + 4 * q + k;
+                    for i in 0..8 {
+                        d[lane][i] = dd[(k & 1) + (i & 2) + 4 * h][(i & 4) + (k & 2) + (i & 1)];
+                    }
+                }
+            }
+        }
+    };
+
+    let mut d = [[0.0f32; 8]; 32];
+    // K-step 1: same ldmatrix.x4.trans (k=0..7 using yp01 & yts02, then k=8..15 using yp23 & yts13).
+    for (a_sel, b_sel_0, b_sel_1) in [(yp01, yts02_0, yts02_1), (yp23, yts13_0, yts13_1)] {
+        for (half, b_sel) in [(0usize, b_sel_0), (1usize, b_sel_1)] {
+            let a_frag: [[f32; 4]; 32] = std::array::from_fn(|l| {
+                let row = smem_a[a_sel[l] as usize];
+                [row[4 * half], row[4 * half + 1], row[4 * half + 2], row[4 * half + 3]]
+            });
+            let b_frag: [[f32; 4]; 32] = std::array::from_fn(|l| {
+                let row = smem_b1[b_sel[l] as usize];
+                let col0 = (yco[l] as usize) / 2;
+                [row[col0], row[col0 + 1], row[col0 + 2], row[col0 + 3]]
+            });
+            volta_m8n8k4_row_row(&mut d, &a_frag, &b_frag);
+        }
+    }
+
+    // Q-layout `mul.f32`: each lane L permutes alpha via `%vf_yq` and multiplies all 8 accumulators.
+    for l in 0..32 {
+        let a_q = alpha_turing[yq[l] as usize];
+        for slot in &mut d[l] {
+            *slot *= a_q;
+        }
+    }
+
+    // K-step 2: split ldmatrix.x2.trans (`h=0` loads smem_b2x, `h=1` loads smem_b2y).
+    for (a_sel, b_sel_0, b_sel_1) in [(yp01, ytr0_0, ytr0_1), (yp23, ytr1_0, ytr1_1)] {
+        for (half, b_sel) in [(0usize, b_sel_0), (1usize, b_sel_1)] {
+            let a_frag: [[f32; 4]; 32] = std::array::from_fn(|l| {
+                let row = smem_a[a_sel[l] as usize];
+                [row[4 * half], row[4 * half + 1], row[4 * half + 2], row[4 * half + 3]]
+            });
+            let b_frag: [[f32; 4]; 32] = std::array::from_fn(|l| {
+                let row = if l < 16 {
+                    smem_b2x[b_sel[l] as usize]
+                } else {
+                    smem_b2y[b_sel[l] as usize]
+                };
+                let col0 = (yco[l] as usize) / 2;
+                [row[col0], row[col0 + 1], row[col0 + 2], row[col0 + 3]]
+            });
+            volta_m8n8k4_row_row(&mut d, &a_frag, &b_frag);
+        }
+    }
+
+    // Shuffle back to Turing layout using emitted `%vf_yt` and compare all 256 outputs against reference!
+    let mut max_diff = 0.0f32;
+    for t in 0..32 {
+        let src_lane = yt[t] as usize;
+        for i in 0..8 {
+            let got = d[src_lane][i];
+            let j = i & 3;
+            let row = t / 4 + 8 * (j >> 1);
+            let col = 2 * (t % 4) + (j & 1);
+            let (b1, b2) = if i < 4 { (&bx1, &bx2) } else { (&by1, &by2) };
+            let dot1: f32 = (0..16).map(|k| a_mat[row][k] * b1[k][col]).sum();
+            let dot2: f32 = (0..16).map(|k| a_mat[row][k] * b2[k][col]).sum();
+            let want = dot1 * alpha_turing[t] + dot2;
+            max_diff = max_diff.max((got - want).abs());
+        }
+    }
+    assert!(max_diff < 1e-5, "32-lane pair_trans_b simulation max_diff={max_diff}");
+}
+
+#[test]
+fn deferred_ldmatrix_loads_emit_at_mma_when_unchanged_and_eager_when_changed() {
+    // 8 hoisted ldmatrix instructions feeding 8 paired m16n8k16 products (16 pair operands >= 8).
+    let make = |barrier: &str| {
+        format!(
+            "{{
+\t.reg .b32 %a<16>, %b<16>, %d<16>, %p<8>;
+\tmov.b32 %d0, 0f00000000; mov.b32 %d1, %d0; mov.b32 %d2, %d0; mov.b32 %d3, %d0;
+\tmov.b32 %d4, %d0; mov.b32 %d5, %d0; mov.b32 %d6, %d0; mov.b32 %d7, %d0;
+\tmov.b32 %d8, %d0; mov.b32 %d9, %d0; mov.b32 %d10, %d0; mov.b32 %d11, %d0;
+\tmov.b32 %d12, %d0; mov.b32 %d13, %d0; mov.b32 %d14, %d0; mov.b32 %d15, %d0;
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a0, %a1, %a2, %a3}}, [%p0];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a4, %a5, %a6, %a7}}, [%p1];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a8, %a9, %a10, %a11}}, [%p2];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a12, %a13, %a14, %a15}}, [%p3];
+\tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%b0, %b1, %b2, %b3}}, [%p4];
+\tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%b4, %b5, %b6, %b7}}, [%p5];
+\tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%b8, %b9, %b10, %b11}}, [%p6];
+\tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%b12, %b13, %b14, %b15}}, [%p7];
+{barrier}
+\tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d0, %d1, %d2, %d3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};
+\tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d4, %d5, %d6, %d7}}, {{%a0, %a1, %a2, %a3}}, {{%b4, %b5}}, {{%d4, %d5, %d6, %d7}};
+\tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d8, %d9, %d10, %d11}}, {{%a4, %a5, %a6, %a7}}, {{%b0, %b1}}, {{%d8, %d9, %d10, %d11}};
+\tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d12, %d13, %d14, %d15}}, {{%a4, %a5, %a6, %a7}}, {{%b4, %b5}}, {{%d12, %d13, %d14, %d15}};
+\tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d0, %d1, %d2, %d3}}, {{%a8, %a9, %a10, %a11}}, {{%b8, %b9}}, {{%d0, %d1, %d2, %d3}};
+\tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d4, %d5, %d6, %d7}}, {{%a8, %a9, %a10, %a11}}, {{%b12, %b13}}, {{%d4, %d5, %d6, %d7}};
+\tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d8, %d9, %d10, %d11}}, {{%a12, %a13, %a14, %a15}}, {{%b8, %b9}}, {{%d8, %d9, %d10, %d11}};
+\tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%d12, %d13, %d14, %d15}}, {{%a12, %a13, %a14, %a15}}, {{%b12, %b13}}, {{%d12, %d13, %d14, %d15}};
+\tret;
+}}"
+        )
+    };
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: true,
+        ..Default::default()
+    };
+    let deferred = body(&make(""), 64, opts).unwrap().0;
+    // Deferred split-B QTransCols merges both halves with `selp` into unguarded `ld.shared.v2.u32` (0 predicated loads!).
+    assert_eq!(count(&deferred, "@!%vf_p16 ld.shared"), 0, "{deferred}");
+    assert_eq!(count(&deferred, "@%vf_p16 ld.shared"), 0, "{deferred}");
+    // Subsequent pairs reuse cached QTransCols, and later A/B loads appear AFTER the first `mma.sync`.
+    let first_mma = deferred.find("mma.sync.aligned.m8n8k4.row.row").unwrap();
+    let last_ld = deferred.rfind("ld.shared.v4.u32").unwrap();
+    assert!(last_ld > first_mma, "expected deferred loads after first mma:\n{deferred}");
+
+    // With an intervening `st.shared.u32`, loads MUST stay eager before the store!
+    let eager = body(&make("\tst.shared.u32 [%p0], %d0;"), 64, opts).unwrap().0;
+    let store_at = eager.find("st.shared.u32 [%p0], %d0;").unwrap();
+    let last_eager_ld = eager.rfind("ld.shared.v4.u32").unwrap();
+    assert!(last_eager_ld < store_at, "loads must precede st.shared:\n{eager}");
+    assert!(count(&eager, "@!%vf_p16 ld.shared.v2.u32") > 0, "{eager}");
+}
+
+#[test]
+fn multi_def_loop_carried_int8_ldmatrix_elides_shuffles_and_rejects_hazards() {
+    let make = |tail_hazard: &str| {
+        format!(
+            "{{
+\t.reg .b32 %a<4>, %b<4>, %d<2>, %p0, %p1, %k;
+\t.reg .pred %more;
+\tbar.sync 0;
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a0, %a1, %a2, %a3}}, [%p0];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%b0, %b1, %b2, %b3}}, [%p1];
+$L__loop:
+\tmma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {{%d0, %d1}}, {{%a0}}, {{%b0}}, {{%d0, %d1}};
+\tmma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {{%d0, %d1}}, {{%a1}}, {{%b1}}, {{%d0, %d1}};
+\tmma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {{%d0, %d1}}, {{%a2}}, {{%b2}}, {{%d0, %d1}};
+\tmma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {{%d0, %d1}}, {{%a3}}, {{%b3}}, {{%d0, %d1}};
+\tst.shared.u32 [%p0], %d0;
+\tbar.sync 0;
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a0, %a1, %a2, %a3}}, [%p0];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%b0, %b1, %b2, %b3}}, [%p1];
+{tail_hazard}
+\tadd.s32 %k, %k, -1;
+\tsetp.gt.s32 %more, %k, 0;
+\t@%more bra $L__loop;
+\tret;
+}}"
+        )
+    };
+    let opts = Options {
+        aligned_rows: true,
+        fast_int8_sat: true,
+        ..Default::default()
+    };
+    // Clean Stage-0 double-buffered loop: zero Turing loads and zero %vf_ia/%vf_ib gather shuffles!
+    let clean = body(&make(""), 64, opts).unwrap().0;
+    assert_eq!(count(&clean, "%vf_ia"), 0, "{clean}");
+    assert_eq!(count(&clean, "%vf_ib"), 0, "{clean}");
+    assert_eq!(count(&clean, "ld.shared.u32 %a"), 0, "{clean}");
+    assert_eq!(count(&clean, "ld.shared.u32 %b"), 0, "{clean}");
+    assert!(count(&clean, "ld.shared.v2.u32 ") >= 6, "{clean}");
+    assert!(undeclared(&clean).is_empty(), "{:?}", undeclared(&clean));
+
+    // Hazard on back-edge (`bar.sync 0` or `st.shared.u32` after tail ldmatrix): MUST reject and gather!
+    for hazard in ["\tbar.sync 0;", "\tst.shared.u32 [%p1], %d1;"] {
+        let guarded = body(&make(hazard), 64, opts).unwrap().0;
+        assert!(count(&guarded, "%vf_ia") > 0, "hazard {hazard} must fall back to A gather:\n{guarded}");
+        assert!(count(&guarded, "%vf_ib") > 0, "hazard {hazard} must fall back to B gather:\n{guarded}");
+        assert!(count(&guarded, "ld.shared.u32 %a0") >= 2, "{guarded}");
+        assert!(undeclared(&guarded).is_empty(), "{:?}", undeclared(&guarded));
+    }
+}
+
+/// Exact IEEE-754 binary16 decode to f32 (handles zero, subnormal, normal, inf, nan).
+fn test_f16_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            let mut m = mant;
+            let mut e = -14i32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            (sign << 31) | (((e + 127) as u32) << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | (0xff << 23) | (mant << 13)
+    } else {
+        (sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Exact IEEE-754 binary16 round-to-nearest-even encode from f32.
+fn test_f32_to_f16_rn(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return if mant != 0 { sign | 0x7e00 } else { sign | 0x7c00 };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let full = 0x0080_0000 | mant;
+        let shift = (-14 - unbiased) + 13;
+        let half_bit = 1u32 << (shift - 1);
+        let low_mask = (1u32 << shift) - 1;
+        let mut q = full >> shift;
+        let rem = full & low_mask;
+        if rem > half_bit || (rem == half_bit && (q & 1) != 0) {
+            q += 1;
+        }
+        return sign | (q as u16);
+    }
+    let h_exp = (unbiased + 15) as u32;
+    let rem = mant & 0x1fff;
+    let mut q = mant >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0) {
+        q += 1;
+    }
+    if q == 0x0400 {
+        let next_exp = h_exp + 1;
+        if next_exp >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | ((next_exp as u16) << 10);
+    }
+    sign | ((h_exp as u16) << 10) | (q as u16)
+}
+
+/// Execute a lowered PTX function body across all 32 lanes of a warp on the host, verifying every
+/// emitted instruction (bit ops, `prmt`, `add.rn.f16x2`, `mul.rn.f16x2`, `lop3`, `shfl`, `vote`,
+/// `bra`, `ld.shared`, `mma.m8n8k4.{row.col,col.row}.f32.f16.f16.f32`, `fma.rn.f32`, `cvt.rni.s32.f32`,
+/// `add{.sat}.s32`, etc.).
+fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32]) -> HashMap<String, [u32; 32]> {
+    let mut regs = init_regs;
+    let mut lines: Vec<&str> = Vec::new();
+    let mut labels: HashMap<&str, usize> = HashMap::new();
+    for raw in body.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t == "{" || t == "}" || t.starts_with("//") {
+            continue;
+        }
+        if let Some(lbl) = t.strip_suffix(':') {
+            labels.insert(lbl, lines.len());
+            continue;
+        }
+        for part in t.split(';') {
+            let s = part.trim();
+            if s.is_empty() || s == "{" || s == "}" || s.starts_with(".reg ") {
+                continue;
+            }
+            lines.push(s);
+        }
+    }
+
+    let eval_u32 = |regs: &HashMap<String, [u32; 32]>, op: &str, lane: usize| -> u32 {
+        let op = op.trim();
+        if op == "%laneid" {
+            return lane as u32;
+        }
+        if let Some(v) = regs.get(op) {
+            return v[lane];
+        }
+        if let Some(hex) = op.strip_prefix("0f").or_else(|| op.strip_prefix("0F")) {
+            return u32::from_str_radix(hex, 16).unwrap();
+        }
+        if let Some(hex) = op.strip_prefix("0x").or_else(|| op.strip_prefix("0X")) {
+            return u32::from_str_radix(hex, 16).unwrap();
+        }
+        if let Some(neg) = op.strip_prefix('-') {
+            return (-(neg.parse::<i64>().unwrap())) as u32;
+        }
+        op.parse::<u32>()
+            .unwrap_or_else(|e| panic!("cannot parse operand `{op}`: {e}"))
+    };
+
+    let prmt = |a: u32, b: u32, sel: u32| -> u32 {
+        let bytes = [
+            a & 0xff,
+            (a >> 8) & 0xff,
+            (a >> 16) & 0xff,
+            (a >> 24) & 0xff,
+            b & 0xff,
+            (b >> 8) & 0xff,
+            (b >> 16) & 0xff,
+            (b >> 24) & 0xff,
+        ];
+        let mut out = 0u32;
+        for i in 0..4 {
+            let s = (sel >> (4 * i)) & 0xf;
+            let idx = (s & 7) as usize;
+            let val = if (s & 8) != 0 {
+                if (bytes[idx] & 0x80) != 0 { 0xff } else { 0x00 }
+            } else {
+                bytes[idx]
+            };
+            out |= val << (8 * i);
+        }
+        out
+    };
+
+    let lop3 = |a: u32, b: u32, c: u32, imm: u32| -> u32 {
+        let mut out = 0u32;
+        for bit in 0..32 {
+            let idx = (((a >> bit) & 1) << 2) | (((b >> bit) & 1) << 1) | ((c >> bit) & 1);
+            if ((imm >> idx) & 1) != 0 {
+                out |= 1 << bit;
+            }
+        }
+        out
+    };
+
+    let mut pc = 0usize;
+    let mut steps = 0usize;
+    while pc < lines.len() {
+        steps += 1;
+        assert!(steps < 50_000, "simulator loop exceeded 50,000 steps at pc={pc}: {}", lines[pc]);
+        let mut stmt = lines[pc];
+        let mut guard: Option<(&str, bool)> = None;
+        if let Some(rest) = stmt.strip_prefix('@') {
+            let (pred_tok, tail) = rest.split_once(char::is_whitespace).unwrap();
+            let (neg, pname) = match pred_tok.strip_prefix('!') {
+                Some(p) => (true, p),
+                None => (false, pred_tok),
+            };
+            guard = Some((pname, neg));
+            stmt = tail.trim();
+        }
+        let lane_active = |regs: &HashMap<String, [u32; 32]>, lane: usize| -> bool {
+            match guard {
+                None => true,
+                Some((p, neg)) => (regs.get(p).map_or(0, |v| v[lane]) != 0) ^ neg,
+            }
+        };
+        if stmt == "ret" || stmt == "exit" {
+            break;
+        }
+        if stmt == "trap" {
+            panic!("simulator hit trap at pc={pc}");
+        }
+        let (opcode, operands_str) = stmt.split_once(char::is_whitespace).unwrap_or((stmt, ""));
+        let ops = scan::split_operands(operands_str);
+
+        if opcode == "bra" || opcode == "bra.uni" {
+            let taken: Vec<bool> = (0..32).map(|l| lane_active(&regs, l)).collect();
+            assert!(
+                taken.iter().all(|&t| t == taken[0]),
+                "non-uniform branch `{stmt}` in warp simulator"
+            );
+            if taken[0] {
+                pc = *labels.get(ops[0]).unwrap_or_else(|| panic!("unknown label {}", ops[0]));
+            } else {
+                pc += 1;
+            }
+            continue;
+        }
+
+        if opcode.starts_with("mma.sync.aligned.m8n8k4.") {
+            let col_row = opcode.contains(".col.row.");
+            let d_vec = scan::vector(ops[0]).unwrap();
+            let a_vec = scan::vector(ops[1]).unwrap();
+            let b_vec = scan::vector(ops[2]).unwrap();
+            let c_vec = scan::vector_with(ops[3], |_| true).unwrap();
+            let unpack2 = |w: u32| [test_f16_to_f32((w & 0xffff) as u16), test_f16_to_f32((w >> 16) as u16)];
+            let a_f: [[f32; 4]; 32] = std::array::from_fn(|l| {
+                let p0 = unpack2(eval_u32(&regs, a_vec[0], l));
+                let p1 = unpack2(eval_u32(&regs, a_vec[1], l));
+                [p0[0], p0[1], p1[0], p1[1]]
+            });
+            let b_f: [[f32; 4]; 32] = std::array::from_fn(|l| {
+                let p0 = unpack2(eval_u32(&regs, b_vec[0], l));
+                let p1 = unpack2(eval_u32(&regs, b_vec[1], l));
+                [p0[0], p0[1], p1[0], p1[1]]
+            });
+            let c_f: [[f32; 8]; 32] = std::array::from_fn(|l| {
+                std::array::from_fn(|i| f32::from_bits(eval_u32(&regs, c_vec[i], l)))
+            });
+            let mut out = [[0.0f32; 8]; 32];
+            for q in 0..4 {
+                let mut aa = [[0.0f32; 4]; 8];
+                let mut bb = [[0.0f32; 8]; 4];
+                let mut cc = [[0.0f32; 8]; 8];
+                for h in 0..2 {
+                    for k in 0..4 {
+                        let lane = 16 * h + 4 * q + k;
+                        if col_row {
+                            for i in 0..4 {
+                                aa[i + 4 * h][k] = a_f[lane][i];
+                                bb[k][i + 4 * h] = b_f[lane][i];
+                            }
+                        } else {
+                            // row.col
+                            for i in 0..4 {
+                                aa[k + 4 * h][i] = a_f[lane][i];
+                                bb[i][k + 4 * h] = b_f[lane][i];
+                            }
+                        }
+                        for i in 0..8 {
+                            cc[(k & 1) + (i & 2) + 4 * h][(i & 4) + (k & 2) + (i & 1)] = c_f[lane][i];
+                        }
+                    }
+                }
+                let mut dd = cc;
+                for r in 0..8 {
+                    for c in 0..8 {
+                        let mut sum = cc[r][c];
+                        for kk in 0..4 {
+                            sum += aa[r][kk] * bb[kk][c];
+                        }
+                        dd[r][c] = sum;
+                    }
+                }
+                for h in 0..2 {
+                    for k in 0..4 {
+                        let lane = 16 * h + 4 * q + k;
+                        for i in 0..8 {
+                            out[lane][i] = dd[(k & 1) + (i & 2) + 4 * h][(i & 4) + (k & 2) + (i & 1)];
+                        }
+                    }
+                }
+            }
+            for (i, &d_name) in d_vec.iter().enumerate() {
+                let arr: [u32; 32] = std::array::from_fn(|l| out[l][i].to_bits());
+                regs.insert(d_name.to_string(), arr);
+            }
+            pc += 1;
+            continue;
+        }
+
+        if opcode.starts_with("ld.shared.") || opcode.starts_with("ld.volatile.shared.") {
+            let addr_op = ops[1].trim().strip_prefix('[').unwrap().strip_suffix(']').unwrap();
+            let (base, off) = match addr_op.split_once('+') {
+                Some((b, o)) => (b.trim(), o.trim().parse::<u32>().unwrap()),
+                None => (addr_op.trim(), 0),
+            };
+            if opcode.ends_with(".v4.u32") {
+                let dsts = scan::vector(ops[0]).unwrap();
+                let mut outs: [[u32; 32]; 4] = std::array::from_fn(|i| *regs.get(dsts[i]).unwrap_or(&[0; 32]));
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let byte_addr = eval_u32(&regs, base, l) + off;
+                        assert_eq!(byte_addr % 16, 0, "unaligned v4 load at {byte_addr}");
+                        let w = (byte_addr / 4) as usize;
+                        for i in 0..4 {
+                            outs[i][l] = smem[w + i];
+                        }
+                    }
+                }
+                for (i, &d) in dsts.iter().enumerate() {
+                    regs.insert(d.to_string(), outs[i]);
+                }
+            } else if opcode.ends_with(".u32") {
+                let dst = ops[0];
+                let mut out = *regs.get(dst).unwrap_or(&[0; 32]);
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let byte_addr = eval_u32(&regs, base, l) + off;
+                        assert_eq!(byte_addr % 4, 0, "unaligned u32 load at {byte_addr}");
+                        out[l] = smem[(byte_addr / 4) as usize];
+                    }
+                }
+                regs.insert(dst.to_string(), out);
+            } else if opcode.ends_with(".u8") {
+                let dst = ops[0];
+                let mut out = *regs.get(dst).unwrap_or(&[0; 32]);
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let byte_addr = eval_u32(&regs, base, l) + off;
+                        let word = smem[(byte_addr / 4) as usize];
+                        out[l] = (word >> ((byte_addr % 4) * 8)) & 0xff;
+                    }
+                }
+                regs.insert(dst.to_string(), out);
+            } else {
+                panic!("unsupported ld opcode in sim: `{stmt}`");
+            }
+            pc += 1;
+            continue;
+        }
+
+        // Vector pack/unpack via `mov.b32 {lo, hi}, src` or `mov.b32 dst, {lo, hi}`.
+        if opcode == "mov.b32" && ops[0].starts_with('{') {
+            let dsts = scan::vector(ops[0]).unwrap();
+            let mut lo = *regs.get(dsts[0]).unwrap_or(&[0; 32]);
+            let mut hi = *regs.get(dsts[1]).unwrap_or(&[0; 32]);
+            for l in 0..32 {
+                if lane_active(&regs, l) {
+                    let v = eval_u32(&regs, ops[1], l);
+                    lo[l] = v & 0xffff;
+                    hi[l] = (v >> 16) & 0xffff;
+                }
+            }
+            regs.insert(dsts[0].to_string(), lo);
+            regs.insert(dsts[1].to_string(), hi);
+            pc += 1;
+            continue;
+        }
+        if opcode == "mov.b32" && ops[1].starts_with('{') {
+            let srcs = scan::vector(ops[1]).unwrap();
+            let dst = ops[0];
+            let mut out = *regs.get(dst).unwrap_or(&[0; 32]);
+            for l in 0..32 {
+                if lane_active(&regs, l) {
+                    let lo = eval_u32(&regs, srcs[0], l) & 0xffff;
+                    let hi = eval_u32(&regs, srcs[1], l) & 0xffff;
+                    out[l] = lo | (hi << 16);
+                }
+            }
+            regs.insert(dst.to_string(), out);
+            pc += 1;
+            continue;
+        }
+
+        let dst = ops[0];
+        let mut out = *regs.get(dst).unwrap_or(&[0; 32]);
+        let test_f32_to_f16_rz = |val: f32| -> u16 {
+            let bits = val.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32;
+            let frac = bits & 0x7fffff;
+            if exp == 255 {
+                if frac != 0 {
+                    return sign | 0x7e00;
+                }
+                return sign | 0x7c00;
+            }
+            let new_exp = exp - 112;
+            if new_exp >= 31 {
+                return sign | 0x7bff;
+            }
+            if new_exp <= 0 {
+                if new_exp < -10 {
+                    return sign;
+                }
+                let mant = (frac | 0x800000) >> (14 - new_exp);
+                return sign | (mant as u16);
+            }
+            sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
+        };
+        match opcode {
+            "mov.u32" | "mov.b32" | "mov.s32" | "mov.f32" | "mov.b16" | "mov.u16" => {
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        out[l] = eval_u32(&regs, ops[1], l);
+                    }
+                }
+            }
+            "mad.lo.u32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l)
+                        .wrapping_mul(eval_u32(&regs, ops[2], l))
+                        .wrapping_add(eval_u32(&regs, ops[3], l));
+                }
+            }
+            "dp4a.s32.s32" | "dp4a.s32.u32" | "dp4a.u32.s32" | "dp4a.u32.u32" => {
+                let sa = opcode.starts_with("dp4a.s32.");
+                let sb = opcode.ends_with(".s32");
+                for l in 0..32 {
+                    let a = eval_u32(&regs, ops[1], l);
+                    let b = eval_u32(&regs, ops[2], l);
+                    let mut acc = eval_u32(&regs, ops[3], l) as i32;
+                    for i in 0..4 {
+                        let ba = ((a >> (8 * i)) & 0xff) as u8;
+                        let bb = ((b >> (8 * i)) & 0xff) as u8;
+                        let va = if sa { (ba as i8) as i32 } else { ba as i32 };
+                        let vb = if sb { (bb as i8) as i32 } else { bb as i32 };
+                        acc = acc.wrapping_add(va * vb);
+                    }
+                    out[l] = acc as u32;
+                }
+            }
+            "cvt.u32.u16" => {
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        out[l] = eval_u32(&regs, ops[1], l) & 0xffff;
+                    }
+                }
+            }
+            "cvt.u16.u32" => {
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        out[l] = eval_u32(&regs, ops[1], l) & 0xffff;
+                    }
+                }
+            }
+            "cvt.f32.f16" => {
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let h = eval_u32(&regs, ops[1], l) as u16;
+                        // Match Volta hardware: f16 NaN canonicalizes to +0x7fffffff.
+                        out[l] = if (h & 0x7fff) > 0x7c00 {
+                            0x7fffffff
+                        } else {
+                            test_f16_to_f32(h).to_bits()
+                        };
+                    }
+                }
+            }
+            "cvt.rn.f16.f32" => {
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        out[l] = test_f32_to_f16_rn(f32::from_bits(eval_u32(&regs, ops[1], l))) as u32;
+                    }
+                }
+            }
+            "cvt.rz.f16.f32" => {
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        out[l] = test_f32_to_f16_rz(f32::from_bits(eval_u32(&regs, ops[1], l))) as u32;
+                    }
+                }
+            }
+            "abs.f32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l) & 0x7fffffff;
+                }
+            }
+            "mul.f32" => {
+                for l in 0..32 {
+                    let a = f32::from_bits(eval_u32(&regs, ops[1], l));
+                    let b = f32::from_bits(eval_u32(&regs, ops[2], l));
+                    out[l] = (a * b).to_bits();
+                }
+            }
+            "min.f32" | "max.f32" | "min.ftz.f32" | "max.ftz.f32" => {
+                let ftz = opcode.contains(".ftz.");
+                let is_min = opcode.starts_with("min.");
+                let flush = |u: u32| -> f32 {
+                    if ftz && (u & 0x7f80_0000) == 0 {
+                        f32::from_bits(u & 0x8000_0000)
+                    } else {
+                        f32::from_bits(u)
+                    }
+                };
+                for l in 0..32 {
+                    let a = flush(eval_u32(&regs, ops[1], l));
+                    let b = flush(eval_u32(&regs, ops[2], l));
+                    let r = match (a.is_nan(), b.is_nan()) {
+                        (true, true) => 0x7fff_ffffu32,
+                        (true, false) => b.to_bits(),
+                        (false, true) => a.to_bits(),
+                        (false, false) => {
+                            if a == 0.0 && b == 0.0 {
+                                // PTX IEEE-754: min(+0, -0) = -0, max(+0, -0) = +0.
+                                if is_min {
+                                    a.to_bits() | b.to_bits()
+                                } else {
+                                    a.to_bits() & b.to_bits()
+                                }
+                            } else if (is_min && a < b) || (!is_min && a > b) {
+                                a.to_bits()
+                            } else {
+                                b.to_bits()
+                            }
+                        }
+                    };
+                    out[l] = r;
+                }
+            }
+            "setp.lt.u32" => {
+                for l in 0..32 {
+                    out[l] = u32::from(eval_u32(&regs, ops[1], l) < eval_u32(&regs, ops[2], l));
+                }
+            }
+            "setp.nan.f32" => {
+                for l in 0..32 {
+                    let a = f32::from_bits(eval_u32(&regs, ops[1], l));
+                    let b = f32::from_bits(eval_u32(&regs, ops[2], l));
+                    out[l] = u32::from(a.is_nan() || b.is_nan());
+                }
+            }
+            "setp.neu.f32" => {
+                for l in 0..32 {
+                    let a = f32::from_bits(eval_u32(&regs, ops[1], l));
+                    let b = f32::from_bits(eval_u32(&regs, ops[2], l));
+                    out[l] = u32::from(a.is_nan() || b.is_nan() || a != b);
+                }
+            }
+            "selp.f32" => {
+                for l in 0..32 {
+                    out[l] = if eval_u32(&regs, ops[3], l) != 0 {
+                        eval_u32(&regs, ops[1], l)
+                    } else {
+                        eval_u32(&regs, ops[2], l)
+                    };
+                }
+            }
+            "and.b32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l) & eval_u32(&regs, ops[2], l);
+                }
+            }
+            "or.b32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l) | eval_u32(&regs, ops[2], l);
+                }
+            }
+            "xor.b32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l) ^ eval_u32(&regs, ops[2], l);
+                }
+            }
+            "shl.b32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l).wrapping_shl(eval_u32(&regs, ops[2], l));
+                }
+            }
+            "shr.u32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l).wrapping_shr(eval_u32(&regs, ops[2], l));
+                }
+            }
+            "shf.l.wrap.b32" => {
+                for l in 0..32 {
+                    let lo = eval_u32(&regs, ops[1], l);
+                    let hi = eval_u32(&regs, ops[2], l);
+                    let sh = eval_u32(&regs, ops[3], l) & 31;
+                    let wide = ((hi as u64) << 32) | (lo as u64);
+                    out[l] = ((wide << sh) >> 32) as u32;
+                }
+            }
+            "bfi.b32" => {
+                for l in 0..32 {
+                    let f = eval_u32(&regs, ops[1], l);
+                    let b = eval_u32(&regs, ops[2], l);
+                    let pos = eval_u32(&regs, ops[3], l);
+                    let len = eval_u32(&regs, ops[4], l);
+                    let mask = ((1u32 << len) - 1) << pos;
+                    out[l] = (b & !mask) | ((f << pos) & mask);
+                }
+            }
+            "add.u32" | "add.s32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l).wrapping_add(eval_u32(&regs, ops[2], l));
+                }
+            }
+            "add.sat.s32" => {
+                for l in 0..32 {
+                    let a = eval_u32(&regs, ops[1], l) as i32;
+                    let b = eval_u32(&regs, ops[2], l) as i32;
+                    out[l] = a.saturating_add(b) as u32;
+                }
+            }
+            "sub.u32" => {
+                for l in 0..32 {
+                    out[l] = eval_u32(&regs, ops[1], l).wrapping_sub(eval_u32(&regs, ops[2], l));
+                }
+            }
+            "prmt.b32" => {
+                for l in 0..32 {
+                    out[l] = prmt(
+                        eval_u32(&regs, ops[1], l),
+                        eval_u32(&regs, ops[2], l),
+                        eval_u32(&regs, ops[3], l),
+                    );
+                }
+            }
+            "lop3.b32" => {
+                for l in 0..32 {
+                    out[l] = lop3(
+                        eval_u32(&regs, ops[1], l),
+                        eval_u32(&regs, ops[2], l),
+                        eval_u32(&regs, ops[3], l),
+                        eval_u32(&regs, ops[4], l),
+                    );
+                }
+            }
+            "add.rn.f16x2" => {
+                for l in 0..32 {
+                    let a = eval_u32(&regs, ops[1], l);
+                    let b = eval_u32(&regs, ops[2], l);
+                    let lo = test_f32_to_f16_rn(test_f16_to_f32(a as u16) + test_f16_to_f32(b as u16));
+                    let hi = test_f32_to_f16_rn(test_f16_to_f32((a >> 16) as u16) + test_f16_to_f32((b >> 16) as u16));
+                    out[l] = (lo as u32) | ((hi as u32) << 16);
+                }
+            }
+            "mul.rn.f16x2" => {
+                for l in 0..32 {
+                    let a = eval_u32(&regs, ops[1], l);
+                    let b = eval_u32(&regs, ops[2], l);
+                    let lo = test_f32_to_f16_rn(test_f16_to_f32(a as u16) * test_f16_to_f32(b as u16));
+                    let hi = test_f32_to_f16_rn(test_f16_to_f32((a >> 16) as u16) * test_f16_to_f32((b >> 16) as u16));
+                    out[l] = (lo as u32) | ((hi as u32) << 16);
+                }
+            }
+            "fma.rn.f32" => {
+                for l in 0..32 {
+                    let a = f32::from_bits(eval_u32(&regs, ops[1], l));
+                    let b = f32::from_bits(eval_u32(&regs, ops[2], l));
+                    let c = f32::from_bits(eval_u32(&regs, ops[3], l));
+                    out[l] = a.mul_add(b, c).to_bits();
+                }
+            }
+            "cvt.rni.s32.f32" => {
+                for l in 0..32 {
+                    let f = f32::from_bits(eval_u32(&regs, ops[1], l));
+                    let r = f.round_ties_even();
+                    out[l] = (r as i32) as u32;
+                }
+            }
+            "setp.ne.b32" | "setp.ne.u32" => {
+                for l in 0..32 {
+                    out[l] = u32::from(eval_u32(&regs, ops[1], l) != eval_u32(&regs, ops[2], l));
+                }
+            }
+            "setp.eq.u32" => {
+                for l in 0..32 {
+                    out[l] = u32::from(eval_u32(&regs, ops[1], l) == eval_u32(&regs, ops[2], l));
+                }
+            }
+            "selp.b32" => {
+                for l in 0..32 {
+                    out[l] = if eval_u32(&regs, ops[3], l) != 0 {
+                        eval_u32(&regs, ops[1], l)
+                    } else {
+                        eval_u32(&regs, ops[2], l)
+                    };
+                }
+            }
+            "vote.sync.any.pred" => {
+                let any = (0..32).any(|l| eval_u32(&regs, ops[1], l) != 0);
+                out = [u32::from(any); 32];
+            }
+            "shfl.sync.idx.b32" => {
+                let src: [u32; 32] = std::array::from_fn(|l| eval_u32(&regs, ops[1], l));
+                for l in 0..32 {
+                    let idx = (eval_u32(&regs, ops[2], l) & 31) as usize;
+                    out[l] = src[idx];
+                }
+            }
+            "shfl.sync.bfly.b32" => {
+                let src: [u32; 32] = std::array::from_fn(|l| eval_u32(&regs, ops[1], l));
+                for l in 0..32 {
+                    let mask = (eval_u32(&regs, ops[2], l) & 31) as usize;
+                    out[l] = src[l ^ mask];
+                }
+            }
+            _ => panic!("unhandled opcode in sim_warp_ptx: `{stmt}`"),
+        }
+        regs.insert(dst.to_string(), out);
+        pc += 1;
+    }
+    regs
+}
+
+#[test]
+fn int8_tc_conversion_is_bit_exact_for_all_256_s8_and_256_u8_values() {
+    // Verify the exact emitted PTX sequence for all 256 s8 (-128..=127) and all 256 u8 (0..=255).
+    for (signed, bias) in [(true, 0xe480_e480u32), (false, 0xe400_e400u32)] {
+        for base in (0..256u32).step_by(4) {
+            let word = base | ((base + 1) << 8) | ((base + 2) << 16) | ((base + 3) << 24);
+            let t = if signed { word ^ 0x8080_8080 } else { word };
+            let prmt_pair = |b0: u32, b1: u32| -> u32 {
+                let h0 = 0x6400 | (b0 & 0xff);
+                let h1 = 0x6400 | (b1 & 0xff);
+                h0 | (h1 << 16)
+            };
+            let lo_raw = prmt_pair(t, t >> 8);
+            let hi_raw = prmt_pair(t >> 16, t >> 24);
+            let add_f16x2 = |x: u32, y: u32| -> [f32; 2] {
+                [
+                    test_f16_to_f32(test_f32_to_f16_rn(
+                        test_f16_to_f32(x as u16) + test_f16_to_f32(y as u16),
+                    )),
+                    test_f16_to_f32(test_f32_to_f16_rn(
+                        test_f16_to_f32((x >> 16) as u16) + test_f16_to_f32((y >> 16) as u16),
+                    )),
+                ]
+            };
+            let [v0, v1] = add_f16x2(lo_raw, bias);
+            let [v2, v3] = add_f16x2(hi_raw, bias);
+            let got = [v0, v1, v2, v3];
+            for i in 0..4 {
+                let byte = (base + i as u32) as u8;
+                let want = if signed { (byte as i8) as f32 } else { byte as f32 };
+                assert_eq!(got[i], want, "signed={signed} byte={byte}: got={} want={want}", got[i]);
+            }
+        }
+    }
+}
+
+#[test]
+fn int8_tc_32_lane_sim_verifies_paired_unpaired_fused_satfinite_and_large_c() {
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        int8_tc: true,
+        ..Default::default()
+    };
+
+    // Deterministic RNG covering full [-128..127] and [0..255] extremes.
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    let mut next_u8 = || -> u8 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 56) as u8
+    };
+    let a_mat: [[u8; 32]; 16] = std::array::from_fn(|r| {
+        std::array::from_fn(|k| match (r + k) % 19 {
+            0 => 0x80, // -128 or 128
+            1 => 0x7f, // 127
+            2 => 0xff, // -1 or 255
+            3 => 0x00, // 0
+            _ => next_u8(),
+        })
+    });
+    let bx_mat: [[u8; 8]; 32] = std::array::from_fn(|k| std::array::from_fn(|n| if (k + n) % 17 == 0 { 0x80 } else { next_u8() }));
+    let by_mat: [[u8; 8]; 32] = std::array::from_fn(|k| std::array::from_fn(|n| if (k + n) % 13 == 0 { 0xff } else { next_u8() }));
+
+    let pack4 = |b: [u8; 4]| u32::from_le_bytes(b);
+    let to_i32 = |byte: u8, signed: bool| if signed { (byte as i8) as i32 } else { byte as i32 };
+
+    // Shared memory layout for ldmatrix.x4 A (32 rows x 16 bytes = 128 u32 at offset 0)
+    // and ldmatrix.x4 B (32 rows x 16 bytes = 128 u32 at offset 512 bytes = 128 u32):
+    // B matrices: m=0 (bx k0..15), m=1 (bx k16..31), m=2 (by k0..15), m=3 (by k16..31).
+    let mut smem = vec![0u32; 256];
+    for r in 0..8 {
+        for w in 0..4 {
+            smem[r * 4 + w] = pack4(std::array::from_fn(|i| a_mat[r][4 * w + i]));
+            smem[(8 + r) * 4 + w] = pack4(std::array::from_fn(|i| a_mat[8 + r][4 * w + i]));
+            smem[(16 + r) * 4 + w] = pack4(std::array::from_fn(|i| a_mat[r][16 + 4 * w + i]));
+            smem[(24 + r) * 4 + w] = pack4(std::array::from_fn(|i| a_mat[8 + r][16 + 4 * w + i]));
+        }
+    }
+    for n in 0..8 {
+        for w in 0..4 {
+            smem[128 + n * 4 + w] = pack4(std::array::from_fn(|i| bx_mat[4 * w + i][n]));
+            smem[128 + (8 + n) * 4 + w] = pack4(std::array::from_fn(|i| bx_mat[16 + 4 * w + i][n]));
+            smem[128 + (16 + n) * 4 + w] = pack4(std::array::from_fn(|i| by_mat[4 * w + i][n]));
+            smem[128 + (24 + n) * 4 + w] = pack4(std::array::from_fn(|i| by_mat[16 + 4 * w + i][n]));
+        }
+    }
+
+    // 1. Test ALL four signedness combinations (s8*s8, s8*u8, u8*s8, u8*u8) in BOTH:
+    //    (a) paired ldmatrix m16n8k32 (with large initial C = 1_500_000_000 >> 2^24!)
+    //    (b) paired register-sourced m16n8k32 (qk_int_sv_i8_attn_kernel pattern: A from regs, B from ldmatrix!)
+    //    (c) strict .satfinite near i32::MAX / i32::MIN!
+    for (ta, tb, sa, sb) in [
+        ("s8", "s8", true, true),
+        ("s8", "u8", true, false),
+        ("u8", "s8", false, true),
+        ("u8", "u8", false, false),
+    ] {
+        // (a) Paired ldmatrix m16n8k32 with huge uniform initial C = 1_500_000_000 (far above 2^24!).
+        let ptx_ld = format!(
+            "{{
+\t.reg .b32 %a<4>, %b<4>, %d<8>, %pa, %pb, %out<8>;
+\tmov.s32 %d0, 1500000000; mov.s32 %d1, 1500000000; mov.s32 %d2, 1500000000; mov.s32 %d3, 1500000000;
+\tmov.s32 %d4, -1500000000; mov.s32 %d5, -1500000000; mov.s32 %d6, -1500000000; mov.s32 %d7, -1500000000;
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a0, %a1, %a2, %a3}}, [%pa];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%b0, %b1, %b2, %b3}}, [%pb];
+\tmma.sync.aligned.m16n8k32.row.col.s32.{ta}.{tb}.s32 {{%d0, %d1, %d2, %d3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};
+\tmma.sync.aligned.m16n8k32.row.col.s32.{ta}.{tb}.s32 {{%d4, %d5, %d6, %d7}}, {{%a0, %a1, %a2, %a3}}, {{%b2, %b3}}, {{%d4, %d5, %d6, %d7}};
+\tmov.b32 %out0, %d0; mov.b32 %out1, %d1; mov.b32 %out2, %d2; mov.b32 %out3, %d3;
+\tmov.b32 %out4, %d4; mov.b32 %out5, %d5; mov.b32 %out6, %d6; mov.b32 %out7, %d7;
+\tret;
+}}"
+        );
+        let (lowered, counts) = body(&ptx_ld, 64, opts).unwrap();
+        assert_eq!(counts.tensor, 4);
+        assert_eq!(count(&lowered, "dp4a."), 0, "{lowered}");
+        // Paired m16n8k32: ONLY 8 mma.m8n8k4.row.col for BOTH products (= 4 per m16n8k32)!
+        assert_eq!(count(&lowered, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 8, "{lowered}");
+        assert_eq!(count(&lowered, "ld.shared.u32 "), 0, "{lowered}");
+        assert!(undeclared(&lowered).is_empty(), "{:?}", undeclared(&lowered));
+
+        let mut init = HashMap::new();
+        init.insert("%pa".to_string(), std::array::from_fn(|l| (l * 16) as u32));
+        init.insert("%pb".to_string(), std::array::from_fn(|l| (512 + l * 16) as u32));
+        let res = sim_warp_ptx(&lowered, init, &smem);
+        for l in 0..32 {
+            let g = l / 4;
+            let t = l % 4;
+            for j in 0..4 {
+                let row = g + 8 * (j >> 1);
+                let col = 2 * t + (j & 1);
+                let dot_x: i32 = (0..32).map(|k| to_i32(a_mat[row][k], sa) * to_i32(bx_mat[k][col], sb)).sum();
+                let dot_y: i32 = (0..32).map(|k| to_i32(a_mat[row][k], sa) * to_i32(by_mat[k][col], sb)).sum();
+                let got_x = res[&format!("%out{j}")][l] as i32;
+                let got_y = res[&format!("%out{}", 4 + j)][l] as i32;
+                assert_eq!(got_x, 1_500_000_000i32.wrapping_add(dot_x), "ld {ta}.{tb} lane={l} x[{j}]");
+                assert_eq!(got_y, (-1_500_000_000i32).wrapping_add(dot_y), "ld {ta}.{tb} lane={l} y[{j}]");
+            }
+        }
+
+        // (b) Paired mixed-origin m16n8k32 (A in registers, B from ldmatrix — SageAttention P*V pattern!).
+        let ptx_reg_a = format!(
+            "{{
+\t.reg .b32 %a<4>, %b<4>, %d<8>, %pb, %out<8>;
+\tmov.s32 %d0, 0; mov.s32 %d1, 0; mov.s32 %d2, 0; mov.s32 %d3, 0;
+\tmov.s32 %d4, 0; mov.s32 %d5, 0; mov.s32 %d6, 0; mov.s32 %d7, 0;
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%b0, %b1, %b2, %b3}}, [%pb];
+\tmma.sync.aligned.m16n8k32.row.col.s32.{ta}.{tb}.s32 {{%d0, %d1, %d2, %d3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%d0, %d1, %d2, %d3}};
+\tmma.sync.aligned.m16n8k32.row.col.s32.{ta}.{tb}.s32 {{%d4, %d5, %d6, %d7}}, {{%a0, %a1, %a2, %a3}}, {{%b2, %b3}}, {{%d4, %d5, %d6, %d7}};
+\tmov.b32 %out0, %d0; mov.b32 %out1, %d1; mov.b32 %out2, %d2; mov.b32 %out3, %d3;
+\tmov.b32 %out4, %d4; mov.b32 %out5, %d5; mov.b32 %out6, %d6; mov.b32 %out7, %d7;
+\tret;
+}}"
+        );
+        let lowered_reg = body(&ptx_reg_a, 64, opts).unwrap().0;
+        assert_eq!(count(&lowered_reg, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 8, "{lowered_reg}");
+        assert!(undeclared(&lowered_reg).is_empty(), "{:?}", undeclared(&lowered_reg));
+        let mut init = HashMap::new();
+        init.insert("%pb".to_string(), std::array::from_fn(|l| (512 + l * 16) as u32));
+        for reg_idx in 0..4 {
+            let arr: [u32; 32] = std::array::from_fn(|l| {
+                let g = l / 4;
+                let t = l % 4;
+                let row = g + 8 * (reg_idx & 1);
+                let k0 = 16 * (reg_idx >> 1) + 4 * t;
+                pack4(std::array::from_fn(|i| a_mat[row][k0 + i]))
+            });
+            init.insert(format!("%a{reg_idx}"), arr);
+        }
+        let res = sim_warp_ptx(&lowered_reg, init, &smem);
+        for l in 0..32 {
+            let g = l / 4;
+            let t = l % 4;
+            for j in 0..4 {
+                let row = g + 8 * (j >> 1);
+                let col = 2 * t + (j & 1);
+                let dot_x: i32 = (0..32).map(|k| to_i32(a_mat[row][k], sa) * to_i32(bx_mat[k][col], sb)).sum();
+                let dot_y: i32 = (0..32).map(|k| to_i32(a_mat[row][k], sa) * to_i32(by_mat[k][col], sb)).sum();
+                assert_eq!(res[&format!("%out{j}")][l] as i32, dot_x, "regA {ta}.{tb} lane={l} x[{j}]");
+                assert_eq!(res[&format!("%out{}", 4 + j)][l] as i32, dot_y, "regA {ta}.{tb} lane={l} y[{j}]");
+            }
+        }
+    }
+
+    // 2. Strict .satfinite saturation near i32::MAX and i32::MIN (both paired and unpaired!).
+    let ptx_sat = "{
+\t.reg .b32 %a<4>, %b<4>, %d<8>, %out<8>;
+\tmov.s32 %d0, 2147483640; mov.s32 %d1, -2147483640; mov.s32 %d2, 2147483640; mov.s32 %d3, -2147483640;
+\tmov.s32 %d4, 2147483640; mov.s32 %d5, -2147483640; mov.s32 %d6, 2147483640; mov.s32 %d7, -2147483640;
+\tmma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+\tmma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+\tmov.b32 %out0, %d0; mov.b32 %out1, %d1; mov.b32 %out2, %d2; mov.b32 %out3, %d3;
+\tmov.b32 %out4, %d4; mov.b32 %out5, %d5; mov.b32 %out6, %d6; mov.b32 %out7, %d7;
+\tret;
+}";
+    let lowered_sat = body(ptx_sat, 64, opts).unwrap().0;
+    assert_eq!(count(&lowered_sat, "add.sat.s32 "), 8, "{lowered_sat}");
+    let mut init = HashMap::new();
+    for reg_idx in 0..4 {
+        init.insert(format!("%a{reg_idx}"), [pack4([100, 100, 100, 100]); 32]);
+    }
+    for reg_idx in 0..2 {
+        init.insert(format!("%b{reg_idx}"), [pack4([100, 100, 100, 100]); 32]);
+        init.insert(format!("%b{}", 2 + reg_idx), [pack4([(-100i8) as u8; 4]); 32]);
+    }
+    let res = sim_warp_ptx(&lowered_sat, init, &smem);
+    for l in 0..32 {
+        assert_eq!(res["%out0"][l] as i32, i32::MAX);
+        assert_eq!(res["%out1"][l] as i32, -2147483640 + 320_000);
+        assert_eq!(res["%out4"][l] as i32, 2147483640 - 320_000);
+        assert_eq!(res["%out5"][l] as i32, i32::MIN);
+    }
+
+    // 3. Turing m8n8k16 2x2 tile (N-inner order, CUTLASS Turing pattern!): fuses into 2 m16n8k16
+    //    and pairs into ONLY 4 mma.m8n8k4.row.col (= 1 per m8n8k16, 100% TC efficiency!).
+    let ptx_turing = "{
+\t.reg .b32 %a0, %a1, %b0, %b1, %d<8>, %out<8>;
+\tmov.s32 %d0, 0; mov.s32 %d1, 0; mov.s32 %d2, 0; mov.s32 %d3, 0;
+\tmov.s32 %d4, 0; mov.s32 %d5, 0; mov.s32 %d6, 0; mov.s32 %d7, 0;
+\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%a0}, {%b0}, {%d0, %d1};
+\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d2, %d3}, {%a0}, {%b1}, {%d2, %d3};
+\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d4, %d5}, {%a1}, {%b0}, {%d4, %d5};
+\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d6, %d7}, {%a1}, {%b1}, {%d6, %d7};
+\tmov.b32 %out0, %d0; mov.b32 %out1, %d1; mov.b32 %out2, %d2; mov.b32 %out3, %d3;
+\tmov.b32 %out4, %d4; mov.b32 %out5, %d5; mov.b32 %out6, %d6; mov.b32 %out7, %d7;
+\tret;
+}";
+    let (lowered_t, counts_t) = body(ptx_turing, 64, opts).unwrap();
+    assert_eq!(counts_t.tensor, 4, "fused tensor count must preserve original 4 m8n8k16");
+    assert_eq!(count(&lowered_t, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 4, "{lowered_t}");
+    assert_eq!(count(&lowered_t, "dp4a."), 0, "{lowered_t}");
+    let mut init = HashMap::new();
+    for (name, r_off) in [("%a0", 0usize), ("%a1", 8usize)] {
+        init.insert(
+            name.to_string(),
+            std::array::from_fn(|l| pack4(std::array::from_fn(|i| a_mat[l / 4 + r_off][4 * (l % 4) + i]))),
+        );
+    }
+    for (name, bmat) in [("%b0", &bx_mat), ("%b1", &by_mat)] {
+        init.insert(
+            name.to_string(),
+            std::array::from_fn(|l| pack4(std::array::from_fn(|i| bmat[4 * (l % 4) + i][l / 4]))),
+        );
+    }
+    let res = sim_warp_ptx(&lowered_t, init, &smem);
+    for l in 0..32 {
+        let g = l / 4;
+        let t = l % 4;
+        for col_bit in 0..2 {
+            let col = 2 * t + col_bit;
+            let d00: i32 = (0..16).map(|k| to_i32(a_mat[g][k], true) * to_i32(bx_mat[k][col], true)).sum();
+            let d01: i32 = (0..16).map(|k| to_i32(a_mat[g][k], true) * to_i32(by_mat[k][col], true)).sum();
+            let d10: i32 = (0..16).map(|k| to_i32(a_mat[g + 8][k], true) * to_i32(bx_mat[k][col], true)).sum();
+            let d11: i32 = (0..16).map(|k| to_i32(a_mat[g + 8][k], true) * to_i32(by_mat[k][col], true)).sum();
+            assert_eq!(res[&format!("%out{col_bit}")][l] as i32, d00);
+            assert_eq!(res[&format!("%out{}", 2 + col_bit)][l] as i32, d01);
+            assert_eq!(res[&format!("%out{}", 4 + col_bit)][l] as i32, d10);
+            assert_eq!(res[&format!("%out{}", 6 + col_bit)][l] as i32, d11);
+        }
+    }
+
+    // 4. Unpaired single m8n8k16 with aliased destination and swapped C (`{%d0, %d1}, {%d0}, {%b}, {%d1, %d0}`).
+    let ptx_alias = "{
+\t.reg .b32 %d0, %d1, %b;
+\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%d0}, {%b}, {%d1, %d0};
+\tret;
+}";
+    let lowered_alias = body(ptx_alias, 64, opts).unwrap().0;
+    assert_eq!(count(&lowered_alias, "mma.sync.aligned.m8n8k4.col.row.f32.f16.f16.f32"), 4, "{lowered_alias}");
+    let mut init = HashMap::new();
+    let d0_init: [u32; 32] = std::array::from_fn(|l| pack4(std::array::from_fn(|i| a_mat[l / 4][4 * (l % 4) + i])));
+    let d1_init: [u32; 32] = std::array::from_fn(|l| (l as i32 * 1000 - 5000) as u32);
+    let b_init: [u32; 32] = std::array::from_fn(|l| pack4(std::array::from_fn(|i| bx_mat[4 * (l % 4) + i][l / 4])));
+    init.insert("%d0".to_string(), d0_init);
+    init.insert("%d1".to_string(), d1_init);
+    init.insert("%b".to_string(), b_init);
+    let res = sim_warp_ptx(&lowered_alias, init, &smem);
+    for l in 0..32 {
+        let g = l / 4;
+        let t = l % 4;
+        let dot0: i32 = (0..16).map(|k| to_i32(a_mat[g][k], true) * to_i32(bx_mat[k][2 * t], true)).sum();
+        let dot1: i32 = (0..16).map(|k| to_i32(a_mat[g][k], true) * to_i32(bx_mat[k][2 * t + 1], true)).sum();
+        assert_eq!(res["%d0"][l] as i32, (d1_init[l] as i32).wrapping_add(dot0));
+        assert_eq!(res["%d1"][l] as i32, (d0_init[l] as i32).wrapping_add(dot1));
+    }
+}
+
+#[test]
+fn bf16_ptx_tc_32_lane_sim_verifies_paired_fast_and_slow_fallback_paths() {
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        bf16_ptx_tc: true,
+        ..Default::default()
+    };
+    let ptx = "{
+\t.reg .b32 %a<4>, %b<4>, %d<8>, %pa, %pb, %out<8>;
+\tmov.b32 %d0, 0f00000000; mov.b32 %d1, %d0; mov.b32 %d2, %d0; mov.b32 %d3, %d0;
+\tmov.b32 %d4, %d0; mov.b32 %d5, %d0; mov.b32 %d6, %d0; mov.b32 %d7, %d0;
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%pa];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%pb];
+\tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+\tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+\tmov.b32 %out0, %d0; mov.b32 %out1, %d1; mov.b32 %out2, %d2; mov.b32 %out3, %d3;
+\tmov.b32 %out4, %d4; mov.b32 %out5, %d5; mov.b32 %out6, %d6; mov.b32 %out7, %d7;
+\tret;
+}";
+    let lowered = body(ptx, 64, opts).unwrap().0;
+    // Paired BF16 m16n8k16: ldmatrix elided into QRows/QCols, ONLY 4 mma.m8n8k4.row.col on fast path!
+    assert_eq!(count(&lowered, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 4, "{lowered}");
+    assert_eq!(count(&lowered, "ld.shared.u32 "), 0, "{lowered}");
+    assert_eq!(count(&lowered, "vote.sync.any.pred"), 1, "{lowered}");
+    assert!(undeclared(&lowered).is_empty(), "{:?}", undeclared(&lowered));
+
+    let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+    let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
+    let pack2 = |lo: u16, hi: u16| (lo as u32) | ((hi as u32) << 16);
+
+    // Run BOTH: (false) normal BF16 values -> takes FP16 Tensor Core fast path!
+    //           (true)  one element outside FP16 normal range (1e20 bf16) -> takes scalar FMA fallback!
+    for force_slow in [false, true] {
+        let mut a_bf: [[u16; 16]; 16] = std::array::from_fn(|r| {
+            std::array::from_fn(|k| f32_to_bf16((((r * 3 + k * 5) % 17) as f32 - 8.0) * 0.25))
+        });
+        let bx_bf: [[u16; 8]; 16] = std::array::from_fn(|k| {
+            std::array::from_fn(|n| f32_to_bf16((((k * 7 + n * 11) % 13) as f32 - 6.0) * 0.5))
+        });
+        let by_bf: [[u16; 8]; 16] = std::array::from_fn(|k| {
+            std::array::from_fn(|n| f32_to_bf16((((k * 5 + n * 3) % 15) as f32 - 7.0) * 0.25))
+        });
+        if force_slow {
+            // 2^20 = 1048576.0 overflows FP16 (max 65504) -> forces slow scalar FMA path!
+            a_bf[11][13] = f32_to_bf16(1048576.0);
+        }
+        let mut smem = vec![0u32; 256];
+        for r in 0..8 {
+            for w in 0..4 {
+                smem[r * 4 + w] = pack2(a_bf[r][2 * w], a_bf[r][2 * w + 1]);
+                smem[(8 + r) * 4 + w] = pack2(a_bf[8 + r][2 * w], a_bf[8 + r][2 * w + 1]);
+                smem[(16 + r) * 4 + w] = pack2(a_bf[r][8 + 2 * w], a_bf[r][8 + 2 * w + 1]);
+                smem[(24 + r) * 4 + w] = pack2(a_bf[8 + r][8 + 2 * w], a_bf[8 + r][8 + 2 * w + 1]);
+            }
+        }
+        for n in 0..8 {
+            for w in 0..4 {
+                smem[128 + n * 4 + w] = pack2(bx_bf[2 * w][n], bx_bf[2 * w + 1][n]);
+                smem[128 + (8 + n) * 4 + w] = pack2(bx_bf[8 + 2 * w][n], bx_bf[8 + 2 * w + 1][n]);
+                smem[128 + (16 + n) * 4 + w] = pack2(by_bf[2 * w][n], by_bf[2 * w + 1][n]);
+                smem[128 + (24 + n) * 4 + w] = pack2(by_bf[8 + 2 * w][n], by_bf[8 + 2 * w + 1][n]);
+            }
+        }
+        let mut init = HashMap::new();
+        init.insert("%pa".to_string(), std::array::from_fn(|l| (l * 16) as u32));
+        init.insert("%pb".to_string(), std::array::from_fn(|l| (512 + l * 16) as u32));
+        let res = sim_warp_ptx(&lowered, init, &smem);
+        for l in 0..32 {
+            let g = l / 4;
+            let t = l % 4;
+            for j in 0..4 {
+                let row = g + 8 * (j >> 1);
+                let col = 2 * t + (j & 1);
+                let want_x: f32 = (0..16).fold(0.0f32, |acc, k| bf16_to_f32(a_bf[row][k]).mul_add(bf16_to_f32(bx_bf[k][col]), acc));
+                let want_y: f32 = (0..16).fold(0.0f32, |acc, k| bf16_to_f32(a_bf[row][k]).mul_add(bf16_to_f32(by_bf[k][col]), acc));
+                let got_x = f32::from_bits(res[&format!("%out{j}")][l]);
+                let got_y = f32::from_bits(res[&format!("%out{}", 4 + j)][l]);
+                assert_eq!(got_x, want_x, "bf16 force_slow={force_slow} lane={l} x[{j}]");
+                assert_eq!(got_y, want_y, "bf16 force_slow={force_slow} lane={l} y[{j}]");
+            }
+        }
+    }
+}
+
+#[test]
+fn fp8_paired_and_ldmatrix_32_lane_sim_halves_hmma_and_matches_exact() {
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        ..Default::default()
+    };
+    // Four FP8 m16n8k32 forming a 2x2 tile (A0, A1) x (B0, B1) -> 2 pairs sharing cached B0/B1!
+    let ptx = "{
+\t.reg .b32 %a<8>, %b<4>, %d<16>, %pa0, %pa1, %pb, %out<16>;
+\tmov.b32 %d0, 0f00000000; mov.b32 %d1, %d0; mov.b32 %d2, %d0; mov.b32 %d3, %d0;
+\tmov.b32 %d4, %d0; mov.b32 %d5, %d0; mov.b32 %d6, %d0; mov.b32 %d7, %d0;
+\tmov.b32 %d8, %d0; mov.b32 %d9, %d0; mov.b32 %d10, %d0; mov.b32 %d11, %d0;
+\tmov.b32 %d12, %d0; mov.b32 %d13, %d0; mov.b32 %d14, %d0; mov.b32 %d15, %d0;
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%pa0];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4, %a5, %a6, %a7}, [%pa1];
+\tldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%pb];
+\tmma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+\tmma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+\tmma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%d8, %d9, %d10, %d11}, {%a4, %a5, %a6, %a7}, {%b0, %b1}, {%d8, %d9, %d10, %d11};
+\tmma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%d12, %d13, %d14, %d15}, {%a4, %a5, %a6, %a7}, {%b2, %b3}, {%d12, %d13, %d14, %d15};
+\tmov.b32 %out0, %d0; mov.b32 %out1, %d1; mov.b32 %out2, %d2; mov.b32 %out3, %d3;
+\tmov.b32 %out4, %d4; mov.b32 %out5, %d5; mov.b32 %out6, %d6; mov.b32 %out7, %d7;
+\tmov.b32 %out8, %d8; mov.b32 %out9, %d9; mov.b32 %out10, %d10; mov.b32 %out11, %d11;
+\tmov.b32 %out12, %d12; mov.b32 %out13, %d13; mov.b32 %out14, %d14; mov.b32 %out15, %d15;
+\tret;
+}";
+    let lowered = body(ptx, 64, opts).unwrap().0;
+    // Was 32 mma.m8n8k4.col.row -> now ONLY 16 mma.m8n8k4.row.col (2x Tensor Core throughput)!
+    assert_eq!(count(&lowered, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 16, "{lowered}");
+    assert_eq!(count(&lowered, "mma.sync.aligned.m8n8k4.col.row"), 0, "{lowered}");
+    // B pair decoded ONCE and cached across A0 and A1 (2 A + 1 B = 3 * 16 = 48 mul.rn.f16x2 instead of 64!).
+    assert_eq!(count(&lowered, "mul.rn.f16x2 "), 48, "{lowered}");
+    assert_eq!(count(&lowered, "ld.shared.u32 "), 0, "{lowered}");
+    assert!(undeclared(&lowered).is_empty(), "{:?}", undeclared(&lowered));
+
+    // Exact E4M3 integer/half values: 0x38=1.0, 0x40=2.0, 0xb8=-1.0, 0x30=0.5, 0x00=0.0.
+    let e4m3_vals: [(u8, f32); 5] = [(0x38, 1.0), (0x40, 2.0), (0xb8, -1.0), (0x30, 0.5), (0x00, 0.0)];
+    let pack4 = |b: [u8; 4]| u32::from_le_bytes(b);
+    let a0: [[(u8, f32); 32]; 16] = std::array::from_fn(|r| std::array::from_fn(|k| e4m3_vals[(r + 3 * k) % 5]));
+    let a1: [[(u8, f32); 32]; 16] = std::array::from_fn(|r| std::array::from_fn(|k| e4m3_vals[(2 * r + k + 1) % 5]));
+    let bx: [[(u8, f32); 8]; 32] = std::array::from_fn(|k| std::array::from_fn(|n| e4m3_vals[(k + 2 * n) % 5]));
+    let by: [[(u8, f32); 8]; 32] = std::array::from_fn(|k| std::array::from_fn(|n| e4m3_vals[(3 * k + n + 2) % 5]));
+    let mut smem = vec![0u32; 384];
+    for (base, amat) in [(0usize, &a0), (128usize, &a1)] {
+        for r in 0..8 {
+            for w in 0..4 {
+                smem[base + r * 4 + w] = pack4(std::array::from_fn(|i| amat[r][4 * w + i].0));
+                smem[base + (8 + r) * 4 + w] = pack4(std::array::from_fn(|i| amat[8 + r][4 * w + i].0));
+                smem[base + (16 + r) * 4 + w] = pack4(std::array::from_fn(|i| amat[r][16 + 4 * w + i].0));
+                smem[base + (24 + r) * 4 + w] = pack4(std::array::from_fn(|i| amat[8 + r][16 + 4 * w + i].0));
+            }
+        }
+    }
+    for n in 0..8 {
+        for w in 0..4 {
+            smem[256 + n * 4 + w] = pack4(std::array::from_fn(|i| bx[4 * w + i][n].0));
+            smem[256 + (8 + n) * 4 + w] = pack4(std::array::from_fn(|i| bx[16 + 4 * w + i][n].0));
+            smem[256 + (16 + n) * 4 + w] = pack4(std::array::from_fn(|i| by[4 * w + i][n].0));
+            smem[256 + (24 + n) * 4 + w] = pack4(std::array::from_fn(|i| by[16 + 4 * w + i][n].0));
+        }
+    }
+    let mut init = HashMap::new();
+    init.insert("%pa0".to_string(), std::array::from_fn(|l| (l * 16) as u32));
+    init.insert("%pa1".to_string(), std::array::from_fn(|l| (512 + l * 16) as u32));
+    init.insert("%pb".to_string(), std::array::from_fn(|l| (1024 + l * 16) as u32));
+    let res = sim_warp_ptx(&lowered, init, &smem);
+    for l in 0..32 {
+        let g = l / 4;
+        let t = l % 4;
+        for (tile, (amat, bmat)) in [(&a0, &bx), (&a0, &by), (&a1, &bx), (&a1, &by)].iter().enumerate() {
+            for j in 0..4 {
+                let row = g + 8 * (j >> 1);
+                let col = 2 * t + (j & 1);
+                let want: f32 = (0..32).map(|k| amat[row][k].1 * bmat[k][col].1).sum();
+                let got = f32::from_bits(res[&format!("%out{}", 4 * tile + j)][l]);
+                assert_eq!(got, want, "fp8 tile={tile} lane={l} j={j}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ptxas_sm70_sass_and_spill_check_int8_bf16_fp8() {
+    let ptxas = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\ptxas.exe";
+    let cuobjdump = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\cuobjdump.exe";
+    if !std::path::Path::new(ptxas).exists() {
+        return;
+    }
+
+    let compile_and_inspect = |name: &str, module_ptx: &str, opts: Options| -> (String, usize, usize, usize) {
+        let (mut lowered, info) = crate::lower_to_volta_with(module_ptx.as_bytes(), opts);
+        assert!(
+            info.refused.is_empty(),
+            "{name}: refused functions: {:?}",
+            info.refused
+        );
+        crate::retarget(&mut lowered, (8, 5), 70);
+        let dir = std::env::temp_dir();
+        let ptx_path = dir.join(format!("vf_sass_check_{name}.ptx"));
+        let cubin_path = dir.join(format!("vf_sass_check_{name}.cubin"));
+        std::fs::write(&ptx_path, &lowered).unwrap();
+        let out = std::process::Command::new(ptxas)
+            .args(["-arch=sm_70", "-v"])
+            .arg(&ptx_path)
+            .arg("-o")
+            .arg(&cubin_path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            out.status.success(),
+            "{name}: ptxas failed:\nstdout:\n{stdout}\nstderr:\n{stderr}\nPTX:\n{}",
+            String::from_utf8_lossy(&lowered)
+        );
+        let sass_out = std::process::Command::new(cuobjdump)
+            .arg("-sass")
+            .arg(&cubin_path)
+            .output()
+            .unwrap();
+        let sass = String::from_utf8_lossy(&sass_out.stdout);
+        let hmma = sass.matches("HMMA.884").count();
+        let idp = sass.matches("IDP.4A").count();
+        let ldl_stl = sass.matches("LDL").count() + sass.matches("STL").count();
+        let total_sass = sass.lines().filter(|l| l.contains("/*") && l.contains(";") && !l.contains("NOP;")).count();
+        let _ = std::fs::remove_file(&ptx_path);
+        let _ = std::fs::remove_file(&cubin_path);
+        let info_msg = format!("{stdout}{stderr}");
+        eprintln!("[{name}] SASS={total_sass} HMMA.884={hmma} IDP.4A={idp} LDL+STL={ldl_stl}\n{info_msg}");
+        (info_msg, hmma, idp, ldl_stl)
+    };
+
+    // 1. cutlass_turing_int8_dequant pattern: 4x4 warp tile of m8n8k16 inside K-loop (A from ldmatrix, B dequantized in regs).
+    let cutlass_turing = r#".version 8.5
+.target sm_75
+.address_size 64
+.visible .entry cutlass_turing_int8_dequant(.param .u64 p_out, .param .u32 p_iters, .param .u32 p_sa, .param .u32 p_sb) {
+    .reg .b32 %a<4>, %b<4>, %d<32>, %sa, %sb, %it, %tmp, %tidx;
+    .reg .u64 %out, %off;
+    .reg .pred %p;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %it, [p_iters];
+    ld.param.u32 %sa, [p_sa];
+    ld.param.u32 %sb, [p_sb];
+    mov.u32 %tidx, %tid.x;
+    mov.s32 %d0, 0; mov.s32 %d1, 0; mov.s32 %d2, 0; mov.s32 %d3, 0;
+    mov.s32 %d4, 0; mov.s32 %d5, 0; mov.s32 %d6, 0; mov.s32 %d7, 0;
+    mov.s32 %d8, 0; mov.s32 %d9, 0; mov.s32 %d10, 0; mov.s32 %d11, 0;
+    mov.s32 %d12, 0; mov.s32 %d13, 0; mov.s32 %d14, 0; mov.s32 %d15, 0;
+    mov.s32 %d16, 0; mov.s32 %d17, 0; mov.s32 %d18, 0; mov.s32 %d19, 0;
+    mov.s32 %d20, 0; mov.s32 %d21, 0; mov.s32 %d22, 0; mov.s32 %d23, 0;
+    mov.s32 %d24, 0; mov.s32 %d25, 0; mov.s32 %d26, 0; mov.s32 %d27, 0;
+    mov.s32 %d28, 0; mov.s32 %d29, 0; mov.s32 %d30, 0; mov.s32 %d31, 0;
+$L_loop:
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%sa];
+    ld.shared.v4.u32 {%b0, %b1, %b2, %b3}, [%sb];
+    xor.b32 %b0, %b0, 0x0f0f0f0f;
+    xor.b32 %b1, %b1, 0x0f0f0f0f;
+    xor.b32 %b2, %b2, 0x0f0f0f0f;
+    xor.b32 %b3, %b3, 0x0f0f0f0f;
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d0, %d1}, {%a0}, {%b0}, {%d0, %d1};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d2, %d3}, {%a0}, {%b1}, {%d2, %d3};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d4, %d5}, {%a0}, {%b2}, {%d4, %d5};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d6, %d7}, {%a0}, {%b3}, {%d6, %d7};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d8, %d9}, {%a1}, {%b0}, {%d8, %d9};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d10, %d11}, {%a1}, {%b1}, {%d10, %d11};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d12, %d13}, {%a1}, {%b2}, {%d12, %d13};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d14, %d15}, {%a1}, {%b3}, {%d14, %d15};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d16, %d17}, {%a2}, {%b0}, {%d16, %d17};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d18, %d19}, {%a2}, {%b1}, {%d18, %d19};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d20, %d21}, {%a2}, {%b2}, {%d20, %d21};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d22, %d23}, {%a2}, {%b3}, {%d22, %d23};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d24, %d25}, {%a3}, {%b0}, {%d24, %d25};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d26, %d27}, {%a3}, {%b1}, {%d26, %d27};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d28, %d29}, {%a3}, {%b2}, {%d28, %d29};
+    mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%d30, %d31}, {%a3}, {%b3}, {%d30, %d31};
+    add.u32 %sa, %sa, 256;
+    add.u32 %sb, %sb, 256;
+    add.s32 %it, %it, -1;
+    setp.gt.s32 %p, %it, 0;
+    @%p bra $L_loop;
+    add.s32 %tmp, %d0, %d1; add.s32 %tmp, %tmp, %d2; add.s32 %tmp, %tmp, %d3;
+    add.s32 %tmp, %tmp, %d4; add.s32 %tmp, %tmp, %d5; add.s32 %tmp, %tmp, %d6; add.s32 %tmp, %tmp, %d7;
+    add.s32 %tmp, %tmp, %d8; add.s32 %tmp, %tmp, %d9; add.s32 %tmp, %tmp, %d10; add.s32 %tmp, %tmp, %d11;
+    add.s32 %tmp, %tmp, %d12; add.s32 %tmp, %tmp, %d13; add.s32 %tmp, %tmp, %d14; add.s32 %tmp, %tmp, %d15;
+    add.s32 %tmp, %tmp, %d16; add.s32 %tmp, %tmp, %d17; add.s32 %tmp, %tmp, %d18; add.s32 %tmp, %tmp, %d19;
+    add.s32 %tmp, %tmp, %d20; add.s32 %tmp, %tmp, %d21; add.s32 %tmp, %tmp, %d22; add.s32 %tmp, %tmp, %d23;
+    add.s32 %tmp, %tmp, %d24; add.s32 %tmp, %tmp, %d25; add.s32 %tmp, %tmp, %d26; add.s32 %tmp, %tmp, %d27;
+    add.s32 %tmp, %tmp, %d28; add.s32 %tmp, %tmp, %d29; add.s32 %tmp, %tmp, %d30; add.s32 %tmp, %tmp, %d31;
+    mul.wide.u32 %off, %tidx, 4;
+    add.u64 %out, %out, %off;
+    st.global.s32 [%out], %tmp;
+    ret;
+}"#;
+
+    // 2. qk_int_sv_i8_attn_kernel pattern: 2x4 warp tile of m16n8k32 inside K-loop (A in regs, B from ldmatrix).
+    let qk_sv_i8 = r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry qk_int_sv_i8_attn(.param .u64 p_out, .param .u32 p_iters, .param .u32 p_sb0, .param .u32 p_sb1) {
+    .reg .b32 %a<8>, %b<8>, %d<32>, %sb0, %sb1, %it, %tmp, %tidx;
+    .reg .u64 %out, %off;
+    .reg .pred %p;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %it, [p_iters];
+    ld.param.u32 %sb0, [p_sb0];
+    ld.param.u32 %sb1, [p_sb1];
+    mov.u32 %tidx, %tid.x;
+    ld.shared.v4.u32 {%a0, %a1, %a2, %a3}, [%sb0];
+    ld.shared.v4.u32 {%a4, %a5, %a6, %a7}, [%sb1];
+    mov.s32 %d0, 0; mov.s32 %d1, 0; mov.s32 %d2, 0; mov.s32 %d3, 0;
+    mov.s32 %d4, 0; mov.s32 %d5, 0; mov.s32 %d6, 0; mov.s32 %d7, 0;
+    mov.s32 %d8, 0; mov.s32 %d9, 0; mov.s32 %d10, 0; mov.s32 %d11, 0;
+    mov.s32 %d12, 0; mov.s32 %d13, 0; mov.s32 %d14, 0; mov.s32 %d15, 0;
+    mov.s32 %d16, 0; mov.s32 %d17, 0; mov.s32 %d18, 0; mov.s32 %d19, 0;
+    mov.s32 %d20, 0; mov.s32 %d21, 0; mov.s32 %d22, 0; mov.s32 %d23, 0;
+    mov.s32 %d24, 0; mov.s32 %d25, 0; mov.s32 %d26, 0; mov.s32 %d27, 0;
+    mov.s32 %d28, 0; mov.s32 %d29, 0; mov.s32 %d30, 0; mov.s32 %d31, 0;
+$L_loop:
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%sb0];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4, %b5, %b6, %b7}, [%sb1];
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d8, %d9, %d10, %d11}, {%a0, %a1, %a2, %a3}, {%b4, %b5}, {%d8, %d9, %d10, %d11};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d12, %d13, %d14, %d15}, {%a0, %a1, %a2, %a3}, {%b6, %b7}, {%d12, %d13, %d14, %d15};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d16, %d17, %d18, %d19}, {%a4, %a5, %a6, %a7}, {%b0, %b1}, {%d16, %d17, %d18, %d19};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d20, %d21, %d22, %d23}, {%a4, %a5, %a6, %a7}, {%b2, %b3}, {%d20, %d21, %d22, %d23};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d24, %d25, %d26, %d27}, {%a4, %a5, %a6, %a7}, {%b4, %b5}, {%d24, %d25, %d26, %d27};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%d28, %d29, %d30, %d31}, {%a4, %a5, %a6, %a7}, {%b6, %b7}, {%d28, %d29, %d30, %d31};
+    add.u32 %sb0, %sb0, 256;
+    add.u32 %sb1, %sb1, 256;
+    add.s32 %it, %it, -1;
+    setp.gt.s32 %p, %it, 0;
+    @%p bra $L_loop;
+    add.s32 %tmp, %d0, %d1; add.s32 %tmp, %tmp, %d2; add.s32 %tmp, %tmp, %d3;
+    add.s32 %tmp, %tmp, %d4; add.s32 %tmp, %tmp, %d5; add.s32 %tmp, %tmp, %d6; add.s32 %tmp, %tmp, %d7;
+    add.s32 %tmp, %tmp, %d8; add.s32 %tmp, %tmp, %d9; add.s32 %tmp, %tmp, %d10; add.s32 %tmp, %tmp, %d11;
+    add.s32 %tmp, %tmp, %d12; add.s32 %tmp, %tmp, %d13; add.s32 %tmp, %tmp, %d14; add.s32 %tmp, %tmp, %d15;
+    add.s32 %tmp, %tmp, %d16; add.s32 %tmp, %tmp, %d17; add.s32 %tmp, %tmp, %d18; add.s32 %tmp, %tmp, %d19;
+    add.s32 %tmp, %tmp, %d20; add.s32 %tmp, %tmp, %d21; add.s32 %tmp, %tmp, %d22; add.s32 %tmp, %tmp, %d23;
+    add.s32 %tmp, %tmp, %d24; add.s32 %tmp, %tmp, %d25; add.s32 %tmp, %tmp, %d26; add.s32 %tmp, %tmp, %d27;
+    add.s32 %tmp, %tmp, %d28; add.s32 %tmp, %tmp, %d29; add.s32 %tmp, %tmp, %d30; add.s32 %tmp, %tmp, %d31;
+    mul.wide.u32 %off, %tidx, 4;
+    add.u64 %out, %out, %off;
+    st.global.s32 [%out], %tmp;
+    ret;
+}"#;
+
+    // 3. BF16 2x4 warp tile K-loop (`bf16_ptx_tc: true`, `pairs: true`, `aligned_rows: true`).
+    let bf16_gemm = r#".version 8.5
+.target sm_80
+.address_size 64
+.visible .entry bf16_gemm_2x4(.param .u64 p_out, .param .u32 p_iters, .param .u32 p_sa0, .param .u32 p_sa1, .param .u32 p_sb0, .param .u32 p_sb1) {
+    .reg .b32 %a<8>, %b<8>, %d<32>, %sa0, %sa1, %sb0, %sb1, %it, %tidx;
+    .reg .f32 %tmp;
+    .reg .u64 %out, %off;
+    .reg .pred %p;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %it, [p_iters];
+    ld.param.u32 %sa0, [p_sa0]; ld.param.u32 %sa1, [p_sa1];
+    ld.param.u32 %sb0, [p_sb0]; ld.param.u32 %sb1, [p_sb1];
+    mov.u32 %tidx, %tid.x;
+    mov.b32 %d0, 0f00000000; mov.b32 %d1, %d0; mov.b32 %d2, %d0; mov.b32 %d3, %d0;
+    mov.b32 %d4, %d0; mov.b32 %d5, %d0; mov.b32 %d6, %d0; mov.b32 %d7, %d0;
+    mov.b32 %d8, %d0; mov.b32 %d9, %d0; mov.b32 %d10, %d0; mov.b32 %d11, %d0;
+    mov.b32 %d12, %d0; mov.b32 %d13, %d0; mov.b32 %d14, %d0; mov.b32 %d15, %d0;
+    mov.b32 %d16, %d0; mov.b32 %d17, %d0; mov.b32 %d18, %d0; mov.b32 %d19, %d0;
+    mov.b32 %d20, %d0; mov.b32 %d21, %d0; mov.b32 %d22, %d0; mov.b32 %d23, %d0;
+    mov.b32 %d24, %d0; mov.b32 %d25, %d0; mov.b32 %d26, %d0; mov.b32 %d27, %d0;
+    mov.b32 %d28, %d0; mov.b32 %d29, %d0; mov.b32 %d30, %d0; mov.b32 %d31, %d0;
+$L_loop:
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%sa0];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4, %a5, %a6, %a7}, [%sa1];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%sb0];
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4, %b5, %b6, %b7}, [%sb1];
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%d0, %d1, %d2, %d3};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b2, %b3}, {%d4, %d5, %d6, %d7};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d8, %d9, %d10, %d11}, {%a0, %a1, %a2, %a3}, {%b4, %b5}, {%d8, %d9, %d10, %d11};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d12, %d13, %d14, %d15}, {%a0, %a1, %a2, %a3}, {%b6, %b7}, {%d12, %d13, %d14, %d15};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d16, %d17, %d18, %d19}, {%a4, %a5, %a6, %a7}, {%b0, %b1}, {%d16, %d17, %d18, %d19};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d20, %d21, %d22, %d23}, {%a4, %a5, %a6, %a7}, {%b2, %b3}, {%d20, %d21, %d22, %d23};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d24, %d25, %d26, %d27}, {%a4, %a5, %a6, %a7}, {%b4, %b5}, {%d24, %d25, %d26, %d27};
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d28, %d29, %d30, %d31}, {%a4, %a5, %a6, %a7}, {%b6, %b7}, {%d28, %d29, %d30, %d31};
+    add.u32 %sa0, %sa0, 256; add.u32 %sa1, %sa1, 256;
+    add.u32 %sb0, %sb0, 256; add.u32 %sb1, %sb1, 256;
+    add.s32 %it, %it, -1;
+    setp.gt.s32 %p, %it, 0;
+    @%p bra $L_loop;
+    add.f32 %tmp, %d0, %d1; add.f32 %tmp, %tmp, %d2; add.f32 %tmp, %tmp, %d3;
+    add.f32 %tmp, %tmp, %d4; add.f32 %tmp, %tmp, %d5; add.f32 %tmp, %tmp, %d6; add.f32 %tmp, %tmp, %d7;
+    add.f32 %tmp, %tmp, %d8; add.f32 %tmp, %tmp, %d9; add.f32 %tmp, %tmp, %d10; add.f32 %tmp, %tmp, %d11;
+    add.f32 %tmp, %tmp, %d12; add.f32 %tmp, %tmp, %d13; add.f32 %tmp, %tmp, %d14; add.f32 %tmp, %tmp, %d15;
+    add.f32 %tmp, %tmp, %d16; add.f32 %tmp, %tmp, %d17; add.f32 %tmp, %tmp, %d18; add.f32 %tmp, %tmp, %d19;
+    add.f32 %tmp, %tmp, %d20; add.f32 %tmp, %tmp, %d21; add.f32 %tmp, %tmp, %d22; add.f32 %tmp, %tmp, %d23;
+    add.f32 %tmp, %tmp, %d24; add.f32 %tmp, %tmp, %d25; add.f32 %tmp, %tmp, %d26; add.f32 %tmp, %tmp, %d27;
+    add.f32 %tmp, %tmp, %d28; add.f32 %tmp, %tmp, %d29; add.f32 %tmp, %tmp, %d30; add.f32 %tmp, %tmp, %d31;
+    mul.wide.u32 %off, %tidx, 4;
+    add.u64 %out, %out, %off;
+    st.global.f32 [%out], %tmp;
+    ret;
+}"#;
+
+    // 4. FP8 2x4 warp tile K-loop (`e4m3.e4m3`, paired vs unpaired!).
+    let fp8_gemm = bf16_gemm
+        .replace(".target sm_80", ".target sm_89")
+        .replace("bf16_gemm_2x4", "fp8_gemm_2x4")
+        .replace("m16n8k16.row.col.f32.bf16.bf16.f32", "m16n8k32.row.col.f32.e4m3.e4m3.f32");
+
+    let dp4a_opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        ..Default::default()
+    };
+    let int8_tc_opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        int8_tc: true,
+        ..Default::default()
+    };
+    let bf16_tc_opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        bf16_ptx_tc: true,
+        ..Default::default()
+    };
+
+    let (_, h_old_t, idp_old_t, _) = compile_and_inspect("cutlass_turing_dp4a", cutlass_turing, dp4a_opts);
+    let (err_new_t, h_new_t, idp_new_t, sp_new_t) =
+        compile_and_inspect("cutlass_turing_int8tc", cutlass_turing, int8_tc_opts);
+    assert_eq!(h_old_t, 0);
+    assert!(idp_old_t >= 64);
+    assert!(h_new_t > 0 && idp_new_t == 0);
+    assert_eq!(sp_new_t, 0, "cutlass_turing_int8tc spilled:\n{err_new_t}");
+
+    let (_, h_old_q, idp_old_q, _) = compile_and_inspect("qk_sv_i8_dp4a", qk_sv_i8, dp4a_opts);
+    let (err_new_q, h_new_q, idp_new_q, sp_new_q) = compile_and_inspect("qk_sv_i8_int8tc", qk_sv_i8, int8_tc_opts);
+    assert_eq!(h_old_q, 0);
+    assert!(idp_old_q >= 128);
+    assert!(h_new_q > 0 && idp_new_q == 0);
+    assert_eq!(sp_new_q, 0, "qk_sv_i8_int8tc spilled:\n{err_new_q}");
+
+    let (err_bf16, h_bf16, _, sp_bf16) = compile_and_inspect("bf16_gemm_2x4_tc", bf16_gemm, bf16_tc_opts);
+    assert!(h_bf16 > 0);
+    assert_eq!(sp_bf16, 0, "bf16_gemm_2x4_tc spilled:\n{err_bf16}");
+
+    let (_, h_fp8_old, _, _) = compile_and_inspect("fp8_gemm_2x4_old", &fp8_gemm, Options::default());
+    let (err_fp8_new, h_fp8_new, _, sp_fp8_new) = compile_and_inspect("fp8_gemm_2x4_paired", &fp8_gemm, dp4a_opts);
+    assert_eq!(h_fp8_new * 2, h_fp8_old, "paired FP8 must halve HMMA.884 count: old={h_fp8_old} new={h_fp8_new}");
+    assert_eq!(sp_fp8_new, 0, "fp8_gemm_2x4_paired spilled:\n{err_fp8_new}");
+}
+
+#[test]
+fn task3_s4_u4_mma_and_ldmatrix_b8_32_lane_sim() {
+    let mut rng = 0xdead_beef_cafe_babe_u64;
+    let mut next_nib = || -> u8 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((rng >> 60) & 0xf) as u8
+    };
+    let to_i4 = |n: u8, signed: bool| -> i32 {
+        if signed {
+            if n >= 8 { (n as i32) - 16 } else { n as i32 }
+        } else {
+            n as i32
+        }
+    };
+    let pack8 = |nibs: [u8; 8]| -> u32 {
+        let mut w = 0u32;
+        for (i, &n) in nibs.iter().enumerate() {
+            w |= ((n & 0xf) as u32) << (4 * i);
+        }
+        w
+    };
+
+    // 1. Verify m8n8k32, m16n8k32, m16n8k64 across all 4 (s4/u4) combinations + .satfinite!
+    let a_mat: [[u8; 64]; 16] = std::array::from_fn(|r| {
+        std::array::from_fn(|k| match (r + k) % 11 {
+            0 => 0x8, // -8 or 8
+            1 => 0x7, // 7
+            2 => 0xf, // -1 or 15
+            3 => 0x0, // 0
+            _ => next_nib(),
+        })
+    });
+    let b_mat: [[u8; 8]; 64] = std::array::from_fn(|k| {
+        std::array::from_fn(|n| if (k + n) % 9 == 0 { 0x8 } else { next_nib() })
+    });
+    let smem = vec![0u32; 256];
+
+    for (ta, tb, sa, sb) in [
+        ("s4", "s4", true, true),
+        ("s4", "u4", true, false),
+        ("u4", "s4", false, true),
+        ("u4", "u4", false, false),
+    ] {
+        // m8n8k32
+        let ptx_8 = format!(
+            "{{\n\t.reg .b32 %a0, %b0, %d<2>, %c<2>;\n\tmma.sync.aligned.m8n8k32.row.col.s32.{ta}.{tb}.s32 {{%d0, %d1}}, {{%a0}}, {{%b0}}, {{%c0, %c1}};\n\tret;\n}}"
+        );
+        let lowered_8 = lower(&ptx_8);
+        assert_eq!(count(&lowered_8, "mma."), 0);
+        assert!(undeclared(&lowered_8).is_empty());
+        let mut init = HashMap::new();
+        init.insert(
+            "%a0".to_string(),
+            std::array::from_fn(|l| pack8(std::array::from_fn(|i| a_mat[l / 4][8 * (l % 4) + i]))),
+        );
+        init.insert(
+            "%b0".to_string(),
+            std::array::from_fn(|l| pack8(std::array::from_fn(|i| b_mat[8 * (l % 4) + i][l / 4]))),
+        );
+        init.insert("%c0".to_string(), std::array::from_fn(|l| (l as i32 * 13 - 100) as u32));
+        init.insert("%c1".to_string(), std::array::from_fn(|l| (l as i32 * -7 + 55) as u32));
+        let res = sim_warp_ptx(&lowered_8, init.clone(), &smem);
+        for l in 0..32 {
+            let (g, t) = (l / 4, l % 4);
+            for col_bit in 0..2 {
+                let col = 2 * t + col_bit;
+                let dot: i32 = (0..32).map(|k| to_i4(a_mat[g][k], sa) * to_i4(b_mat[k][col], sb)).sum();
+                let c_val = init[&format!("%c{col_bit}")][l] as i32;
+                assert_eq!(res[&format!("%d{col_bit}")][l] as i32, c_val.wrapping_add(dot));
+            }
+        }
+
+        // m16n8k64 with .satfinite
+        let ptx_64 = format!(
+            "{{\n\t.reg .b32 %a<4>, %b<2>, %d<4>, %c<4>;\n\tmma.sync.aligned.m16n8k64.row.col.satfinite.s32.{ta}.{tb}.s32 {{%d0, %d1, %d2, %d3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%c0, %c1, %c2, %c3}};\n\tret;\n}}"
+        );
+        let lowered_64 = lower(&ptx_64);
+        assert_eq!(count(&lowered_64, "mma."), 0);
+        assert_eq!(count(&lowered_64, "add.sat.s32 "), 4);
+        let mut init = HashMap::new();
+        for ri in 0..4 {
+            init.insert(
+                format!("%a{ri}"),
+                std::array::from_fn(|l| {
+                    let row = l / 4 + 8 * (ri & 1);
+                    let k0 = 32 * (ri >> 1) + 8 * (l % 4);
+                    pack8(std::array::from_fn(|i| a_mat[row][k0 + i]))
+                }),
+            );
+        }
+        for ri in 0..2 {
+            init.insert(
+                format!("%b{ri}"),
+                std::array::from_fn(|l| {
+                    let col = l / 4;
+                    let k0 = 32 * ri + 8 * (l % 4);
+                    pack8(std::array::from_fn(|i| b_mat[k0 + i][col]))
+                }),
+            );
+        }
+        init.insert("%c0".to_string(), [i32::MAX as u32 - 5; 32]);
+        init.insert("%c1".to_string(), [i32::MIN as u32 + 5; 32]);
+        init.insert("%c2".to_string(), [100u32; 32]);
+        init.insert("%c3".to_string(), [(-200i32) as u32; 32]);
+        let res = sim_warp_ptx(&lowered_64, init.clone(), &smem);
+        for l in 0..32 {
+            let (g, t) = (l / 4, l % 4);
+            for j in 0..4 {
+                let row = g + 8 * (j >> 1);
+                let col = 2 * t + (j & 1);
+                let dot: i32 = (0..64).map(|k| to_i4(a_mat[row][k], sa) * to_i4(b_mat[k][col], sb)).sum();
+                let c_val = init[&format!("%c{j}")][l] as i32;
+                assert_eq!(res[&format!("%d{j}")][l] as i32, c_val.saturating_add(dot));
+            }
+        }
+    }
+
+    // 2. Verify ldmatrix.m16n16.x2.trans.shared.b8 and ldmatrix.m8n16.x2.shared.b8 bit-for-bit!
+    let mut smem_b8 = vec![0u32; 128];
+    for row in 0..32usize {
+        for w in 0..4usize {
+            let b = |i: usize| (((row * 16 + w * 4 + i) * 7 + 3) & 0xff) as u8;
+            smem_b8[row * 4 + w] = u32::from_le_bytes([b(0), b(1), b(2), b(3)]);
+        }
+    }
+    let byte_at = |row: usize, col: usize| -> u8 { (((row * 16 + col) * 7 + 3) & 0xff) as u8 };
+
+    let ldm_m16 = lower(
+        "{\n\t.reg .b32 %r<4>, %p;\n\tldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%r0, %r1, %r2, %r3}, [%p];\n\tret;\n}",
+    );
+    assert_eq!(count(&ldm_m16, "ldmatrix"), 0);
+    assert!(undeclared(&ldm_m16).is_empty());
+    let mut init = HashMap::new();
+    init.insert("%p".to_string(), std::array::from_fn(|l| (l * 16) as u32));
+    let res = sim_warp_ptx(&ldm_m16, init.clone(), &smem_b8);
+    for l in 0..32 {
+        let (g, t) = (l / 4, l % 4);
+        for m in 0..2 {
+            let w0 = u32::from_le_bytes(std::array::from_fn(|i| byte_at(16 * m + 4 * t + i, g)));
+            let w1 = u32::from_le_bytes(std::array::from_fn(|i| byte_at(16 * m + 4 * t + i, g + 8)));
+            assert_eq!(res[&format!("%r{}", 2 * m)][l], w0, "m16n16 lane={l} m={m} lo");
+            assert_eq!(res[&format!("%r{}", 2 * m + 1)][l], w1, "m16n16 lane={l} m={m} hi");
+        }
+    }
+
+    let ldm_m8n16 = lower(
+        "{\n\t.reg .b32 %r<2>, %out<2>, %p;\n\tldmatrix.sync.aligned.m8n16.x2.shared::cta.b8 {%r0, %r1}, [%p];\n\tmov.b32 %out0, %r0;\n\tmov.b32 %out1, %r1;\n\tret;\n}",
+    );
+    assert_eq!(count(&ldm_m8n16, "ldmatrix"), 0);
+    let res2 = sim_warp_ptx(&ldm_m8n16, init, &smem_b8);
+    for l in 0..32 {
+        let (g, t) = (l / 4, l % 4);
+        for m in 0..2 {
+            let w = u32::from_le_bytes(std::array::from_fn(|i| byte_at(8 * m + g, 4 * t + i)));
+            assert_eq!(res2[&format!("%out{m}")][l], w, "m8n16 lane={l} m={m}");
+        }
+    }
+}
+
+#[test]
+fn task3_wmma_mma_32_lane_sim_s8_bf16_tf32_f64() {
+    let smem = vec![0u32; 64];
+    let pack4 = |b: [u8; 4]| u32::from_le_bytes(b);
+
+    // 1. wmma.mma.sync.aligned.row.col.m16n16k16.s32.s8.s8.s32: verify BOTH dp4a and int8_tc produce identical bits!
+    let ptx_w_s8 = "{\n\t.reg .b32 %a<2>, %b<2>, %c<8>, %d<8>;\n\twmma.mma.sync.aligned.row.col.m16n16k16.s32.s8.s8.s32 {%d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7}, {%a0, %a1}, {%b0, %b1}, {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7};\n\tret;\n}";
+    let l_dp4a = lower(ptx_w_s8);
+    let l_tc = body(
+        ptx_w_s8,
+        64,
+        Options {
+            int8_tc: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .0;
+    assert_eq!(count(&l_dp4a, "wmma."), 0);
+    assert_eq!(count(&l_tc, "wmma."), 0);
+    assert!(count(&l_tc, "mma.sync.aligned.m8n8k4.") > 0);
+    let mut init = HashMap::new();
+    for i in 0..2 {
+        init.insert(
+            format!("%a{i}"),
+            std::array::from_fn(|l| pack4([((l * 3 + i * 17) & 0x7f) as u8, 0xfe, ((l + 5) & 0x3f) as u8, 0x81])),
+        );
+        init.insert(
+            format!("%b{i}"),
+            std::array::from_fn(|l| pack4([0x03, ((l * 5 + i * 11) & 0x7f) as u8, 0xfb, ((l * 7) & 0x3f) as u8])),
+        );
+    }
+    for i in 0..8 {
+        init.insert(format!("%c{i}"), std::array::from_fn(|l| (l * 100 + i * 7) as u32));
+    }
+    let r_dp4a = sim_warp_ptx(&l_dp4a, init.clone(), &smem);
+    let r_tc = sim_warp_ptx(&l_tc, init, &smem);
+    for i in 0..8 {
+        assert_eq!(r_dp4a[&format!("%d{i}")], r_tc[&format!("%d{i}")], "wmma s8 m16n16k16 reg {i}");
+    }
+
+    // 2. wmma.mma m8n32k16.s32.u8.u8.s32 (transposed A/B decomposition!): verify dp4a == int8_tc!
+    let ptx_w_8x32 = "{\n\t.reg .b32 %a0, %b<4>, %c<8>, %d<8>;\n\twmma.mma.sync.aligned.row.col.m8n32k16.s32.u8.u8.s32 {%d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7}, {%a0}, {%b0, %b1, %b2, %b3}, {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7};\n\tret;\n}";
+    let l_8x32_dp4a = lower(ptx_w_8x32);
+    let l_8x32_tc = body(
+        ptx_w_8x32,
+        64,
+        Options {
+            int8_tc: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .0;
+    let mut init = HashMap::new();
+    init.insert("%a0".to_string(), std::array::from_fn(|l| pack4([l as u8, (l * 2) as u8, 7, 250])));
+    for i in 0..4 {
+        init.insert(
+            format!("%b{i}"),
+            std::array::from_fn(|l| pack4([(l + i * 19) as u8, 200, (l * 3 + i) as u8, 5])),
+        );
+    }
+    for i in 0..8 {
+        init.insert(format!("%c{i}"), [i as u32 * 1000; 32]);
+    }
+    let r1 = sim_warp_ptx(&l_8x32_dp4a, init.clone(), &smem);
+    let r2 = sim_warp_ptx(&l_8x32_tc, init, &smem);
+    for i in 0..8 {
+        assert_eq!(r1[&format!("%d{i}")], r2[&format!("%d{i}")], "wmma u8 m8n32k16 reg {i}");
+    }
+
+    // 3. wmma.mma bf16 (m16n16k16, m32n8k16, m8n32k16), tf32 (m16n16k8), and f64 (m8n8k4) lower cleanly with 0 undeclared regs!
+    for wmma_body in [
+        "{\n\t.reg .b32 %a<4>, %b<4>;\n\t.reg .f32 %c<8>, %d<8>;\n\twmma.mma.sync.aligned.row.col.m16n16k16.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b0, %b1, %b2, %b3}, {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7};\n\tret;\n}",
+        "{\n\t.reg .b32 %a<8>, %b<2>;\n\t.reg .f32 %c<8>, %d<8>;\n\twmma.mma.sync.aligned.row.col.m32n8k16.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7}, {%b0, %b1}, {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7};\n\tret;\n}",
+        "{\n\t.reg .b32 %a<2>, %b<8>;\n\t.reg .f32 %c<8>, %d<8>;\n\twmma.mma.sync.aligned.row.col.m8n32k16.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7}, {%a0, %a1}, {%b0, %b1, %b2, %b3, %b4, %b5, %b6, %b7}, {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7};\n\tret;\n}",
+        "{\n\t.reg .b32 %a<4>, %b<4>;\n\t.reg .f32 %c<8>, %d<8>;\n\twmma.mma.sync.aligned.row.col.m16n16k8.f32.tf32.tf32.f32 {%d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7}, {%a0, %a1, %a2, %a3}, {%b0, %b1, %b2, %b3}, {%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7};\n\tret;\n}",
+        "{\n\t.reg .f64 %a0, %b0, %c<2>, %d<2>;\n\twmma.mma.sync.aligned.row.col.m8n8k4.f64.f64.f64.f64 {%d0, %d1}, {%a0}, {%b0}, {%c0, %c1};\n\tret;\n}",
+    ] {
+        let out = lower(wmma_body);
+        assert_eq!(count(&out, "wmma."), 0, "{out}");
+        assert!(undeclared(&out).is_empty(), "{:?}", undeclared(&out));
+    }
+}
+
+#[test]
+fn task3_scalar_fp8_redux_and_mbarrier_bit_exact_verification() {
+    let smem = vec![0u32; 16];
+
+    // 1. neg.bf16x2
+    let neg_out = lower("{\n\t.reg .b32 %r<2>;\n\t.reg .pred %p;\n\t@%p neg.bf16x2 %r1, %r0;\n\tret;\n}");
+    assert!(neg_out.contains("@%p xor.b32 %r1, %r0, 0x80008000;"), "{neg_out}");
+
+    // 2. cvt.rna.tf32.f32 and cvt.rz.tf32.f32 (bit-exact across ties, subnormals, Inf, NaN, overflow)
+    let rna_ptx = lower("{\n\t.reg .f32 %f0;\n\t.reg .b32 %r0;\n\tcvt.rna.tf32.f32 %r0, %f0;\n\tret;\n}");
+    let rz_ptx = lower("{\n\t.reg .f32 %f0;\n\t.reg .b32 %r0;\n\tcvt.rz.tf32.f32 %r0, %f0;\n\tret;\n}");
+    let tf32_cases: [(u32, u32, u32); 11] = [
+        // (input, expected_rna, expected_rz)
+        (0x0000_0000, 0x0000_0000, 0x0000_0000), // +0.0
+        (0x8000_0000, 0x8000_0000, 0x8000_0000), // -0.0
+        (0x007f_ffff, 0x0000_0000, 0x0000_0000), // +subnormal -> +0.0
+        (0x807f_ffff, 0x8000_0000, 0x8000_0000), // -subnormal -> -0.0
+        (0x3f80_1000, 0x3f80_2000, 0x3f80_0000), // +tie (even bit13=0): rna rounds away!
+        (0xbf80_1000, 0xbf80_2000, 0xbf80_0000), // -tie (even bit13=0): rna rounds away!
+        (0x3f80_0fff, 0x3f80_0000, 0x3f80_0000), // just below +tie
+        (0x7f7f_ffff, 0x7f80_0000, 0x7f7f_e000), // +max_finite -> +Inf under rna, max_tf32 under rz
+        (0x7f80_0000, 0x7f80_0000, 0x7f80_0000), // +Inf
+        (0xff80_0000, 0xff80_0000, 0xff80_0000), // -Inf
+        (0x7fc0_0001, 0x7fff_e000, 0x7fff_e000), // qNaN
+    ];
+    let mut init = HashMap::new();
+    init.insert(
+        "%f0".to_string(),
+        std::array::from_fn(|l| tf32_cases[l % tf32_cases.len()].0),
+    );
+    let r_rna = sim_warp_ptx(&rna_ptx, init.clone(), &smem);
+    let r_rz = sim_warp_ptx(&rz_ptx, init, &smem);
+    for (i, &(inp, exp_rna, exp_rz)) in tf32_cases.iter().enumerate() {
+        assert_eq!(r_rna["%r0"][i], exp_rna, "cvt.rna.tf32.f32(0x{inp:08x})");
+        assert_eq!(r_rz["%r0"][i], exp_rz, "cvt.rz.tf32.f32(0x{inp:08x})");
+    }
+
+    // 3. min/max.{ftz,NaN,xorsign.abs}.{f16,f16x2} bit-exact sim!
+    let f16_ftz_xsa = lower(
+        "{\n\t.reg .b16 %h<3>;\n\tmin.ftz.xorsign.abs.f16 %h2, %h0, %h1;\n\tret;\n}",
+    );
+    let f16_cases: [(u16, u16, u16); 6] = [
+        // (-2.0, +3.0) -> min(|-2|,|3|)=2, xorsign=- -> -2.0 (0xc000)
+        (0xc000, 0x4200, 0xc000),
+        // (-2.0, -3.0) -> min(|-2|,|-3|)=2, xorsign=+ -> +2.0 (0x4000)
+        (0xc000, 0xc200, 0x4000),
+        // (-subnorm 0x8001, +1.0 0x3c00) with .ftz -> min(0, 1)=0, xorsign=- -> -0.0 (0x8000)!
+        (0x8001, 0x3c00, 0x8000),
+        // (-NaN 0xfe01, +2.0 0x4000) without .NaN -> non-NaN mag=2.0, xorsign=(- ^ +)=- -> -2.0 (0xc000)!
+        (0xfe01, 0x4000, 0xc000),
+        // (+NaN 0x7e01, -NaN 0xfe01) -> NaN result ignores xorsign.abs -> canonical NaN!
+        (0x7e01, 0xfe01, 0x7e00),
+        // (+subnorm 0x03ff, +subnorm 0x0001) with .ftz -> both flushed to +0.0 -> +0.0!
+        (0x03ff, 0x0001, 0x0000),
+    ];
+    let mut init = HashMap::new();
+    init.insert("%h0".to_string(), std::array::from_fn(|l| f16_cases[l % f16_cases.len()].0 as u32));
+    init.insert("%h1".to_string(), std::array::from_fn(|l| f16_cases[l % f16_cases.len()].1 as u32));
+    let r_f16 = sim_warp_ptx(&f16_ftz_xsa, init, &smem);
+    for (i, &(a, b, exp)) in f16_cases.iter().enumerate() {
+        let got = (r_f16["%h2"][i] & 0xffff) as u16;
+        if (exp & 0x7fff) > 0x7c00 {
+            assert!((got & 0x7fff) > 0x7c00 && (got & 0x8000) == 0, "expected canonical +NaN, got 0x{got:04x}");
+        } else {
+            assert_eq!(got, exp, "min.ftz.xorsign.abs.f16(0x{a:04x}, 0x{b:04x})");
+        }
+    }
+
+    // 4. FP8 decode with .relu across ALL 256 byte patterns for BOTH e4m3x2 and e5m2x2!
+    for kind in ["e4m3x2", "e5m2x2"] {
+        let plain_dec = lower(&format!(
+            "{{\n\t.reg .b16 %rs0;\n\t.reg .b32 %r0;\n\tcvt.rn.f16x2.{kind} %r0, %rs0;\n\tret;\n}}"
+        ));
+        let relu_dec = lower(&format!(
+            "{{\n\t.reg .b16 %rs0;\n\t.reg .b32 %r0;\n\tcvt.rn.relu.f16x2.{kind} %r0, %rs0;\n\tret;\n}}"
+        ));
+        assert_eq!(count(&relu_dec, "relu"), 0);
+        for chunk in (0..256u32).step_by(64) {
+            let mut init = HashMap::new();
+            init.insert(
+                "%rs0".to_string(),
+                std::array::from_fn(|l| {
+                    let lo = chunk + 2 * l as u32;
+                    let hi = lo + 1;
+                    lo | (hi << 8)
+                }),
+            );
+            let r_plain = sim_warp_ptx(&plain_dec, init.clone(), &smem);
+            let r_relu = sim_warp_ptx(&relu_dec, init, &smem);
+            for l in 0..32 {
+                let p = r_plain["%r0"][l];
+                let q = r_relu["%r0"][l];
+                for half_idx in 0..2 {
+                    let ph = ((p >> (16 * half_idx)) & 0xffff) as u16;
+                    let qh = ((q >> (16 * half_idx)) & 0xffff) as u16;
+                    let is_nan = (ph & 0x7fff) > 0x7c00;
+                    let is_neg = (ph & 0x8000) != 0;
+                    let want = if is_neg && !is_nan { 0x0000 } else { ph };
+                    assert_eq!(qh, want, "{kind} decode relu byte={} plain=0x{ph:04x}", chunk + 2 * l as u32 + half_idx);
+                }
+            }
+        }
+    }
+
+    // 5. FP8 encode with .rz and .relu (both .satfinite.relu and .relu.satfinite orders!)
+    let enc_rz_relu = lower(
+        "{\n\t.reg .f32 %f<2>;\n\t.reg .b16 %rs0;\n\tcvt.rz.satfinite.relu.e4m3x2.f32 %rs0, %f0, %f1;\n\tret;\n}",
+    );
+    let enc_relu_sat = lower(
+        "{\n\t.reg .f32 %f<2>;\n\t.reg .b16 %rs0;\n\tcvt.rn.relu.satfinite.e5m2x2.f32 %rs0, %f0, %f1;\n\tret;\n}",
+    );
+    assert_eq!(count(&enc_rz_relu, "e4m3"), 0);
+    assert_eq!(count(&enc_relu_sat, "e5m2"), 0);
+    // Test: f0 = 1.9375 (between e4m3 1.875 and 2.0: rz truncates to 1.875 = 0x3f!), f1 = -5.0 (relu -> +0.0 = 0x00!).
+    let mut init = HashMap::new();
+    init.insert("%f0".to_string(), [1.9375f32.to_bits(); 32]);
+    init.insert("%f1".to_string(), [(-5.0f32).to_bits(); 32]);
+    let r_enc = sim_warp_ptx(&enc_rz_relu, init, &smem);
+    assert_eq!(r_enc["%rs0"][0] & 0xffff, 0x3f00, "e4m3 rz.relu(1.9375, -5.0)");
+    // Also verify -NaN stays NaN (0xff) and -0.0 becomes +0.0 (0x00) under .relu!
+    let mut init_edge = HashMap::new();
+    init_edge.insert("%f0".to_string(), [0xffc0_0001u32; 32]); // -NaN
+    init_edge.insert("%f1".to_string(), [0x8000_0000u32; 32]); // -0.0
+    let r_edge = sim_warp_ptx(&enc_rz_relu, init_edge, &smem);
+    assert_eq!(r_edge["%rs0"][0] & 0xffff, 0xff00, "e4m3 rz.relu(-NaN, -0.0)");
+
+    // 6. red.add.noftz.bf16 & bf16x2 (guarded & unguarded, global & shared)
+    let red_out = lower(
+        "{\n\t.reg .b16 %h0;\n\t.reg .b32 %r0;\n\t.reg .u64 %rd0;\n\t.reg .pred %p;\n\
+         \tred.relaxed.gpu.global.add.noftz.bf16 [%rd0], %h0;\n\
+         \t@%p red.global.add.noftz.bf16x2 [%rd0+4], %r0;\n\tret;\n}",
+    );
+    assert_eq!(count(&red_out, "red."), 0);
+    assert_eq!(count(&red_out, "atom.relaxed.gpu.global.cas.b16"), 1);
+    assert_eq!(count(&red_out, "atom.global.cas.b32"), 1);
+    assert!(undeclared(&red_out).is_empty());
+
+    // 7. redux.sync guarded + non-all-ones mask + .abs + .abs.NaN
+    let rdx_out = lower(
+        "{\n\t.reg .b32 %r<4>, %m;\n\t.reg .f32 %f<4>;\n\t.reg .pred %p;\n\
+         \t@%p redux.sync.add.s32 %r0, %r1, %m;\n\
+         \tredux.sync.max.abs.NaN.f32 %f0, %f1, 0x0000ffff;\n\tret;\n}",
+    );
+    assert_eq!(count(&rdx_out, "redux."), 0);
+    assert!(rdx_out.contains("@!%p bra $vf_rskip"));
+    assert!(rdx_out.contains("vote.sync.ballot.b32 %vf_r1, 1, %m;"));
+    assert!(rdx_out.contains("abs.f32 "));
+    assert!(rdx_out.contains("vote.sync.ballot.b32 "));
+    assert!(rdx_out.contains("0x0000ffff;"));
+    assert!(!rdx_out.contains("bra.uni"), "non-uniform redux must use plain bra: {rdx_out}");
+    assert!(undeclared(&rdx_out).is_empty());
+
+    // 8. mbarrier.try_wait.parity, expect_tx, arrive_drop{.noComplete}, fence.mbarrier_init.{cta,cluster}
+    let mb_out = lower(
+        "{\n\t.shared .align 8 .b64 bar[2];\n\t.reg .b64 %tok;\n\t.reg .b32 %c, %par, %hint;\n\t.reg .pred %p, %g;\n\
+         \tmbarrier.init.shared::cta.b64 [bar], 8;\n\
+         \tfence.mbarrier_init.release.cta;\n\
+         \tfence.mbarrier_init.release.cluster;\n\
+         \tmbarrier.expect_tx.relaxed.cta.shared::cta.b64 [bar], 128;\n\
+         \t@%g mbarrier.expect_tx.release.cta.shared.b64 [bar], 64;\n\
+         \tmbarrier.arrive_drop.shared::cta.b64 %tok, [bar];\n\
+         \t@%g mbarrier.arrive_drop.noComplete.shared.b64 %tok, [bar], %c;\n\
+         \tmbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p, [bar], %par, %hint;\n\tret;\n}",
+    );
+    assert_eq!(count(&mb_out, "mbarrier"), 0);
+    assert!(mb_out.contains("fence.acq_rel.cta;"));
+    assert!(mb_out.contains("fence.acq_rel.gpu;"));
+    assert_eq!(count(&mb_out, "atom.acq_rel.cta.shared.cas.b64"), 2);
+    assert!(mb_out.contains("setp.ne.u32 %p,"));
+    assert!(undeclared(&mb_out).is_empty());
+}
+
+#[test]
+fn ptxas_sm70_sass_and_spill_check_task3_compatibility() {
+    let ptxas = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\ptxas.exe";
+    let cuobjdump = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\cuobjdump.exe";
+    if !std::path::Path::new(ptxas).exists() {
+        return;
+    }
+
+    let module = r#".version 8.8
+.target sm_100a
+.address_size 64
+
+.shared .align 16 .b8 smem[1024];
+.shared .align 8 .b64 bar[2];
+
+.visible .entry task3_compat_all(.param .u64 p_out, .param .u32 p_mask, .param .u32 p_cnt) {
+    .reg .u64 %out, %tok;
+    .reg .b32 %r<16>, %a<8>, %b<8>, %c<8>, %d<8>, %mask, %cnt, %saddr, %tidx;
+    .reg .f32 %f<8>, %fc<8>, %fd<8>;
+    .reg .f64 %da, %db, %dc<2>, %dd<2>;
+    .reg .b16 %h<8>;
+    .reg .pred %p<4>;
+
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %mask, [p_mask];
+    ld.param.u32 %cnt, [p_cnt];
+    mov.u32 %tidx, %tid.x;
+    setp.lt.u32 %p0, %tidx, 16;
+    mov.u32 %saddr, smem;
+    shl.b32 %r0, %tidx, 4;
+    add.u32 %saddr, %saddr, %r0;
+
+    // 1. red.add.noftz.bf16 & bf16x2
+    ld.global.u16 %h0, [%out];
+    ld.global.u32 %r1, [%out+4];
+    red.relaxed.gpu.global.add.noftz.bf16 [%out+8], %h0;
+    @%p0 red.global.add.noftz.bf16x2 [%out+12], %r1;
+
+    // 2. neg.bf16x2, cvt.rna.tf32.f32, min/max.{ftz,NaN,xorsign.abs}.{f16,f16x2,bf16,f32}
+    neg.bf16x2 %r2, %r1;
+    ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%out+16];
+    cvt.rna.tf32.f32 %r3, %f0;
+    cvt.rz.tf32.f32 %r4, %f1;
+    min.ftz.f16 %h1, %h0, %h0;
+    max.ftz.NaN.xorsign.abs.f16 %h2, %h1, %h0;
+    min.ftz.xorsign.abs.f16x2 %r5, %r1, %r2;
+    max.NaN.xorsign.abs.bf16x2 %r6, %r2, %r5;
+    min.ftz.NaN.xorsign.abs.f32 %f4, %f0, %f1;
+
+    // 3. FP8 .relu & .rz encode/decode
+    cvt.rz.satfinite.relu.e4m3x2.f32 %h3, %f0, %f1;
+    cvt.rn.relu.satfinite.e5m2x2.f16x2 %h4, %r5;
+    cvt.rz.satfinite.e4m3x2.bf16x2 %h5, %r6;
+    cvt.rn.relu.f16x2.e4m3x2 %r7, %h3;
+    cvt.rn.relu.f16x2.e5m2x2 %r8, %h4;
+    cvt.rn.relu.bf16x2.e4m3x2 %r9, %h5;
+
+    // 4. redux.sync guarded, non-all-ones mask, .abs
+    @%p0 redux.sync.add.s32 %r10, %r3, %mask;
+    redux.sync.min.abs.f32 %f5, %f4, 0x0000ffff;
+    redux.sync.max.abs.NaN.f32 %f6, %f5, %mask;
+
+    // 5. mbarrier.* & fence.mbarrier_init.*
+    mbarrier.init.shared::cta.b64 [bar], 32;
+    fence.mbarrier_init.release.cluster;
+    mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [bar], 128;
+    mbarrier.arrive_drop.shared::cta.b64 %tok, [bar];
+    @%p0 mbarrier.arrive_drop.noComplete.shared.b64 %tok, [bar], %cnt;
+    mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [bar], 0, 100;
+
+    // 6a. 4-bit s4/u4 MMA (m8n8k32, m16n8k32, m16n8k64)
+    mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%d0, %d1}, {%r7}, {%r8}, {%r9, %r10};
+    mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s4.u4.s32 {%d0, %d1, %d2, %d3}, {%r7, %r8}, {%r9}, {%d0, %d1, %r4, %r5};
+    mma.sync.aligned.m16n8k64.row.col.s32.u4.s4.s32 {%d0, %d1, %d2, %d3}, {%r7, %r8, %r9, %r10}, {%r3, %r4}, {%d0, %d1, %d2, %d3};
+
+    // 6b. wmma.mma.sync for s8, bf16, tf32, f64
+    wmma.mma.sync.aligned.row.col.m16n16k16.s32.s8.s8.s32 {%d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7}, {%r7, %r8}, {%r9, %r10}, {%d0, %d1, %d2, %d3, %r1, %r2, %r3, %r4};
+    wmma.mma.sync.aligned.row.col.m16n16k16.f32.bf16.bf16.f32 {%fd0, %fd1, %fd2, %fd3, %fd4, %fd5, %fd6, %fd7}, {%r1, %r2, %r3, %r4}, {%r5, %r6, %r7, %r8}, {%f0, %f1, %f2, %f3, %f4, %f5, %f6, %f0};
+    wmma.mma.sync.aligned.row.col.m16n16k8.f32.tf32.tf32.f32 {%fd0, %fd1, %fd2, %fd3, %fd4, %fd5, %fd6, %fd7}, {%r1, %r2, %r3, %r4}, {%r5, %r6, %r7, %r8}, {%fd0, %fd1, %fd2, %fd3, %fd4, %fd5, %fd6, %fd7};
+    cvt.f64.f32 %da, %fd0;
+    cvt.f64.f32 %db, %fd1;
+    mov.f64 %dc0, %da;
+    mov.f64 %dc1, %db;
+    wmma.mma.sync.aligned.row.col.m8n8k4.f64.f64.f64.f64 {%dd0, %dd1}, {%da}, {%db}, {%dc0, %dc1};
+
+    // 7. ldmatrix .m8n16.b8 & .m16n16.trans.b8
+    ldmatrix.sync.aligned.m8n16.x2.shared::cta.b8 {%a0, %a1}, [%saddr];
+    ldmatrix.sync.aligned.m16n16.x1.trans.shared.b8 {%a2, %a3}, [%saddr];
+
+    // Keep all results live
+    add.s32 %r11, %d0, %d7;
+    add.s32 %r11, %r11, %a0;
+    add.s32 %r11, %r11, %a1;
+    add.s32 %r11, %r11, %a2;
+    add.s32 %r11, %r11, %a3;
+    add.f32 %f7, %fd0, %fd7;
+    add.f32 %f7, %f7, %f6;
+    cvt.rni.s32.f32 %r12, %f7;
+    add.s32 %r11, %r11, %r12;
+    cvt.u32.u16 %r13, %h2;
+    add.s32 %r11, %r11, %r13;
+    selp.u32 %r14, 1, 0, %p1;
+    add.s32 %r11, %r11, %r14;
+    st.global.s32 [%out+32], %r11;
+    st.global.f64 [%out+40], %dd0;
+    st.global.u64 [%out+48], %tok;
+    ret;
+}
+"#;
+
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        int8_tc: true,
+        bf16_ptx_tc: true,
+        ..Default::default()
+    };
+    let (mut lowered, report) = crate::lower_to_volta_with(module.as_bytes(), opts);
+    assert!(report.trapped.is_empty(), "trapped: {:?}", report.trapped);
+    crate::retarget(&mut lowered, (8, 5), 70);
+    let lowered_str = String::from_utf8(lowered).unwrap();
+    let ptx_path = std::env::temp_dir().join("vf_ptx_task3_compat.ptx");
+    let cubin_path = std::env::temp_dir().join("vf_ptx_task3_compat.cubin");
+    std::fs::write(&ptx_path, &lowered_str).unwrap();
+    let out = std::process::Command::new(ptxas)
+        .args(["-arch=sm_70", "-v"])
+        .arg(&ptx_path)
+        .arg("-o")
+        .arg(&cubin_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "ptxas failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    let sass_out = std::process::Command::new(cuobjdump)
+        .arg("-sass")
+        .arg(&cubin_path)
+        .output()
+        .unwrap();
+    let sass = String::from_utf8_lossy(&sass_out.stdout);
+    let spills = sass.matches("LDL").count() + sass.matches("STL").count();
+    let _ = std::fs::remove_file(&ptx_path);
+    let _ = std::fs::remove_file(&cubin_path);
+    eprintln!("[task3_compat_all] spills={spills}\n{stdout}{stderr}");
+    assert_eq!(spills, 0, "task3_compat_all spilled:\n{stdout}{stderr}");
 }

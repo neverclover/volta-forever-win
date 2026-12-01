@@ -17,8 +17,9 @@ const LANES: &[&str] = &[
     "BSYNC", "BREAK", "KILL", "PBK", "PCNT", "PEXIT", "PLONGJMP", "PRET", "SSY", "SYNC", "BRK", "CONT", "LONGJMP",
     "RTT",
 ];
-/// Of those, the ones after which lanes go on elsewhere.
-const LEAVES: &[&str] = &["BREAK", "BRK", "CONT", "PEXIT", "PLONGJMP", "PRET", "LONGJMP"];
+/// Of those, the ones after which lanes go on elsewhere (pre-Volta stack jumps; Volta/Turing
+/// `BREAK B#` only clears threads from a convergence barrier and falls through to `i + 1`).
+const LEAVES: &[&str] = &["BRK", "CONT", "PEXIT", "PLONGJMP", "PRET", "LONGJMP"];
 
 /// What a register is next used as (ordered: the join is the larger).
 const DEAD: u8 = 0;
@@ -43,7 +44,34 @@ pub const ROW_KEPT: &[&str] = &["kA", "kA2", "kB", "kB2", "kBT", "cB", "pi", "in
 pub struct LoadEntry {
     pub role: LoadRole,
     pub rd: u32,
+    pub count: u32,
     pub also: bool,
+}
+
+/// How the rows of a destination `rd` are laid out across `rd` and `rows_at[rd]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowLayout {
+    /// `LDSM.x2` without escape (`q == 0` only): `half=0` in `rd..rd+2`, `half=1` in `rows_at[rd]..+2`.
+    Half2,
+    /// `LDSM.x4` without escape or `rd+2..rd+3` clobber: `q=0` in `rd..rd+4`, `q=1` in `rows_at[rd]..+4`.
+    Pair4,
+    /// `LDSM.x4` without escape when `rd+2..rd+3` is clobbered while `q=0` is still live:
+    /// by-half layout (`half=0` of `q=0..2` in `rd..rd+4`, `half=1` of `q=0..2` in `rows_at[rd]..+4`).
+    Pair4Half,
+    /// `LDSM.x2` with escape: `q=0` in `rows_at[rd]..+4` (4-aligned).
+    Copy4,
+    /// `LDSM.x4` with escape or mixed x2/x4 on `rd`: `q=0..2` in `rows_at[rd]..+8`.
+    Copy8,
+}
+
+impl RowLayout {
+    pub fn regs(self) -> u32 {
+        match self {
+            RowLayout::Half2 => 2,
+            RowLayout::Pair4 | RowLayout::Pair4Half | RowLayout::Copy4 => 4,
+            RowLayout::Copy8 => 8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +107,7 @@ pub type Conversion = (u32, State);
 pub struct Plan {
     pub loads: BTreeMap<usize, LoadEntry>,
     pub sites: BTreeMap<usize, SiteEntry>,
+    pub layouts: BTreeMap<u32, RowLayout>,
     pub share: BTreeMap<u32, u32>,
     pub before: BTreeMap<usize, Vec<Conversion>>,
     pub after: BTreeMap<usize, Vec<Conversion>>,
@@ -89,6 +118,7 @@ impl Plan {
         Self {
             loads: BTreeMap::new(),
             sites: BTreeMap::new(),
+            layouts: BTreeMap::new(),
             share: BTreeMap::new(),
             before: BTreeMap::new(),
             after: BTreeMap::new(),
@@ -97,13 +127,7 @@ impl Plan {
 
     /// {destination of whole-row loads: how many registers of the translation its rows take}.
     pub fn rows(&self) -> BTreeMap<u32, u32> {
-        let mut out = BTreeMap::new();
-        for v in self.loads.values() {
-            let count = if v.also { 8 } else { 4 };
-            let entry = out.entry(v.rd).or_insert(4u32);
-            *entry = (*entry).max(count);
-        }
-        out
+        self.layouts.iter().map(|(&rd, &layout)| (rd, layout.regs())).collect()
     }
 
     /// Which values are kept from the entry of the function.
@@ -113,11 +137,15 @@ impl Plan {
             match v.role {
                 LoadRole::A => {
                     out.insert("kA");
-                    out.insert("kA2");
+                    if v.count == 4 {
+                        out.insert("kA2");
+                    }
                 }
                 LoadRole::B => {
                     out.insert("kB");
-                    out.insert("kB2");
+                    if v.count == 4 {
+                        out.insert("kB2");
+                    }
                 }
                 LoadRole::BT => {
                     out.insert("kBT");
@@ -214,18 +242,21 @@ fn product_form(d: &Decoded) -> Option<(u32, u32, u32, Option<u32>)> {
     Some((rd, ra, rb, Some(rc)))
 }
 
-fn load_form(d: &Decoded) -> Option<(u32, bool)> {
+/// `(rd, transposed, count)` where `count` is `2` (`LDSM.x2`) or `4` (`LDSM.x4`).
+fn load_form(d: &Decoded) -> Option<(u32, bool, u32)> {
     if !LOADS.contains(&d.name) || !unguarded(d) {
         return None;
     }
-    if d.op_or_name("sz", 0) != 0 || d.op_or_name("num", 0) != 2 || !matches!(d.op_or_name("mode", 0), 0 | 1) {
+    let num = d.op_or_name("num", 0);
+    if d.op_or_name("sz", 0) != 0 || !matches!(num, 1 | 2) || !matches!(d.op_or_name("mode", 0), 0 | 1) {
         return None;
     }
+    let count = 1u32 << num;
     let rd = d.op_or_name("Rd", 255);
-    if rd == 255 || !rd.is_multiple_of(4) || rd + 3 >= 255 {
+    if rd == 255 || !rd.is_multiple_of(count) || rd + count - 1 >= 255 {
         return None;
     }
-    Some((rd, d.op_or_name("mode", 0) == 1))
+    Some((rd, d.op_or_name("mode", 0) == 1, count))
 }
 
 fn zero_writer(d: &Decoded) -> bool {
@@ -314,7 +345,7 @@ impl Flow {
                     v
                 } else if k == "exit" || src[i].mnemonic == "RET" {
                     if unguarded(&src[i]) { vec![] } else { after.clone() }
-                } else if src[i].mnemonic == "BRX" {
+                } else if matches!(src[i].mnemonic, "BRX" | "BRXU") {
                     let table = tables.iter().find(|(at, _)| *at == 16 * i as u64);
                     let mut v: Vec<usize> = match table {
                         Some((_, places)) => places
@@ -484,9 +515,9 @@ impl Flow {
                 "cond"
             };
         }
-        if m == "BRX" {
+        if matches!(m, "BRX" | "BRXU") {
             let has_table = tables.iter().any(|(at, _)| *at == 16 * i as u64);
-            return if d.name == "brx_" && has_table {
+            return if matches!(d.name, "brx_" | "brxu_") && has_table {
                 "other"
             } else {
                 "unknown"
@@ -619,8 +650,8 @@ impl Flow {
         self.whole = whole;
     }
 
-    fn escapes(&self, src: &[Decoded], load: usize, rd: u32, sites: &BTreeSet<usize>) -> bool {
-        for r in rd..rd + 4 {
+    fn escapes(&self, src: &[Decoded], load: usize, rd: u32, count: u32, sites: &BTreeSet<usize>) -> bool {
+        for r in rd..rd + count {
             // Track (instruction, hidden guards as frozen set).
             let mut seen: HashSet<(usize, Vec<(u32, u32)>)> = HashSet::new();
             let mut work: Vec<(usize, Vec<(u32, u32)>)> = self.succ[load].iter().map(|&s| (s, Vec::new())).collect();
@@ -763,6 +794,17 @@ impl Flow {
 
 /// Compute the plan for a function, or None when it has nothing to do as pairs.
 pub fn plan(src: &[Decoded], tables: &[(u64, Vec<u64>)], entries: &Option<HashSet<usize>>) -> Option<Plan> {
+    plan_with_options(src, tables, entries, true)
+}
+
+/// Like `plan`, with explicit control over whether `HMMA.1688` pairs whose `B` operand comes
+/// from transposed `LDSM.16.MT88` are paired (`pair_trans_b`).
+pub fn plan_with_options(
+    src: &[Decoded],
+    tables: &[(u64, Vec<u64>)],
+    entries: &Option<HashSet<usize>>,
+    pair_trans_b: bool,
+) -> Option<Plan> {
     let _n = src.len();
     if !src.iter().any(|d| d.name == PRODUCT) {
         return None;
@@ -777,7 +819,7 @@ pub fn plan(src: &[Decoded], tables: &[(u64, Vec<u64>)], entries: &Option<HashSe
         .filter(|(_, d)| d.name == PRODUCT)
         .map(|(i, d)| (i, product_form(d)))
         .collect();
-    let loads: BTreeMap<usize, (u32, bool)> = src
+    let loads: BTreeMap<usize, (u32, bool, u32)> = src
         .iter()
         .enumerate()
         .filter(|(_, d)| LOADS.contains(&d.name))
@@ -786,12 +828,15 @@ pub fn plan(src: &[Decoded], tables: &[(u64, Vec<u64>)], entries: &Option<HashSe
     if loads.is_empty() {
         return None;
     }
-    let watch: BTreeSet<u32> = loads.values().flat_map(|&(rd, _)| rd..rd + 4).collect();
+    let watch: BTreeSet<u32> = loads
+        .values()
+        .flat_map(|&(rd, _, count)| rd..rd + count)
+        .collect();
     let reach = flow.reaching(src, &watch);
 
     let mut excluded = BTreeSet::new();
     for _ in 0..forms.len() + 2 {
-        let r = attempt(src, &flow, &forms, &loads, &reach, &excluded);
+        let r = attempt(src, &flow, &forms, &loads, &reach, &excluded, pair_trans_b);
         if r.bad.is_none() {
             let mut p = r.plan;
             if p.sites.is_empty() {
@@ -814,16 +859,17 @@ fn attempt(
     src: &[Decoded],
     flow: &Flow,
     forms: &BTreeMap<usize, Option<ProductForm>>,
-    loads: &BTreeMap<usize, (u32, bool)>,
+    loads: &BTreeMap<usize, (u32, bool, u32)>,
     reach: &ReachMap,
     excluded: &BTreeSet<usize>,
+    pair_trans_b: bool,
 ) -> PlanWithBad {
     let n = src.len();
     let mut out = Plan::new();
 
     // Which products could be half of a pair.
-    let source = |i: usize, registers: &[u32]| -> Option<(u32, bool)> {
-        let mut found: BTreeSet<(u32, bool)> = BTreeSet::new();
+    let source = |i: usize, registers: &[u32]| -> Option<(u32, bool, u32)> {
+        let mut found: BTreeSet<(u32, bool, u32)> = BTreeSet::new();
         for &k in registers {
             let defs = reach[i].as_ref()?.get(&k)?;
             if defs.is_empty() || defs.contains(&None) {
@@ -837,9 +883,9 @@ fn attempt(
         if found.len() != 1 {
             return None;
         }
-        let &(rd, transposed) = found.iter().next().unwrap();
-        if registers.iter().all(|&k| rd <= k && k <= rd + 3) {
-            Some((rd, transposed))
+        let &(rd, transposed, count) = found.iter().next().unwrap();
+        if registers.iter().all(|&k| rd <= k && k < rd + count) {
+            Some((rd, transposed, count))
         } else {
             None
         }
@@ -850,8 +896,10 @@ fn attempt(
         d: u32,
         c: Option<u32>,
         ra: u32,
+        ra_count: u32,
         a: u32,
         rb: u32,
+        rb_count: u32,
         p: u32,
         e: u32,
         transposed: bool,
@@ -871,7 +919,7 @@ fn attempt(
         let a = source(i, &[ra, ra + 1]);
         let b = source(i, &[rb]);
         let (Some(a), Some(b)) = (a, b) else { continue };
-        if a.1 || a.0 == b.0 || (ra as i32 - a.0 as i32) % 2 != 0 {
+        if a.1 || (!pair_trans_b && b.1) || a.0 == b.0 || (ra as i32 - a.0 as i32) % 2 != 0 {
             continue;
         }
         // The first product of a pair also reads the other B register of the pair.
@@ -883,8 +931,10 @@ fn attempt(
                 d: rd,
                 c: rc,
                 ra: a.0,
+                ra_count: a.2,
                 a: (ra - a.0) / 2,
                 rb: b.0,
+                rb_count: b.2,
                 p: (rb - b.0) / 2,
                 e: (rb - b.0) % 2,
                 transposed: b.1,
@@ -946,9 +996,11 @@ fn attempt(
                     break;
                 }
                 let mine_vec: Vec<u32> = mine.iter().copied().collect();
-                if touches(j, &mine_vec, false)
-                    || (loads.contains_key(&j) && (loads[&j].0 == c.ra || loads[&j].0 == c.rb))
-                {
+                let load_clobbers = loads.get(&j).is_some_and(|&(lrd, _, lcnt)| {
+                    (lrd < c.ra + c.ra_count && c.ra < lrd + lcnt)
+                        || (lrd < c.rb + c.rb_count && c.rb < lrd + lcnt)
+                });
+                if touches(j, &mine_vec, false) || load_clobbers {
                     break;
                 }
             }
@@ -1066,17 +1118,71 @@ fn attempt(
     out.loads = whole
         .iter()
         .map(|(&j, &as_)| {
-            let (rd, _) = loads[&j];
+            let (rd, _, count) = loads[&j];
             (
                 j,
                 LoadEntry {
                     role: as_,
                     rd,
-                    also: flow.escapes(src, j, rd, &sites_set),
+                    count,
+                    also: flow.escapes(src, j, rd, count, &sites_set),
                 },
             )
         })
         .collect();
+
+    // Determine row layout per destination `rd`.
+    // For `Pair4` (LDSM.x4, `!also`), `q = 0` uses `rd..rd+4` (so `half = 1` lives in `rd+2..rd+4`).
+    // If any site reading `(rd, q = 0)` can see `rd+2` or `rd+3` overwritten before or during the pair,
+    // upgrade `rd` to `Copy8` so both `q = 0` and `q = 1` live safely in `rows_at[rd]..+8`.
+    let mut rds: BTreeSet<u32> = out.loads.values().map(|v| v.rd).collect();
+    for rd in std::mem::take(&mut rds) {
+        let mut has_4 = false;
+        let mut has_2 = false;
+        let mut any_also = false;
+        for v in out.loads.values().filter(|v| v.rd == rd) {
+            has_4 |= v.count == 4;
+            has_2 |= v.count == 2;
+            any_also |= v.also;
+        }
+        let q0_clobbered = if has_4 && !has_2 && !any_also {
+            out.sites.iter().any(|(&u, s)| {
+                let uses_q0 = (s.ra == rd && s.a == 0) || (s.rb == rd && s.p == 0);
+                if !uses_q0 {
+                    return false;
+                }
+                let self_clobbers = (rd + 2..rd + 4)
+                    .any(|r| (s.x..s.x + 4).contains(&r) || (s.y..s.y + 4).contains(&r));
+                if self_clobbers {
+                    return true;
+                }
+                (rd + 2..rd + 4).any(|r| {
+                    let Some(defs) = reach[u].as_ref().and_then(|m| m.get(&r)) else {
+                        return true;
+                    };
+                    defs.is_empty()
+                        || defs.iter().any(|d| match d {
+                            Some(j) => out.loads.get(j).is_none_or(|le| le.rd != rd),
+                            None => true,
+                        })
+                })
+            })
+        } else {
+            false
+        };
+        let layout = if has_4 && (any_also || has_2) {
+            RowLayout::Copy8
+        } else if has_4 && q0_clobbered {
+            RowLayout::Pair4Half
+        } else if has_4 {
+            RowLayout::Pair4
+        } else if any_also {
+            RowLayout::Copy4
+        } else {
+            RowLayout::Half2
+        };
+        out.layouts.insert(rd, layout);
+    }
 
     if out.sites.is_empty() {
         return PlanWithBad { plan: out, bad: None };
@@ -1363,11 +1469,16 @@ fn sharing(plan: &mut Plan, flow: &Flow, _src: &[Decoded]) {
 
     let mut reads_map: BTreeMap<u32, BTreeSet<usize>> = size.keys().map(|&rd| (rd, BTreeSet::new())).collect();
     for (&i, s) in &plan.sites {
-        for &rd in &[s.ra, s.rb] {
-            if let Some(entry) = reads_map.get_mut(&rd)
-                && (s.half != 0 || size.get(&rd) == Some(&8))
-            {
-                entry.insert(i);
+        for &(rd, q_idx) in &[(s.ra, s.a), (s.rb, s.p)] {
+            if let Some(entry) = reads_map.get_mut(&rd) {
+                let reads_extra = match plan.layouts.get(&rd).copied().unwrap_or(RowLayout::Pair4) {
+                    RowLayout::Half2 | RowLayout::Pair4Half => s.half == 1,
+                    RowLayout::Pair4 => q_idx != 0,
+                    RowLayout::Copy4 | RowLayout::Copy8 => true,
+                };
+                if reads_extra {
+                    entry.insert(i);
+                }
             }
         }
     }
@@ -1546,7 +1657,7 @@ mod tests {
         {
             let form = load_form(&d);
             assert!(form.is_some());
-            assert_eq!(form.unwrap(), (0, false)); // plain
+            assert_eq!(form.unwrap(), (0, false, 4)); // plain x4
         }
     }
 
@@ -1601,5 +1712,75 @@ mod tests {
         assert_eq!((src[5].mnemonic, src[5].op_or_name("Sb", 0)), ("R2P", 2));
         let p = plan(&src, &[], &entries).unwrap();
         assert!(!p.loads[&0].also);
+    }
+
+    #[test]
+    fn pairing_uses_pair4half_when_q0_upper_half_is_clobbered() {
+        let mut decoder = Decoder::new(75);
+        // LDSM.x4 R8, [R0]; LDSM.x4 R12, [R1]; MOV R10, 0 (clobbers R8+2!);
+        // HMMA.1688 R16, R8, R12, RZ; HMMA.1688 R20, R8, R13, RZ; EXIT
+        let words: [u128; 6] = [
+            0x000fc20000000200_000000000008783b, // LDSM.16.M88.4 R8, [R0]
+            0x000fc20000000200_00000000010c783b, // LDSM.16.M88.4 R12, [R1]
+            0x000fe40000000f00_00000000000a7802, // MOV R10, 0
+            0x000fc200000010ff_0000000c0810723c, // HMMA.1688.F32 R16, R8, R12, RZ
+            0x000fc200000010ff_0000000d0814723c, // HMMA.1688.F32 R20, R8, R13, RZ
+            0x000fc20003800000_000000000000794d, // EXIT
+        ];
+        let src: Vec<Decoded> = words.into_iter().map(|w| decoder.decode(w).unwrap()).collect();
+        assert_eq!(src[2].mnemonic, "MOV");
+        let entries = Some(HashSet::new());
+        let p = plan(&src, &[], &entries).unwrap();
+        assert_eq!(
+            p.layouts[&8],
+            RowLayout::Pair4Half,
+            "clobbered rd+2 without escape must use compact 4-reg Pair4Half"
+        );
+        assert_eq!(p.rows()[&8], 4);
+        assert_eq!(p.layouts[&12], RowLayout::Pair4, "unclobbered B load keeps Pair4");
+    }
+
+    #[test]
+    fn pairing_supports_ldsm_x2_for_a_b_and_bt() {
+        let mut decoder = Decoder::new(75);
+        // Base sm_75 words: LDSM.16.M88.4 R8,[R0] and HMMA.1688.F32 R16,R8,R12,RZ.
+        let base_ldsm: u128 = 0x000fc20000000200_000000000008783b;
+        let base_hmma: u128 = 0x000fc200000010ff_0000000c0810723c;
+        let make_ldsm = |rd: u128, ra: u128, num: u128, mode: u128| {
+            (base_ldsm & !(0xff << 16) & !(0xff << 24) & !(3 << 72) & !(1 << 78))
+                | (rd << 16)
+                | (ra << 24)
+                | (num << 72)
+                | (mode << 78)
+        };
+        let make_hmma = |rd: u128, ra: u128, rb: u128| {
+            (base_hmma & !(0xff << 16) & !(0xff << 24) & !(0xff << 32)) | (rd << 16) | (ra << 24) | (rb << 32)
+        };
+        for transposed_b in [false, true] {
+            let ld_a = make_ldsm(6, 0, 1, 0); // LDSM.x2 into R6 (2-aligned, NOT 4-aligned)
+            let ld_b = make_ldsm(10, 1, 1, u128::from(transposed_b)); // LDSM.x2[.T] into R10
+            let hmma0 = make_hmma(16, 6, 10);
+            let hmma1 = make_hmma(20, 6, 11);
+            let exit: u128 = 0x000fc20003800000_000000000000794d;
+            let src: Vec<Decoded> = [ld_a, ld_b, hmma0, hmma1, exit]
+                .into_iter()
+                .map(|w| decoder.decode(w).unwrap())
+                .collect();
+            let p = plan(&src, &[], &Some(HashSet::new())).expect("LDSM.x2 pair should plan");
+            assert_eq!(p.sites.len(), 2);
+            assert_eq!(p.loads[&0].count, 2);
+            assert_eq!(p.loads[&1].count, 2);
+            assert_eq!(p.layouts[&6], RowLayout::Half2);
+            assert_eq!(p.layouts[&10], RowLayout::Half2);
+            assert_eq!(p.rows()[&6], 2);
+            assert_eq!(p.rows()[&10], 2);
+            let kept = p.kept();
+            assert!(kept.contains("kA") && !kept.contains("kA2"));
+            if transposed_b {
+                assert!(kept.contains("kBT") && kept.contains("cB"));
+            } else {
+                assert!(kept.contains("kB") && !kept.contains("kB2"));
+            }
+        }
     }
 }

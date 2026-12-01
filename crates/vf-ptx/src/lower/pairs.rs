@@ -32,21 +32,61 @@ use std::collections::{HashMap, HashSet};
 
 use crate::scan::{self, Item, Kind};
 
+use super::Options;
 use super::parse::{Tensor, parse};
 use super::plan::Plan;
-use super::types::{first_operand, integer};
+use super::types::{ByteElement, Element, first_operand, integer};
+
+/// What element type and lowering semantics a paired product uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PairKind {
+    Fp16,
+    Int8 {
+        a: ByteElement,
+        b: ByteElement,
+        satfinite: bool,
+    },
+    Fp8 {
+        a: ByteElement,
+        b: ByteElement,
+    },
+    Bf16Tc,
+}
 
 /// The two products of a pair, computed at the second one.
 #[derive(Debug)]
 pub(super) struct Pair<'a> {
+    pub(super) kind: PairKind,
     /// The four accumulator registers of the first product (x) and of the second (y).
     pub(super) x: Vec<&'a str>,
     pub(super) y: Vec<&'a str>,
-    /// Their A registers, two for each `m16n8k8`.
+    /// Initial C operand for the first Volta `m8n8k4` of x and y: `x[i]` / `y[i]` when in-place,
+    /// or `"0f00000000"` when that C slot is known-zero.
+    pub(super) cx: Vec<&'a str>,
+    pub(super) cy: Vec<&'a str>,
+    /// Their A registers, two for each k-block (canonical `ldmatrix` destination names when
+    /// `a_from_ld[f]` is true, else source register names).
     pub(super) a: Vec<&'a str>,
-    /// Their B registers, one for each `m16n8k8`.
+    /// Their B registers, one for each k-block (canonical `ldmatrix` destination names when
+    /// `b_from_ld[f]` is true, else source register names).
     pub(super) bx: Vec<&'a str>,
     pub(super) by: Vec<&'a str>,
+    /// Whether each k-block's A pair is loaded directly from plain `ldmatrix` (`QRows`) rather
+    /// than gathered from Turing registers (`RegQRows`).
+    pub(super) a_from_ld: Vec<bool>,
+    /// Whether each k-block's B pair is loaded directly from `ldmatrix` (`QCols` / `QTransCols`)
+    /// rather than gathered from Turing registers (`RegQCols`).
+    pub(super) b_from_ld: Vec<bool>,
+    /// Whether each `m16n8k8` half's B registers come from `ldmatrix.trans` (`row.row`).
+    pub(super) transposed: Vec<bool>,
+}
+
+/// An elementwise 32-bit FP32 ALU update executed directly in Q layout on a paired accumulator.
+#[derive(Debug, Clone)]
+pub(super) struct QAlu<'a> {
+    pub(super) dst: &'a str,
+    /// Source operands, paired with whether each must be permuted into Q layout via `QForward`.
+    pub(super) sources: Vec<(&'a str, bool)>,
 }
 
 /// What the plan of a function body says of pairs. Item indices, as `Body::current_index`.
@@ -59,18 +99,30 @@ pub(super) struct Pairs<'a> {
     /// A operands (the two registers of an `m16n8k8`) that their `ldmatrix` loads as the rows of
     /// pairs (`Form::QRows`), in the order of the text.
     pub(super) rows: Vec<(&'a str, &'a str)>,
-    /// B operands (x's register, y's register) that their `ldmatrix` loads as the columns of pairs
-    /// (`Form::QCols`): x's where `h` is clear, y's where it is set.
+    /// B operands (x's register, y's register) that their plain `ldmatrix` loads as the columns of
+    /// pairs (`Form::QCols`): x's where `h` is clear, y's where it is set.
     pub(super) cols: Vec<(&'a str, &'a str)>,
+    /// B operands (x's register, y's register) that their `ldmatrix.trans` loads for `row.row`
+    /// pairs (`Form::QTransCols`): x's where `h` is clear, y's where it is set.
+    pub(super) trans_cols: Vec<(&'a str, &'a str)>,
     /// Registers of pairs that a statement reads: put in Turing's layout before it.
     pub(super) before: HashMap<usize, Vec<&'a str>>,
     /// Those of them that may be read again: put back after it.
     pub(super) after: HashMap<usize, Vec<&'a str>>,
+    /// Elementwise FP32 ALU updates on paired accumulators executed directly in Q layout.
+    pub(super) q_alu: HashMap<usize, QAlu<'a>>,
+    /// Operands of register-sourced pairs that must still be loaded in Turing layout if produced
+    /// by `ldmatrix`.
+    pub(super) plain_operands: HashSet<&'a str>,
+    /// Reuse counts of each A pair `(a0, a1)` across standing pairs (for byte-to-FP16 caching).
+    pub(super) q_rows_uses: HashMap<(&'a str, &'a str), usize>,
+    /// Reuse counts of each B pair `(bx, by)` across standing pairs (for byte-to-FP16 caching).
+    pub(super) q_cols_uses: HashMap<(&'a str, &'a str), usize>,
 }
 
 /// How control leaves an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Flow {
+pub(super) enum Flow {
     /// To the next instruction.
     Next,
     /// To the next instruction, after a function that may do anything with the lanes.
@@ -85,12 +137,12 @@ enum Flow {
     MayLeave,
 }
 
-struct Instruction<'a> {
-    item: usize,
-    guarded: bool,
-    opcode: &'a str,
-    operands: &'a str,
-    flow: Flow,
+pub(super) struct Instruction<'a> {
+    pub(super) item: usize,
+    pub(super) guarded: bool,
+    pub(super) opcode: &'a str,
+    pub(super) operands: &'a str,
+    pub(super) flow: Flow,
     target: Option<&'a str>,
     /// A `{` or `}` stands between this instruction and the one before.
     scope: bool,
@@ -101,16 +153,16 @@ const ENTRY: usize = usize::MAX;
 
 /// The instructions of the body and its control-flow graph: `None` when it cannot be known (an
 /// indirect branch, a label defined twice or named and not defined).
-struct Graph<'a> {
-    instructions: Vec<Instruction<'a>>,
+pub(super) struct Graph<'a> {
+    pub(super) instructions: Vec<Instruction<'a>>,
     /// Successors of each instruction; `n` (the number of instructions) is the end of the function.
-    successors: Vec<Vec<usize>>,
+    pub(super) successors: Vec<Vec<usize>>,
     /// Predecessors of each instruction, `ENTRY` for the first.
     predecessors: Vec<Vec<usize>>,
 }
 
 impl<'a> Graph<'a> {
-    fn new(text: &'a str, items: &[Item]) -> Option<Graph<'a>> {
+    pub(super) fn new(text: &'a str, items: &[Item]) -> Option<Graph<'a>> {
         let mut instructions: Vec<Instruction> = Vec::new();
         let mut labels: HashMap<&str, usize> = HashMap::new();
         let mut pending: Vec<&str> = Vec::new();
@@ -312,8 +364,9 @@ fn aligned_post_dominators(graph: &Graph) -> Vec<Option<usize>> {
 ///   end passes I) and the other way can reach the end without I. The manual asks that the lanes
 ///   evaluate the condition of such a branch alike, and all 32 are there.
 ///
-/// The entry of the function is not taken to be whole (a function may be called by some lanes).
-fn whole_places(graph: &Graph) -> Vec<bool> {
+/// The entry of the function is not taken to be whole (a function may be called by some lanes),
+/// unless `whole_entry` is true (a `.entry` kernel with `.reqntid` a positive multiple of 32).
+fn whole_places(graph: &Graph, whole_entry: bool) -> Vec<bool> {
     let n = graph.instructions.len();
     let lead = aligned_post_dominators(graph);
     // For an aligned instruction I: the instructions from which the end is reached without I.
@@ -344,6 +397,9 @@ fn whole_places(graph: &Graph) -> Vec<bool> {
     };
     let mut uniform: Vec<Option<bool>> = vec![None; n];
     let mut whole: Vec<bool> = graph.instructions.iter().map(aligned).collect();
+    if whole_entry && n > 0 {
+        whole[0] = true;
+    }
     let mut changed = true;
     while changed {
         changed = false;
@@ -386,32 +442,174 @@ fn whole_places(graph: &Graph) -> Vec<bool> {
     whole
 }
 
-/// A product that may be paired: FP16 with f32 accumulators, in place, not under a predicate,
-/// computed by itself today in the halves of k, not a product of a chain.
+/// A product that may be paired: FP16, INT8 (`int8_tc`), FP8 (`aligned_rows`), or BF16
+/// (`bf16_ptx_tc`), in place or zero-initialized, not under a predicate.
 struct Candidate<'a> {
+    kind: PairKind,
     d: Vec<&'a str>,
+    /// Initial C value for each of the four accumulator slots (`d[i]` or `"0f00000000"`).
+    c_init: Vec<&'a str>,
+    /// Whether slot `i` reads `d[i]` (true for in-place, false for known-zero).
+    reads_d: [bool; 4],
+    /// Canonical `ldmatrix` destination names where `a_from_ld[f]`, else raw register names.
     a: Vec<&'a str>,
+    /// Raw A operand names as written in the instruction (for write-hazard checks).
+    raw_a: Vec<&'a str>,
+    /// Canonical `ldmatrix` destination names where `b_from_ld[f]`, else raw register names.
     b: Vec<&'a str>,
+    /// Raw B operand names as written in the instruction.
+    raw_b: Vec<&'a str>,
+    a_from_ld: Vec<bool>,
+    b_from_ld: Vec<bool>,
+    /// Whether each `m16n8k8` half's B comes from `ldmatrix.trans`.
+    transposed: Vec<bool>,
 }
 
-fn candidate<'a>(instruction: &Instruction<'a>, plan: &Plan<'a>) -> Option<Candidate<'a>> {
-    if instruction.guarded || !instruction.opcode.starts_with("mma.") || plan.chain_products.contains(&instruction.item)
-    {
+fn candidate<'a>(
+    instruction: &Instruction<'a>,
+    plan: &Plan<'a>,
+    local_zeros: &HashSet<&'a str>,
+    options: Options,
+) -> Option<Candidate<'a>> {
+    if instruction.guarded || !instruction.opcode.starts_with("mma.") {
         return None;
     }
-    let Ok(Tensor::Product {
-        half: false,
-        d,
-        a,
-        b,
-        c,
-    }) = parse(instruction.opcode, instruction.operands, &plan.constants16)
-    else {
-        return None;
+    let parsed = parse(instruction.opcode, instruction.operands, &plan.constants16).ok()?;
+    let (kind, d, raw_a, raw_b, c, require_ld, allow_trans_b) = match parsed {
+        Tensor::Product {
+            half: false,
+            d,
+            a,
+            b,
+            c,
+        } if options.aligned_rows => (PairKind::Fp16, d, a, b, c, true, options.pair_trans_b),
+        Tensor::AmpereBytes {
+            types,
+            satfinite,
+            d,
+            a,
+            b,
+            c,
+        } if options.int8_tc => {
+            let (a_elem, b_elem) = ByteElement::from_dp4a_types(&types);
+            (
+                PairKind::Int8 {
+                    a: a_elem,
+                    b: b_elem,
+                    satfinite,
+                },
+                d,
+                a,
+                b,
+                c,
+                false,
+                false,
+            )
+        }
+        Tensor::Fp8Product {
+            half: false,
+            a_type,
+            b_type,
+            d,
+            a,
+            b,
+            c,
+        } if options.aligned_rows => (
+            PairKind::Fp8 {
+                a: ByteElement::from_fp8(a_type),
+                b: ByteElement::from_fp8(b_type),
+            },
+            d,
+            a,
+            b,
+            c,
+            false,
+            false,
+        ),
+        Tensor::Sums {
+            element: Element::Bf16,
+            d,
+            a,
+            b,
+            c,
+        } if options.bf16_ptx_tc => (PairKind::Bf16Tc, d, a, b, c, false, false),
+        _ => return None,
     };
+    if d.len() != 4 || c.len() != 4 || raw_a.len() != 2 * raw_b.len() || d.contains(&"_") {
+        return None;
+    }
     let distinct = d.iter().collect::<HashSet<_>>().len() == d.len();
-    let halves = a.len() == 2 * b.len() && a.chunks(2).zip(&b).all(|(a, b)| plan.in_halves(a, b));
-    (d == c && distinct && halves).then_some(Candidate { d, a, b })
+    if !distinct || d.iter().any(|r| raw_a.contains(r) || raw_b.contains(r)) {
+        return None;
+    }
+    let mut a_from_ld = Vec::with_capacity(raw_b.len());
+    let mut b_from_ld = Vec::with_capacity(raw_b.len());
+    let mut transposed = Vec::with_capacity(raw_b.len());
+    for (a_pair, &b_reg) in raw_a.chunks(2).zip(&raw_b) {
+        let a_ok = options.aligned_rows
+            && match (plan.origins.get(a_pair[0]), plan.origins.get(a_pair[1])) {
+                (Some(first), Some(second)) => first.statement == second.statement && !first.transposed,
+                _ => false,
+            };
+        let (b_ok, b_trans) = if options.aligned_rows {
+            match plan.origins.get(b_reg) {
+                Some(origin) if !origin.transposed => (true, false),
+                Some(origin) if origin.transposed && allow_trans_b => (true, true),
+                _ => (false, false),
+            }
+        } else {
+            (false, false)
+        };
+        if require_ld && !(a_ok && b_ok) {
+            return None;
+        }
+        a_from_ld.push(a_ok);
+        b_from_ld.push(b_ok);
+        transposed.push(b_trans);
+    }
+    let mut c_init = Vec::with_capacity(4);
+    let mut reads_d = [false; 4];
+    for (i, (&di, &ci)) in d.iter().zip(&c).enumerate() {
+        if di == ci {
+            c_init.push(di);
+            reads_d[i] = true;
+        } else if super::plan::is_zero_literal(ci) || plan.zeros.contains(ci) || local_zeros.contains(ci) {
+            c_init.push("0f00000000");
+        } else {
+            return None;
+        }
+    }
+    let mut a = Vec::with_capacity(raw_a.len());
+    for (f, a_pair) in raw_a.chunks(2).enumerate() {
+        if a_from_ld[f] {
+            a.push(plan.origin_reg_src(a_pair[0]));
+            a.push(plan.origin_reg_src(a_pair[1]));
+        } else {
+            a.push(a_pair[0]);
+            a.push(a_pair[1]);
+        }
+    }
+    let b: Vec<&'a str> = raw_b
+        .iter()
+        .enumerate()
+        .map(|(f, &reg)| if b_from_ld[f] { plan.origin_reg_src(reg) } else { reg })
+        .collect();
+    if d.iter().any(|r| a.contains(r) || b.contains(r)) {
+        return None;
+    }
+    Some(Candidate {
+        kind,
+        d,
+        c_init,
+        reads_d,
+        a,
+        raw_a,
+        b,
+        raw_b,
+        a_from_ld,
+        b_from_ld,
+        transposed,
+    })
 }
 
 /// A literal that a `mov` can write: the same value in every lane.
@@ -426,12 +624,13 @@ pub(super) fn literal(operand: &str) -> bool {
 }
 
 /// The register an unguarded `mov` of 32 bits writes into S, when what it copies keeps the state of
-/// S: a literal, a register of S, or a register that holds one literal in every lane (`uniform`).
-/// Also the register of S it copies, if any.
+/// S: a literal, a register of S, or a register that holds one literal in every lane (`uniform` or
+/// `local_uniform`). Also the register of S it copies, if any.
 fn copy_into<'a>(
     instruction: &Instruction<'a>,
     registers: &HashSet<&'a str>,
     uniform: &HashSet<&str>,
+    local_uniform: &HashSet<&str>,
 ) -> Option<(&'a str, Option<&'a str>)> {
     if instruction.guarded || !matches!(instruction.opcode, "mov.b32" | "mov.u32" | "mov.s32" | "mov.f32") {
         return None;
@@ -441,21 +640,139 @@ fn copy_into<'a>(
     };
     let destination = scan::register(destination).filter(|name| registers.contains(name))?;
     match scan::register(source) {
+        Some(source) if uniform.contains(source) || local_uniform.contains(source) => Some((destination, None)),
         Some(source) if registers.contains(source) => Some((destination, Some(source))),
-        Some(source) if uniform.contains(source) => Some((destination, None)),
         Some(_) => None,
         None => literal(source).then_some((destination, None)),
     }
 }
 
+/// Update `local_uniform` (registers known to hold the same 32-bit literal in every lane within
+/// the current straight-line basic block) after executing `instruction`.
+fn update_local_uniform<'a>(
+    local_uniform: &mut HashSet<&'a str>,
+    instruction: &Instruction<'a>,
+    uniform: &HashSet<&str>,
+) {
+    if instruction.flow == Flow::Call {
+        local_uniform.clear();
+        return;
+    }
+    let set_dst = if !instruction.guarded
+        && matches!(instruction.opcode, "mov.b32" | "mov.u32" | "mov.s32" | "mov.f32")
+        && let [dst, src] = scan::split_operands(instruction.operands).as_slice()
+        && let Some(dst) = scan::register(dst)
+        && (literal(src)
+            || scan::register(src).is_some_and(|r| uniform.contains(r) || local_uniform.contains(r)))
+    {
+        Some(dst)
+    } else {
+        None
+    };
+    for name in scan::names(first_operand(instruction.operands)) {
+        local_uniform.remove(name);
+    }
+    if let Some(dst) = set_dst {
+        local_uniform.insert(dst);
+    }
+}
+
+/// Source operand count for pure lane-independent 32-bit FP32 ALU instructions that can execute
+/// directly in Q layout on paired accumulators (e.g. FlashAttention `O *= alpha`).
+fn q_alu_arity(opcode: &str) -> Option<usize> {
+    match opcode {
+        "mul.f32"
+        | "mul.rn.f32"
+        | "mul.rz.f32"
+        | "mul.rm.f32"
+        | "mul.rp.f32"
+        | "mul.ftz.f32"
+        | "mul.rn.ftz.f32"
+        | "mul.rz.ftz.f32"
+        | "mul.rm.ftz.f32"
+        | "mul.rp.ftz.f32"
+        | "add.f32"
+        | "add.rn.f32"
+        | "add.rz.f32"
+        | "add.rm.f32"
+        | "add.rp.f32"
+        | "add.ftz.f32"
+        | "add.rn.ftz.f32"
+        | "add.rz.ftz.f32"
+        | "add.rm.ftz.f32"
+        | "add.rp.ftz.f32"
+        | "sub.f32"
+        | "sub.rn.f32"
+        | "sub.rz.f32"
+        | "sub.rm.f32"
+        | "sub.rp.f32"
+        | "sub.ftz.f32"
+        | "sub.rn.ftz.f32"
+        | "sub.rz.ftz.f32"
+        | "sub.rm.ftz.f32"
+        | "sub.rp.ftz.f32" => Some(2),
+        "fma.rn.f32"
+        | "fma.rz.f32"
+        | "fma.rm.f32"
+        | "fma.rp.f32"
+        | "fma.rn.ftz.f32"
+        | "fma.rz.ftz.f32"
+        | "fma.rm.ftz.f32"
+        | "fma.rp.ftz.f32" => Some(3),
+        _ => None,
+    }
+}
+
+fn q_alu_op<'a>(
+    instruction: &Instruction<'a>,
+    is_whole: bool,
+    registers: &HashSet<&'a str>,
+    uniform: &HashSet<&str>,
+    local_uniform: &HashSet<&str>,
+    clean: &dyn Fn(&str) -> bool,
+) -> Option<QAlu<'a>> {
+    if !is_whole || instruction.guarded || instruction.flow != Flow::Next {
+        return None;
+    }
+    let arity = q_alu_arity(instruction.opcode)?;
+    let ops = scan::split_operands(instruction.operands);
+    if ops.len() != 1 + arity {
+        return None;
+    }
+    let dst = scan::register(ops[0]).filter(|name| registers.contains(name))?;
+    let mut sources = Vec::with_capacity(arity);
+    for &op in &ops[1..] {
+        if let Some(reg) = scan::register(op) {
+            if registers.contains(reg) || uniform.contains(reg) || local_uniform.contains(reg) {
+                sources.push((reg, false));
+            } else if clean(reg) {
+                sources.push((reg, true));
+            } else {
+                return None;
+            }
+        } else if literal(op) {
+            sources.push((op, false));
+        } else {
+            return None;
+        }
+    }
+    Some(QAlu { dst, sources })
+}
+
 /// The registers of S that the instruction reads, when it does not write any: what follows its
 /// first operand (the first operand of an instruction that writes no register, such as the address
-/// of a store, counts as written: such an instruction drops the pairs).
-fn read<'a>(instruction: &Instruction<'a>, registers: &HashSet<&'a str>) -> Vec<&'a str> {
+/// of a store, counts as written: such an instruction drops the pairs). Registers currently known
+/// to hold a lane-uniform literal (`local_uniform`) have the same value in both layouts and need
+/// no conversion.
+fn read<'a>(
+    instruction: &Instruction<'a>,
+    registers: &HashSet<&'a str>,
+    local_uniform: &HashSet<&str>,
+) -> Vec<&'a str> {
     let first = first_operand(instruction.operands);
     let mut found: Vec<&str> = Vec::new();
     for name in scan::names(&instruction.operands[first.len()..]) {
-        if registers.contains(name) && !found.contains(&name) {
+        if registers.contains(name) && !local_uniform.contains(name) && !found.contains(&name) {
             found.push(name);
         }
     }
@@ -471,18 +788,44 @@ pub(super) fn plan<'a>(
     plan: &Plan<'a>,
     clean: &dyn Fn(&str) -> bool,
     uniform: &HashSet<&str>,
+    options: Options,
+    whole_entry: bool,
 ) -> Pairs<'a> {
+    let allow_trans_b = options.pair_trans_b;
     let Some(graph) = Graph::new(text, items) else {
         return Pairs::default();
     };
     let n = graph.instructions.len();
-    let candidates: Vec<Option<Candidate>> = graph.instructions.iter().map(|i| candidate(i, plan)).collect();
+    let mut local_zeros: HashSet<&'a str> = HashSet::new();
+    let mut candidates: Vec<Option<Candidate>> = Vec::with_capacity(n);
+    for (k, instruction) in graph.instructions.iter().enumerate() {
+        if k == 0 || graph.predecessors[k] != [k - 1] || instruction.scope {
+            local_zeros.clear();
+        }
+        candidates.push(candidate(instruction, plan, &local_zeros, options));
+        let zero_mov = if !instruction.guarded
+            && matches!(instruction.opcode, "mov.b32" | "mov.u32" | "mov.s32" | "mov.f32")
+            && let [dst, val] = scan::split_operands(instruction.operands).as_slice()
+            && let Some(dst) = scan::register(dst)
+            && (super::plan::is_zero_literal(val) || plan.zeros.contains(val) || local_zeros.contains(val))
+        {
+            Some(dst)
+        } else {
+            None
+        };
+        for name in scan::names(first_operand(instruction.operands)) {
+            local_zeros.remove(name);
+        }
+        if let Some(dst) = zero_mov {
+            local_zeros.insert(dst);
+        }
+    }
     if candidates.iter().flatten().count() < 2 {
         return Pairs::default();
     }
     // Two products with the same A, the first computed at the second: straight-line code between
     // them (entered from nowhere else, no bound of a block), nothing between that names the first's
-    // accumulator or loads its operands again.
+    // accumulator or writes/loads its operands again.
     let mut partner: Vec<Option<usize>> = vec![None; n];
     let mut found: Vec<(usize, usize)> = Vec::new();
     for k in 0..n {
@@ -502,9 +845,19 @@ pub(super) fn plan<'a>(
             }
             if let Some(y) = &candidates[j]
                 && partner[j].is_none()
+                && y.kind == x.kind
                 && y.a == x.a
+                && y.a_from_ld == x.a_from_ld
                 && y.b.len() == x.b.len()
-                && y.d.iter().all(|register| !x.d.contains(register))
+                && y.transposed == x.transposed
+                && y.d.iter().all(|register| {
+                    !x.d.contains(register)
+                        && !x.raw_a.contains(register)
+                        && !x.raw_b.contains(register)
+                        && !x.a.contains(register)
+                        && !x.b.contains(register)
+                })
+                && x.d.iter().all(|register| !y.raw_b.contains(register) && !y.b.contains(register))
             {
                 partner[k] = Some(j);
                 partner[j] = Some(k);
@@ -515,6 +868,9 @@ pub(super) fn plan<'a>(
             if between.flow != Flow::Next
                 || scan::names(between.operands).any(|name| x.d.contains(&name))
                 || loads.contains(&between.item)
+                || scan::names(first_operand(between.operands)).any(|name| {
+                    x.raw_a.contains(&name) || x.raw_b.contains(&name) || x.a.contains(&name) || x.b.contains(&name)
+                })
             {
                 break;
             }
@@ -525,33 +881,49 @@ pub(super) fn plan<'a>(
     }
     // The registers of the pairs that stand (S), until every writer and every reader is shown to
     // keep their state; a pair that one does not is dropped, and S is looked at again.
-    let whole = whole_places(&graph);
+    let whole = whole_places(&graph, whole_entry);
     let destinations = |&(k, j): &(usize, usize)| {
         let (x, y) = (candidates[k].as_ref(), candidates[j].as_ref());
         x.into_iter().chain(y).flat_map(|c| c.d.iter().copied())
     };
     let mut standing = vec![true; found.len()];
-    let (registers, paired) = loop {
+    let (registers, int8_registers, paired) = loop {
         let mut registers: HashSet<&str> = HashSet::new();
+        let mut int8_registers: HashSet<&str> = HashSet::new();
         let mut paired: HashSet<usize> = HashSet::new();
         for (pair, ends) in found.iter().enumerate() {
             if standing[pair] {
                 registers.extend(destinations(ends));
+                if candidates[ends.0]
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.kind, PairKind::Int8 { .. }))
+                {
+                    int8_registers.extend(destinations(ends));
+                }
                 paired.extend([ends.0, ends.1]);
             }
         }
         let mut bad: HashSet<&str> = registers.iter().copied().filter(|name| !clean(name)).collect();
+        let mut local_uniform: HashSet<&'a str> = HashSet::new();
         for (k, instruction) in graph.instructions.iter().enumerate() {
-            if paired.contains(&k) || copy_into(instruction, &registers, uniform).is_some() {
-                continue;
+            if k == 0 || graph.predecessors[k] != [k - 1] || instruction.scope {
+                local_uniform.clear();
             }
-            // Written by something else.
-            bad.extend(scan::names(first_operand(instruction.operands)).filter(|name| registers.contains(name)));
-            // Read where the 32 lanes may not be together, or by an instruction after which they
-            // may not all be at the next one.
-            if !whole[k] || instruction.flow != Flow::Next {
-                bad.extend(read(instruction, &registers));
+            if !paired.contains(&k)
+                && copy_into(instruction, &registers, uniform, &local_uniform).is_none()
+                && !(allow_trans_b
+                    && q_alu_op(instruction, whole[k], &registers, uniform, &local_uniform, clean)
+                        .is_some_and(|alu| !int8_registers.contains(alu.dst)))
+            {
+                // Written by something else.
+                bad.extend(scan::names(first_operand(instruction.operands)).filter(|name| registers.contains(name)));
+                // Read where the 32 lanes may not be together, or by an instruction after which they
+                // may not all be at the next one.
+                if !whole[k] || instruction.flow != Flow::Next {
+                    bad.extend(read(instruction, &registers, &local_uniform));
+                }
             }
+            update_local_uniform(&mut local_uniform, instruction, uniform);
         }
         let mut dropped = false;
         for (pair, ends) in found.iter().enumerate() {
@@ -561,7 +933,7 @@ pub(super) fn plan<'a>(
             }
         }
         if !dropped {
-            break (registers, paired);
+            break (registers, int8_registers, paired);
         }
     };
     if registers.is_empty() {
@@ -583,18 +955,38 @@ pub(super) fn plan<'a>(
     };
     let mut uses: Vec<Vec<u64>> = Vec::with_capacity(n);
     let mut defines: Vec<Vec<u64>> = Vec::with_capacity(n);
+    let mut local_uniform: HashSet<&'a str> = HashSet::new();
     for (k, instruction) in graph.instructions.iter().enumerate() {
+        if k == 0 || graph.predecessors[k] != [k - 1] || instruction.scope {
+            local_uniform.clear();
+        }
         if paired.contains(&k) {
-            let own = || candidates[k].iter().flat_map(|c| c.d.iter().copied());
-            uses.push(set(&mut own()));
-            defines.push(set(&mut own()));
-        } else if let Some((destination, source)) = copy_into(instruction, &registers, uniform) {
+            let mut used = candidates[k].iter().flat_map(|c| {
+                c.d.iter()
+                    .zip(c.reads_d)
+                    .filter_map(|(&name, reads)| reads.then_some(name))
+            });
+            let mut defined = candidates[k].iter().flat_map(|c| c.d.iter().copied());
+            uses.push(set(&mut used));
+            defines.push(set(&mut defined));
+        } else if let Some((destination, source)) = copy_into(instruction, &registers, uniform, &local_uniform) {
             uses.push(set(&mut source.into_iter()));
             defines.push(set(&mut std::iter::once(destination)));
+        } else if allow_trans_b
+            && let Some(alu) = q_alu_op(instruction, whole[k], &registers, uniform, &local_uniform, clean)
+            && !int8_registers.contains(alu.dst)
+        {
+            let mut used = alu
+                .sources
+                .iter()
+                .filter_map(|&(src, perm)| (!perm && registers.contains(src)).then_some(src));
+            uses.push(set(&mut used));
+            defines.push(set(&mut std::iter::once(alu.dst)));
         } else {
-            uses.push(set(&mut read(instruction, &registers).into_iter()));
+            uses.push(set(&mut read(instruction, &registers, &local_uniform).into_iter()));
             defines.push(vec![0; words]);
         }
+        update_local_uniform(&mut local_uniform, instruction, uniform);
     }
     let mut live_in: Vec<Vec<u64>> = vec![vec![0; words]; n + 1];
     let mut changed = true;
@@ -617,25 +1009,35 @@ pub(super) fn plan<'a>(
         }
     }
     let mut pairs = Pairs::default();
+    let mut local_uniform: HashSet<&'a str> = HashSet::new();
     for (k, instruction) in graph.instructions.iter().enumerate() {
-        if paired.contains(&k) || copy_into(instruction, &registers, uniform).is_some() {
-            continue;
+        if k == 0 || graph.predecessors[k] != [k - 1] || instruction.scope {
+            local_uniform.clear();
         }
-        let reads = read(instruction, &registers);
-        if reads.is_empty() {
-            continue;
+        if paired.contains(&k) || copy_into(instruction, &registers, uniform, &local_uniform).is_some() {
+            // stays in Q layout untouched
+        } else if allow_trans_b
+            && let Some(alu) = q_alu_op(instruction, whole[k], &registers, uniform, &local_uniform, clean)
+            && !int8_registers.contains(alu.dst)
+        {
+            pairs.q_alu.insert(instruction.item, alu);
+        } else {
+            let reads = read(instruction, &registers, &local_uniform);
+            if !reads.is_empty() {
+                // (A reader is an instruction after which control goes to the next one: see above.)
+                let later = &live_in[k + 1];
+                let again: Vec<&str> = reads
+                    .iter()
+                    .copied()
+                    .filter(|name| later[number[name] / 64] & (1 << (number[name] % 64)) != 0)
+                    .collect();
+                pairs.before.insert(instruction.item, reads);
+                if !again.is_empty() {
+                    pairs.after.insert(instruction.item, again);
+                }
+            }
         }
-        // (A reader is an instruction after which control goes to the next one: see above.)
-        let later = &live_in[k + 1];
-        let again: Vec<&str> = reads
-            .iter()
-            .copied()
-            .filter(|name| later[number[name] / 64] & (1 << (number[name] % 64)) != 0)
-            .collect();
-        pairs.before.insert(instruction.item, reads);
-        if !again.is_empty() {
-            pairs.after.insert(instruction.item, again);
-        }
+        update_local_uniform(&mut local_uniform, instruction, uniform);
     }
     for (pair, &(k, j)) in found.iter().enumerate() {
         let (Some(x), Some(y)) = (&candidates[k], &candidates[j]) else {
@@ -644,25 +1046,61 @@ pub(super) fn plan<'a>(
         if !standing[pair] {
             continue;
         }
+        let mut bx = Vec::with_capacity(x.b.len());
+        let mut by = Vec::with_capacity(y.b.len());
+        let mut b_from_ld = Vec::with_capacity(x.b.len());
         for (f, a) in x.a.chunks(2).enumerate() {
             let row = (a[0], a[1]);
-            if !pairs.rows.contains(&row) {
-                pairs.rows.push(row);
+            *pairs.q_rows_uses.entry(row).or_insert(0) += 1;
+            if x.a_from_ld[f] {
+                if !pairs.rows.contains(&row) {
+                    pairs.rows.push(row);
+                }
+            } else {
+                pairs.plain_operands.insert(a[0]);
+                pairs.plain_operands.insert(a[1]);
             }
-            let col = (x.b[f], y.b[f]);
-            if !pairs.cols.contains(&col) {
-                pairs.cols.push(col);
+            let both_b_ld = x.b_from_ld[f] && y.b_from_ld[f];
+            b_from_ld.push(both_b_ld);
+            let (bxf, byf) = if both_b_ld {
+                (x.b[f], y.b[f])
+            } else {
+                pairs.plain_operands.insert(x.b[f]);
+                pairs.plain_operands.insert(y.b[f]);
+                pairs.plain_operands.insert(x.raw_b[f]);
+                pairs.plain_operands.insert(y.raw_b[f]);
+                (x.raw_b[f], y.raw_b[f])
+            };
+            bx.push(bxf);
+            by.push(byf);
+            let col = (bxf, byf);
+            *pairs.q_cols_uses.entry(col).or_insert(0) += 1;
+            if both_b_ld {
+                let target = if x.transposed[f] {
+                    &mut pairs.trans_cols
+                } else {
+                    &mut pairs.cols
+                };
+                if !target.contains(&col) {
+                    target.push(col);
+                }
             }
         }
         pairs.first.insert(graph.instructions[k].item);
         pairs.second.insert(
             graph.instructions[j].item,
             Pair {
+                kind: x.kind,
                 x: x.d.clone(),
                 y: y.d.clone(),
+                cx: x.c_init.clone(),
+                cy: y.c_init.clone(),
                 a: x.a.clone(),
-                bx: x.b.clone(),
-                by: y.b.clone(),
+                bx,
+                by,
+                a_from_ld: x.a_from_ld.clone(),
+                b_from_ld,
+                transposed: x.transposed.clone(),
             },
         );
     }

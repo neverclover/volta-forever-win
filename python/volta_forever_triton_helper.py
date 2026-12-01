@@ -57,9 +57,13 @@ def layer_takes(cubin):
     env = {k: v for k, v in os.environ.items() if k not in ("VF_LOG", "VF_LOG_LEVEL", "LD_AUDIT", "LD_PRELOAD")}
     with tempfile.TemporaryDirectory(prefix="vf-triton-") as d:
         path = os.path.join(d, "kernel.cubin")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _client._O_CLOEXEC, 0o600)
-        with open(fd, "wb") as f:
-            f.write(cubin)
+        if sys.platform == "win32":
+            with open(path, "wb") as f:
+                f.write(cubin)
+        else:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _client._O_CLOEXEC, 0o600)
+            with open(fd, "wb") as f:
+                f.write(cubin)
         try:
             r = subprocess.run([tool, "adapt", path, os.path.join(d, "adapted")], env=env, capture_output=True,
                                timeout=300, check=False)
@@ -92,6 +96,20 @@ def _parse(text, context, suffix):
     return module
 
 
+def _max_stages():
+    """Maximum Triton pipeline stages to attempt for sm_80 on Volta (which has no hardware cp.async).
+    VF_TRITON_MAX_STAGES=0 disables the cap; default 3 allows 2-buffer double-buffering while avoiding
+    doomed 4-10 stage Ampere/Hopper configs that blow V100 SMEM/registers."""
+    raw = os.environ.get("VF_TRITON_MAX_STAGES", "").strip()
+    if not raw:
+        return 3
+    try:
+        v = int(raw)
+    except ValueError:
+        return 3
+    return v if v > 0 else None
+
+
 def compile80(backend, ttir, context, metadata, options):
     """The sm_80 kernel of a TTIR: (what each stage makes, None, False), or (None, why not,
     whether that may be otherwise another time). Done on a copy of the module, with a copy of the
@@ -99,12 +117,15 @@ def compile80(backend, ttir, context, metadata, options):
     stages it was compiled with."""
     import dataclasses
     why = None
-    for stages in range(max(1, options.num_stages), 0, -1):
+    asked = max(1, options.num_stages)
+    cap = _max_stages()
+    start = min(asked, cap) if cap is not None else asked
+    for stages in range(start, 0, -1):
         md = dict(metadata)
         opt = dataclasses.replace(options, arch="sm80", num_stages=stages)
         ttgir = backend.make_ttgir(_parse(ttir, context, "ttir"), md, opt, 80)
         ttgir_text = str(ttgir)
-        rule = slower(ttir, ttgir_text, max(1, options.num_stages))
+        rule = slower(ttir, ttgir_text, asked)
         if rule:
             return None, rule, False
         llir = backend.make_llir(ttgir, md, opt, 80)

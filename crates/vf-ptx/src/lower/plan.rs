@@ -7,16 +7,19 @@ use std::collections::{HashMap, HashSet};
 use crate::scan::{self, Kind};
 
 use super::parse::{Tensor, is_branch, is_tensor, parse};
-use super::types::{Declarations, all_ones, first_operand, integer};
+use super::types::{Declarations, Form, all_ones, first_operand, integer};
 use super::{Options, Unsupported, may_change_shared};
 
-/// What one `ldmatrix` loads into a register that nothing else writes.
+/// What one `ldmatrix` loads into a register that nothing else writes (or a single-def `mov` alias
+/// of such a register).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Origin {
+pub(super) struct Origin<'a> {
     /// Index of the instruction among the items of the body.
     pub(super) statement: usize,
     pub(super) matrix: u32,
     pub(super) transposed: bool,
+    /// Canonical destination register written by the `ldmatrix` instruction itself.
+    pub(super) register: &'a str,
 }
 
 /// What a first pass over the body decides: which operands of the products are loaded from shared
@@ -28,7 +31,10 @@ pub(super) struct Origin {
 /// execution of that `ldmatrix` loaded, and so does it read the registers loaded beside it.
 #[derive(Debug, Default)]
 pub(super) struct Plan<'a> {
-    pub(super) origins: HashMap<&'a str, Origin>,
+    pub(super) origins: HashMap<&'a str, Origin<'a>>,
+    /// Unshadowed 32-bit registers whose every write in the function is an unguarded `mov` of zero
+    /// (or of another register in this set).
+    pub(super) zeros: HashSet<&'a str>,
     /// A operands of FP16 products (register pairs) to load as rows.
     pub(super) rows: HashSet<(&'a str, &'a str)>,
     /// B operands of FP16 products to load as columns, from a plain `ldmatrix`.
@@ -37,6 +43,13 @@ pub(super) struct Plan<'a> {
     pub(super) columns: HashSet<&'a str>,
     /// A operands of integer products whose row every product loads from shared memory.
     pub(super) row: HashSet<&'a str>,
+    /// B operands of integer products whose two columns every product loads from shared memory.
+    pub(super) col_pair: HashSet<&'a str>,
+    /// Multi-def (e.g. loop-carried double-buffered) registers written only by plain `ldmatrix`
+    /// and proven shared-memory hazard-free across the CFG for `row` / `col_pair` direct loading:
+    /// maps register -> `(group_key, matrix_index)` so all registers of a matching `ldmatrix.x4`
+    /// share a single persistent `start` address slot.
+    pub(super) multi_ld: HashMap<&'a str, (&'a str, u32)>,
     /// Registers that some statement reads in Turing layout.
     pub(super) plain: HashSet<&'a str>,
     /// Registers that hold all ones wherever they are read: the only statement of the function that
@@ -74,6 +87,12 @@ pub(super) struct Plan<'a> {
     pub(super) chain_b: HashSet<&'a str>,
     /// Pairs of FP16 products computed together, and what their accumulators need (`pairs`).
     pub(super) pairs: super::pairs::Pairs<'a>,
+    /// Operands (`QRows`, `QCols`, `QTransCols`, `Rows`, `Cols`, `Columns`) whose `ldmatrix` loads
+    /// are deferred to their first consuming `mma` in the same shared-memory epoch to avoid
+    /// register spills when many `ldmatrix` instructions are hoisted ahead of their `mma`s.
+    pub(super) deferred: HashSet<(Form, Vec<&'a str>)>,
+    /// Canonical `ldmatrix` destination registers participating in at least one deferred operand.
+    pub(super) deferred_regs: HashSet<&'a str>,
     /// `ldmatrix` statement indices whose addresses are statically 16-byte aligned.
     pub(super) aligned_16: HashSet<usize>,
 }
@@ -97,20 +116,71 @@ fn branch_targets<'a>(text: &'a str, items: &[scan::Item]) -> HashSet<&'a str> {
     labels.into_iter().filter(|label| named.contains(label)).collect()
 }
 
+/// Whether `operand` is a positive-zero 32-bit integer or float literal (`0`, `0x0`, `0f00000000`, `0.0`).
+pub(super) fn is_zero_literal(operand: &str) -> bool {
+    super::types::is_zero(operand)
+        || (operand.starts_with(['0', '.']) && operand.parse::<f32>().is_ok_and(|value| value.to_bits() == 0))
+}
+
+/// Whether a single-def `mov` at `mov_idx` copying from an `ldmatrix` at `ld_idx` is guaranteed
+/// to hold the same execution's value as the `ldmatrix` destination at every use of `dst`.
+fn alias_safe(text: &str, items: &[scan::Item], ld_idx: usize, mov_idx: usize, dst: &str) -> bool {
+    if ld_idx >= mov_idx {
+        return false;
+    }
+    for item in &items[ld_idx + 1..mov_idx] {
+        match &item.kind {
+            Kind::Open | Kind::Close => return false,
+            Kind::Statement { opcode, operands, .. } => {
+                let first = text[opcode.clone()].split('.').next().unwrap_or("");
+                if matches!(first, "bra" | "brx" | "ret" | "exit" | "trap" | "call") {
+                    return false;
+                }
+                if scan::names(&text[operands.clone()]).any(|name| name == dst) {
+                    return false;
+                }
+            }
+            Kind::Label | Kind::Line => {}
+        }
+    }
+    true
+}
+
 impl<'a> Plan<'a> {
+    /// The canonical `ldmatrix` destination register for `name`, or `name` itself if not an alias.
+    pub(super) fn origin_reg<'b>(&'b self, name: &'b str) -> &'b str {
+        self.origins.get(name).map_or(name, |origin| origin.register)
+    }
+
+    /// Like `origin_reg`, keeping the source text lifetime `'a`.
+    pub(super) fn origin_reg_src(&self, name: &'a str) -> &'a str {
+        self.origins.get(name).map_or(name, |origin| origin.register)
+    }
+
     /// The FP16 `m16n8k8` product of A (two registers) and B is split in the halves of k: both
-    /// registers of A come from one plain `ldmatrix` and B from a plain `ldmatrix`.
-    pub(super) fn in_halves(&self, a: &[&str], b: &str) -> bool {
+    /// registers of A come from one plain `ldmatrix` and B from a plain `ldmatrix` (or also a
+    /// transposed `ldmatrix` when `allow_trans_b` is set).
+    pub(super) fn in_halves_with(&self, a: &[&str], b: &str, allow_trans_b: bool) -> bool {
         match (self.origins.get(a[0]), self.origins.get(a[1]), self.origins.get(b)) {
             (Some(first), Some(second), Some(b)) => {
-                first.statement == second.statement && !first.transposed && !b.transposed
+                first.statement == second.statement && !first.transposed && (!b.transposed || allow_trans_b)
             }
             _ => false,
         }
     }
 
+    /// The FP16 `m16n8k8` product of A (two registers) and B is split in the halves of k: both
+    /// registers of A come from one plain `ldmatrix` and B from a plain `ldmatrix`.
+    pub(super) fn in_halves(&self, a: &[&str], b: &str) -> bool {
+        self.in_halves_with(a, b, false)
+    }
+
     pub(super) fn loaded_transposed(&self, register: &str) -> bool {
         self.origins.get(register).is_some_and(|origin| origin.transposed)
+    }
+
+    pub(super) fn is_deferred(&self, form: Form, regs: &[&str]) -> bool {
+        !self.deferred.is_empty() && self.deferred.contains(&(form, regs.to_vec()))
     }
 
     pub(super) fn new(
@@ -118,6 +188,7 @@ impl<'a> Plan<'a> {
         items: &[scan::Item],
         options: Options,
         shared_aligned: &HashMap<String, u64>,
+        whole_entry: bool,
     ) -> Plan<'a> {
         const TRIGGERS: [&str; 7] = [
             "mma.",
@@ -148,7 +219,15 @@ impl<'a> Plan<'a> {
         let mut writes: HashMap<&str, u32> = HashMap::new();
         let mut declarations = Declarations::default();
         let mut nested: Vec<(String, bool)> = Vec::new();
-        let mut loads: Vec<(&str, Origin)> = Vec::new();
+        let mut loads: Vec<(&str, Origin<'a>)> = Vec::new();
+        let mut plain_ld_writes: HashMap<&str, u32> = HashMap::new();
+        // Per-register `(expected_full_dest_tuple, matrix_index)` across plain `ldmatrix` defs:
+        // `None` if two defs put the register at different matrix indices; empty `Vec` if matrix
+        // matches but dest tuples differ (falls back to per-register start slot).
+        let mut plain_ld_shape: HashMap<&str, Option<(Vec<&str>, u32)>> = HashMap::new();
+        let mut mov_copies: Vec<(usize, &str, &str)> = Vec::new();
+        let mut zero_lit_writes: HashMap<&str, u32> = HashMap::new();
+        let mut zero_reg_writes: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut set_to_ones: Vec<&str> = Vec::new();
         let mut constants16 = Vec::new();
         let mut constants32 = Vec::new();
@@ -210,6 +289,16 @@ impl<'a> Plan<'a> {
                                 if packed_fma && let Some(bits) = super::known_bits::word_literal(value) {
                                     constants32.push((name, bits));
                                 }
+                                if let Some(src) = scan::register(value)
+                                    && src != name
+                                {
+                                    mov_copies.push((index, name, src));
+                                }
+                            }
+                            if is_zero_literal(value) {
+                                *zero_lit_writes.entry(name).or_default() += 1;
+                            } else if let Some(src) = scan::register(value) {
+                                zero_reg_writes.entry(name).or_default().push(src);
                             }
                             if super::pairs::literal(value) {
                                 literals.push(name);
@@ -238,13 +327,30 @@ impl<'a> Plan<'a> {
                 continue;
             }
             if let Ok(Tensor::Load { transposed, r, .. }) = parse(opcode, operands, &plan.constants16) {
-                for (matrix, name) in r.into_iter().enumerate() {
+                for (matrix, &name) in r.iter().enumerate() {
+                    if !transposed {
+                        *plain_ld_writes.entry(name).or_insert(0) += 1;
+                        let m = matrix as u32;
+                        plain_ld_shape
+                            .entry(name)
+                            .and_modify(|slot| {
+                                if let Some((tuple, prev_m)) = slot {
+                                    if *prev_m != m {
+                                        *slot = None;
+                                    } else if *tuple != r {
+                                        tuple.clear();
+                                    }
+                                }
+                            })
+                            .or_insert_with(|| Some((r.clone(), m)));
+                    }
                     loads.push((
                         name,
                         Origin {
                             statement: index,
                             matrix: matrix as u32,
                             transposed,
+                            register: name,
                         },
                     ));
                 }
@@ -279,6 +385,64 @@ impl<'a> Plan<'a> {
                 plan.origins.insert(name, origin);
             }
         }
+        // Propagate `ldmatrix` origins through unguarded single-def 32-bit `mov` aliases
+        // (e.g. Triton `num_stages >= 2` register copies) when no control flow or use of the
+        // destination lies between the `ldmatrix` and the `mov`.
+        let alias_candidates: Vec<(usize, &str, &str)> = mov_copies
+            .into_iter()
+            .filter(|&(_, dst, _)| written_once(dst) && declarations.width(dst) == Some(32))
+            .collect();
+        loop {
+            let mut added = false;
+            for &(mov_idx, dst, src) in &alias_candidates {
+                if plan.origins.contains_key(dst) {
+                    continue;
+                }
+                if let Some(&origin) = plan.origins.get(src)
+                    && alias_safe(text, items, origin.statement, mov_idx, dst)
+                {
+                    plan.origins.insert(dst, origin);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        // Compute unshadowed 32-bit registers whose every write in the body is an unguarded `mov`
+        // of zero (directly or transitively).
+        let clean32 = |name: &str| declarations.width(name) == Some(32) && !shadowed(name);
+        let zero_candidates: Vec<&str> = zero_lit_writes
+            .keys()
+            .chain(zero_reg_writes.keys())
+            .copied()
+            .filter(|name| clean32(name))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        loop {
+            let mut added = false;
+            for &name in &zero_candidates {
+                if plan.zeros.contains(name) {
+                    continue;
+                }
+                let total = writes.get(name).copied().unwrap_or(0);
+                if total == 0 {
+                    continue;
+                }
+                let lit = zero_lit_writes.get(name).copied().unwrap_or(0);
+                let reg = zero_reg_writes
+                    .get(name)
+                    .map_or(0, |srcs| srcs.iter().filter(|s| plan.zeros.contains(**s)).count() as u32);
+                if lit + reg == total {
+                    plan.zeros.insert(name);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
         plan.ones = set_to_ones.into_iter().filter(|name| written_once(name)).collect();
         plan.targets = branch_targets(text, items);
         plan.constants16 = constants16
@@ -300,7 +464,12 @@ impl<'a> Plan<'a> {
         }
         // Who reads what, and how.
         let mut gathered: HashSet<&str> = HashSet::new();
+        let mut gathered_b: HashSet<&str> = HashSet::new();
+        let mut byte_uses: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
         let mut products: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
+        let mut int8_products: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
+        let mut fp8_products: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
+        let mut bf16_products: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
         for (index, guarded, opcode, operands) in statements() {
             if opcode == ".reg" {
                 continue;
@@ -317,41 +486,95 @@ impl<'a> Plan<'a> {
                     // which is known below.)
                     products.push((index, a, b));
                 }
+                Some(Tensor::Bytes { a, b, c, .. }) if options.int8_tc => {
+                    plan.plain.extend(c);
+                    int8_products.push((index, vec![a, a], vec![b]));
+                }
+                Some(Tensor::AmpereBytes { a, b, c, .. }) if options.int8_tc => {
+                    plan.plain.extend(c);
+                    int8_products.push((index, a, b));
+                }
                 Some(Tensor::Bytes { a, b, c, .. }) => {
                     plan.plain.extend(c);
-                    plan.plain.insert(b);
-                    let unchanged = plan.origins.get(a).is_some_and(|origin| {
+                    byte_uses.push((index, vec![a], vec![b]));
+                    let a_canon = plan.origin_reg_src(a);
+                    let unchanged_a = plan.origins.get(a).is_some_and(|origin| {
                         !origin.transposed && origin.statement < index && changes[origin.statement] == changes[index]
                     });
-                    if options.aligned_rows && unchanged {
-                        plan.row.insert(a);
+                    if options.aligned_rows && unchanged_a {
+                        plan.row.insert(a_canon);
                     } else {
-                        gathered.insert(a);
+                        gathered.insert(a_canon);
+                    }
+                    let b_canon = plan.origin_reg_src(b);
+                    let unchanged_b = plan.origins.get(b).is_some_and(|origin| {
+                        !origin.transposed && origin.statement < index && changes[origin.statement] == changes[index]
+                    });
+                    if options.aligned_rows && unchanged_b {
+                        plan.col_pair.insert(b_canon);
+                    } else {
+                        gathered_b.insert(b_canon);
                     }
                 }
                 Some(Tensor::AmpereBytes { a, b, c, .. }) => {
                     plan.plain.extend(c);
-                    for b_reg in b {
-                        plan.plain.insert(b_reg);
-                    }
+                    byte_uses.push((index, a.clone(), b.clone()));
                     for a_reg in a {
+                        let a_canon = plan.origin_reg_src(a_reg);
                         let unchanged = plan.origins.get(a_reg).is_some_and(|origin| {
                             !origin.transposed
                                 && origin.statement < index
                                 && changes[origin.statement] == changes[index]
                         });
                         if options.aligned_rows && unchanged {
-                            plan.row.insert(a_reg);
+                            plan.row.insert(a_canon);
                         } else {
-                            gathered.insert(a_reg);
+                            gathered.insert(a_canon);
+                        }
+                    }
+                    for b_reg in b {
+                        let b_canon = plan.origin_reg_src(b_reg);
+                        let unchanged = plan.origins.get(b_reg).is_some_and(|origin| {
+                            !origin.transposed
+                                && origin.statement < index
+                                && changes[origin.statement] == changes[index]
+                        });
+                        if options.aligned_rows && unchanged {
+                            plan.col_pair.insert(b_canon);
+                        } else {
+                            gathered_b.insert(b_canon);
                         }
                     }
                 }
+                Some(Tensor::Fp8Product {
+                    half: false, a, b, c, ..
+                }) if options.aligned_rows => {
+                    plan.plain.extend(c);
+                    fp8_products.push((index, a, b));
+                }
+                Some(Tensor::Sums {
+                    element: super::types::Element::Bf16,
+                    a,
+                    b,
+                    c,
+                    ..
+                }) if options.bf16_ptx_tc && options.pairs && options.aligned_rows => {
+                    plan.plain.extend(c);
+                    bf16_products.push((index, a, b));
+                }
                 // Read as the program has them: decoded where they are, or gathered from the lanes.
-                Some(Tensor::Fp8Product { a, b, c, .. } | Tensor::Sums { a, b, c, .. }) => {
+                Some(
+                    Tensor::Fp8Product { a, b, c, .. }
+                    | Tensor::Sums { a, b, c, .. }
+                    | Tensor::Nibbles { a, b, c, .. }
+                    | Tensor::Wmma { a, b, c, .. },
+                ) => {
                     plan.plain.extend(a);
                     plan.plain.extend(b);
                     plan.plain.extend(c);
+                }
+                Some(Tensor::LoadM16B8 { base, .. }) => {
+                    plan.plain.insert(base);
                 }
                 Some(Tensor::BlockScaled {
                     a,
@@ -383,25 +606,191 @@ impl<'a> Plan<'a> {
                 None => plan.plain.extend(scan::names(operands)),
             }
         }
+        // Multi-def (loop-carried) plain `ldmatrix` registers for integer `mma`s: prove via
+        // forward CFG dataflow that every path from function entry to every consuming integer
+        // `mma` passes a plain `ldmatrix` defining the register with no intervening
+        // `may_change_shared` instruction.
+        if options.aligned_rows && !byte_uses.is_empty() {
+            let mut used_in_bytes: HashSet<&'a str> = HashSet::new();
+            for (_, a_regs, b_regs) in &byte_uses {
+                used_in_bytes.extend(a_regs.iter().copied());
+                used_in_bytes.extend(b_regs.iter().copied());
+            }
+            let mut cands: Vec<&'a str> = used_in_bytes
+                .into_iter()
+                .filter(|&r| {
+                    !plan.origins.contains_key(r)
+                        && clean32(r)
+                        && writes.get(r).copied().unwrap_or(0) >= 2
+                        && plain_ld_writes.get(r).copied().unwrap_or(0) == writes.get(r).copied().unwrap_or(0)
+                })
+                .collect();
+            cands.sort_unstable();
+            if !cands.is_empty()
+                && let Some(graph) = super::pairs::Graph::new(text, items)
+            {
+                let n = graph.instructions.len();
+                let cand_idx: HashMap<&'a str, usize> = cands.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+                let words = cands.len().div_ceil(64);
+                let mut all_bits = vec![u64::MAX; words];
+                if !cands.len().is_multiple_of(64) {
+                    all_bits[words - 1] = (1u64 << (cands.len() % 64)) - 1;
+                }
+                let mut item_to_node: HashMap<usize, usize> = HashMap::with_capacity(n);
+                let mut is_barrier = vec![false; n];
+                let mut clear_mask = vec![vec![0u64; words]; n];
+                for (k, instr) in graph.instructions.iter().enumerate() {
+                    item_to_node.insert(instr.item, k);
+                    if may_change_shared(instr.opcode) {
+                        is_barrier[k] = true;
+                    } else if !instr.guarded
+                        && is_tensor(instr.opcode)
+                        && let Ok(Tensor::Load {
+                            transposed: false, r, ..
+                        }) = parse(instr.opcode, instr.operands, &plan.constants16)
+                    {
+                        for reg in r {
+                            if let Some(&bit) = cand_idx.get(reg) {
+                                clear_mask[k][bit / 64] |= 1u64 << (bit % 64);
+                            }
+                        }
+                    }
+                }
+                let mut reachable = vec![false; n];
+                let mut tainted_in = vec![vec![0u64; words]; n];
+                if n > 0 {
+                    let mut stack = vec![0usize];
+                    reachable[0] = true;
+                    while let Some(u) = stack.pop() {
+                        for &v in &graph.successors[u] {
+                            if v < n && !reachable[v] {
+                                reachable[v] = true;
+                                stack.push(v);
+                            }
+                        }
+                    }
+                    tainted_in[0] = all_bits.clone();
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for k in 0..n {
+                            if !reachable[k] {
+                                continue;
+                            }
+                            let out: Vec<u64> = if is_barrier[k] {
+                                all_bits.clone()
+                            } else {
+                                tainted_in[k]
+                                    .iter()
+                                    .zip(&clear_mask[k])
+                                    .map(|(&t, &c)| t & !c)
+                                    .collect()
+                            };
+                            for &s in &graph.successors[k] {
+                                if s < n {
+                                    for (dst, &val) in tainted_in[s].iter_mut().zip(&out) {
+                                        let next = *dst | val;
+                                        if next != *dst {
+                                            *dst = next;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut row_ok: HashSet<&'a str> = HashSet::new();
+                let mut row_bad: HashSet<&'a str> = HashSet::new();
+                let mut col_ok: HashSet<&'a str> = HashSet::new();
+                let mut col_bad: HashSet<&'a str> = HashSet::new();
+                for &(item_idx, ref a_regs, ref b_regs) in &byte_uses {
+                    let node = item_to_node.get(&item_idx).copied();
+                    let is_clean = |r: &str| -> bool {
+                        let Some(k) = node else { return false };
+                        if !reachable[k] {
+                            return false;
+                        }
+                        let Some(&bit) = cand_idx.get(r) else { return false };
+                        (tainted_in[k][bit / 64] & (1u64 << (bit % 64))) == 0
+                    };
+                    for &a_reg in a_regs {
+                        if cand_idx.contains_key(a_reg) {
+                            if is_clean(a_reg) {
+                                row_ok.insert(a_reg);
+                            } else {
+                                row_bad.insert(a_reg);
+                            }
+                        }
+                    }
+                    for &b_reg in b_regs {
+                        if cand_idx.contains_key(b_reg) {
+                            if is_clean(b_reg) {
+                                col_ok.insert(b_reg);
+                            } else {
+                                col_bad.insert(b_reg);
+                            }
+                        }
+                    }
+                }
+                let shape_of = |r: &'a str| -> Option<(&'a str, u32)> {
+                    let Some(Some((tuple, matrix))) = plain_ld_shape.get(r) else {
+                        return None;
+                    };
+                    let group = tuple.first().copied().unwrap_or(r);
+                    Some((group, *matrix))
+                };
+                for r in row_ok {
+                    if !row_bad.contains(r)
+                        && let Some(shape) = shape_of(r)
+                    {
+                        gathered.remove(r);
+                        plan.row.insert(r);
+                        plan.multi_ld.insert(r, shape);
+                    }
+                }
+                for r in col_ok {
+                    if !col_bad.contains(r)
+                        && let Some(shape) = shape_of(r)
+                    {
+                        gathered_b.remove(r);
+                        plan.col_pair.insert(r);
+                        plan.multi_ld.insert(r, shape);
+                    }
+                }
+            }
+        }
         // One product that must gather it, and the register is gathered by all of them.
         plan.row.retain(|a| !gathered.contains(a));
         plan.plain.extend(gathered);
+        plan.col_pair.retain(|b| !gathered_b.contains(b));
+        plan.plain.extend(gathered_b);
 
-        // Chain detection: find runs of f32 mma.m16n8k8 products on the same accumulator in
-        // straight-line code, whose A and B operands come from plain ldmatrix (in-halves form).
-        // The minimum chain length for the single-instruction arrangement to pay off: the chain end
-        // costs ~44 instructions (combination + extraction), and each product saves ~4 HMMA steps
-        // compared to the standard form. At 4 products the saving is ~16 HMMA steps.
+        // Pairs of products (`pairs`): planned before chains so K-unrolled paired loops (e.g.
+        // Triton BLOCK_K=32 with two m16n8k16 per accumulator) stay paired (0 in-loop shuffles,
+        // 100% bit-exact) rather than paying chain start/end shuffles every iteration.
+        if options.pairs && (options.aligned_rows || options.int8_tc || options.bf16_ptx_tc) {
+            let clean = |name: &str| declarations.width(name) == Some(32) && !shadowed(name);
+            let uniform: HashSet<&str> = literals.into_iter().filter(|name| written_once(name)).collect();
+            plan.pairs = super::pairs::plan(text, items, &plan, &clean, &uniform, options, whole_entry);
+            plan.plain.extend(plan.pairs.plain_operands.iter().copied());
+        }
+
+        // Chain detection: find runs of f32 mma.m16n8k8 / mma.m16n8k16 products on the same
+        // accumulator in straight-line code. The minimum chain length is 4 m16n8k8 halves (four
+        // m16n8k8 or two m16n8k16): the chain end costs ~44 instructions, and each m16n8k8 half
+        // saves 4 HMMA steps compared to the standard form (16 HMMA steps saved at 4 halves).
         const CHAIN_MIN: usize = 4;
         struct ChainCandidate {
             indices: Vec<usize>,
+            halves: usize,
         }
         // Multiple chains may be open at once: products of different accumulators interleaved.
         let mut open: HashMap<Vec<String>, ChainCandidate> = HashMap::new();
         let mut chains: Vec<ChainCandidate> = Vec::new();
         let flush_all = |open: &mut HashMap<Vec<String>, ChainCandidate>, chains: &mut Vec<ChainCandidate>| {
             for (_, c) in open.drain() {
-                if c.indices.len() >= CHAIN_MIN {
+                if c.halves >= CHAIN_MIN {
                     chains.push(c);
                 }
             }
@@ -419,7 +808,7 @@ impl<'a> Plan<'a> {
                 .cloned()
                 .collect();
             for d in touched {
-                if let Some(c) = open.remove(&d).filter(|c| c.indices.len() >= CHAIN_MIN) {
+                if let Some(c) = open.remove(&d).filter(|c| c.halves >= CHAIN_MIN) {
                     chains.push(c);
                 }
             }
@@ -438,8 +827,9 @@ impl<'a> Plan<'a> {
                 } => {
                     let opcode_s = &text[opcode.clone()];
                     let operands_s = &text[operands.clone()];
+                    let in_pair = plan.pairs.first.contains(&index) || plan.pairs.second.contains_key(&index);
                     // The accumulator of the chain this statement goes on with, or begins.
-                    let product = if !guarded && is_tensor(opcode_s) {
+                    let product = if !in_pair && !guarded && is_tensor(opcode_s) {
                         parse(opcode_s, operands_s, &plan.constants16).ok()
                     } else {
                         None
@@ -453,22 +843,23 @@ impl<'a> Plan<'a> {
                             c,
                         }) if d == c
                             && d.len() == 4
-                            && a.len() == 2
-                            && b.len() == 1
-                            && !plan.transposed.contains(b[0])
-                            && !plan.loaded_transposed(b[0]) =>
+                            && ((a.len() == 2 && b.len() == 1) || (a.len() == 4 && b.len() == 2))
+                            && b.iter()
+                                .all(|b_reg| !plan.transposed.contains(b_reg) && !plan.loaded_transposed(b_reg)) =>
                         {
-                            Some(d.iter().map(|name| name.to_string()).collect::<Vec<String>>())
+                            Some((d.iter().map(|name| name.to_string()).collect::<Vec<String>>(), b.len()))
                         }
                         _ => None,
                     };
                     // Any statement, under a predicate or not, and a product of another chain too.
-                    close_named(&mut open, &mut chains, operands_s, own.as_ref());
-                    if let Some(d) = own {
-                        open.entry(d)
-                            .or_insert_with(|| ChainCandidate { indices: Vec::new() })
-                            .indices
-                            .push(index);
+                    close_named(&mut open, &mut chains, operands_s, own.as_ref().map(|(d, _)| d));
+                    if let Some((d, step_halves)) = own {
+                        let entry = open.entry(d).or_insert_with(|| ChainCandidate {
+                            indices: Vec::new(),
+                            halves: 0,
+                        });
+                        entry.indices.push(index);
+                        entry.halves += step_halves;
                     }
                 }
                 Kind::Line => {}
@@ -478,13 +869,6 @@ impl<'a> Plan<'a> {
         for c in &chains {
             plan.chain_products.extend(c.indices.iter().copied());
         }
-        // Pairs of products (`pairs`): their operands are loaded as the pairs take them, and their
-        // products are not computed by themselves.
-        if options.pairs && options.aligned_rows {
-            let clean = |name: &str| declarations.width(name) == Some(32) && !shadowed(name);
-            let uniform: HashSet<&str> = literals.into_iter().filter(|name| written_once(name)).collect();
-            plan.pairs = super::pairs::plan(text, items, &plan, &clean, &uniform);
-        }
         // How the operands of each FP16 product are loaded. Split in the halves of k (both
         // registers of A from one plain `ldmatrix`, B from a plain one): by their `ldmatrix`, in
         // the layout the product takes them in, which for a product of a chain is the one of its
@@ -492,34 +876,160 @@ impl<'a> Plan<'a> {
         // columns of its two. A register is loaded in the layout of the program as well only when
         // something reads it there: a product of a chain whose rows may be anywhere, a product
         // that is not split so, a statement that is not a product.
-        for (index, a, b) in products {
+        for &(index, ref a, ref b) in &products {
             if plan.pairs.first.contains(&index) || plan.pairs.second.contains_key(&index) {
                 continue;
             }
             let chained = plan.chain_products.contains(&index);
             for (a, b) in a.chunks(2).zip(b) {
+                let (a0, a1, b_canon) = (
+                    plan.origin_reg_src(a[0]),
+                    plan.origin_reg_src(a[1]),
+                    plan.origin_reg_src(b),
+                );
                 if !plan.in_halves(a, b) {
                     plan.plain.extend(a);
                     if plan.loaded_transposed(b) {
-                        plan.columns.insert(b);
+                        plan.columns.insert(b_canon);
                     } else {
                         plan.plain.insert(b);
                     }
                 } else if !chained {
-                    plan.rows.insert((a[0], a[1]));
-                    plan.cols.insert(b);
+                    plan.rows.insert((a0, a1));
+                    plan.cols.insert(b_canon);
                 } else if options.aligned_rows {
                     // The direct chain load selects the next matrix for the upper
                     // rows. Other legal pairings gather the actual A registers.
                     if plan.origins[a[1]].matrix == plan.origins[a[0]].matrix + 1 {
-                        plan.chain_a.insert((a[0], a[1]));
+                        plan.chain_a.insert((a0, a1));
                     } else {
                         plan.plain.extend(a);
                     }
-                    plan.chain_b.insert(b);
+                    plan.chain_b.insert(b_canon);
                 } else {
                     plan.plain.extend(a);
                     plan.plain.insert(b);
+                }
+            }
+        }
+
+        for &(index, ref a, ref b) in int8_products.iter().chain(&fp8_products) {
+            if plan.pairs.first.contains(&index) || plan.pairs.second.contains_key(&index) {
+                continue;
+            }
+            for (a_half, &b_reg) in a.chunks(2).zip(b) {
+                if options.aligned_rows && plan.in_halves(a_half, b_reg) {
+                    let (a0, a1, b_canon) = (
+                        plan.origin_reg_src(a_half[0]),
+                        plan.origin_reg_src(a_half[1]),
+                        plan.origin_reg_src(b_reg),
+                    );
+                    plan.rows.insert((a0, a1));
+                    plan.cols.insert(b_canon);
+                } else {
+                    plan.plain.extend(a_half);
+                    plan.plain.insert(b_reg);
+                }
+            }
+        }
+        for &(index, ref a, ref b) in &bf16_products {
+            if plan.pairs.first.contains(&index) || plan.pairs.second.contains_key(&index) {
+                continue;
+            }
+            plan.plain.extend(a);
+            plan.plain.extend(b);
+        }
+
+        // Defer `ldmatrix` operand loads to their first consuming `mma` when shared memory is
+        // unchanged across the epoch and enough operands are live (>= DEFER_MIN, i.e. >= 32 regs)
+        // to risk spilling (e.g. Triton GEMM and FlashAttention hoisting all `ldmatrix` upfront).
+        if options.aligned_rows {
+            const DEFER_MIN: usize = 8;
+            let mut uses: HashMap<(Form, Vec<&'a str>), Vec<usize>> = HashMap::new();
+            for (&mma_idx, pair) in &plan.pairs.second {
+                for (f, ((a_half, (&bx, &by)), &trans)) in pair
+                    .a
+                    .chunks(2)
+                    .zip(pair.bx.iter().zip(&pair.by))
+                    .zip(&pair.transposed)
+                    .enumerate()
+                {
+                    if pair.a_from_ld[f] {
+                        uses.entry((Form::QRows, vec![a_half[0], a_half[1]]))
+                            .or_default()
+                            .push(mma_idx);
+                    }
+                    if pair.b_from_ld[f] {
+                        let col_form = if trans { Form::QTransCols } else { Form::QCols };
+                        uses.entry((col_form, vec![bx, by])).or_default().push(mma_idx);
+                    }
+                }
+            }
+            for &(mma_idx, ref a, ref b) in products.iter().chain(&int8_products).chain(&fp8_products) {
+                if plan.pairs.first.contains(&mma_idx)
+                    || plan.pairs.second.contains_key(&mma_idx)
+                    || plan.chain_products.contains(&mma_idx)
+                {
+                    continue;
+                }
+                for (a_half, &b_reg) in a.chunks(2).zip(b) {
+                    let (a0, a1, b_canon) = (
+                        plan.origin_reg_src(a_half[0]),
+                        plan.origin_reg_src(a_half[1]),
+                        plan.origin_reg_src(b_reg),
+                    );
+                    if !plan.in_halves(a_half, b_reg) {
+                        if plan.columns.contains(b_canon) {
+                            uses.entry((Form::Columns, vec![b_canon])).or_default().push(mma_idx);
+                        }
+                    } else {
+                        if plan.rows.contains(&(a0, a1)) {
+                            uses.entry((Form::Rows, vec![a0, a1])).or_default().push(mma_idx);
+                        }
+                        if plan.cols.contains(b_canon) {
+                            uses.entry((Form::Cols, vec![b_canon])).or_default().push(mma_idx);
+                        }
+                    }
+                }
+            }
+            let mut candidates: Vec<((Form, Vec<&'a str>), u32)> = Vec::new();
+            let mut epoch_counts: HashMap<u32, usize> = HashMap::new();
+            for (key, mma_indices) in uses {
+                let mut epoch: Option<u32> = None;
+                let mut ok = true;
+                for &reg in &key.1 {
+                    let Some(origin) = plan.origins.get(reg) else {
+                        ok = false;
+                        break;
+                    };
+                    let reg_epoch = changes[origin.statement];
+                    if let Some(prev) = epoch {
+                        if prev != reg_epoch {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        epoch = Some(reg_epoch);
+                    }
+                    if !mma_indices
+                        .iter()
+                        .all(|&mma_idx| origin.statement < mma_idx && changes[mma_idx] == reg_epoch)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && let Some(ep) = epoch {
+                    *epoch_counts.entry(ep).or_insert(0) += 1;
+                    candidates.push((key, ep));
+                }
+            }
+            for (key, ep) in candidates {
+                if epoch_counts.get(&ep).copied().unwrap_or(0) >= DEFER_MIN {
+                    for &reg in &key.1 {
+                        plan.deferred_regs.insert(reg);
+                    }
+                    plan.deferred.insert(key);
                 }
             }
         }

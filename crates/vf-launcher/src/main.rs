@@ -52,6 +52,7 @@ mod win {
         jitlink_dll: Option<PathBuf>,
         forward_dir: Option<PathBuf>,
         cuda12_bin: Option<PathBuf>,
+        python_dir: Option<PathBuf>,
     }
 
     fn locate_layout() -> Result<Layout, String> {
@@ -83,6 +84,12 @@ mod win {
             .into_iter()
             .find(|d| d.is_dir() && has_forwarders(d));
         let cuda12_bin = find_cuda12_bin(&home);
+        let python_dir = [
+            home.join("python"),
+            home.join("..").join("..").join("python"),
+        ]
+        .into_iter()
+        .find(|d| d.join("sitecustomize.py").is_file() && d.join("volta_forever_triton.py").is_file());
 
         Ok(Layout {
             home,
@@ -91,6 +98,7 @@ mod win {
             jitlink_dll,
             forward_dir,
             cuda12_bin,
+            python_dir,
         })
     }
 
@@ -188,6 +196,27 @@ mod win {
             let prefix = cuda12.display().to_string();
             if !cur.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()) {
                 env.insert(path_key, format!("{prefix};{cur}"));
+            }
+        }
+        // Prepend python/ to PYTHONPATH when VF_TRITON_TC is set (and not VF_SAFE=1).
+        let triton_on = env
+            .get("VF_TRITON_TC")
+            .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        let safe_on = env.get("VF_SAFE").is_some_and(|v| v == "1");
+        if triton_on && !safe_on {
+            if let Some(ref pdir) = layout.python_dir {
+                let pkey = env
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case("PYTHONPATH"))
+                    .cloned()
+                    .unwrap_or_else(|| "PYTHONPATH".into());
+                let cur = env.get(&pkey).cloned().unwrap_or_default();
+                let prefix = pdir.display().to_string();
+                if cur.is_empty() {
+                    env.insert(pkey, prefix);
+                } else if !cur.to_ascii_lowercase().contains(&prefix.to_ascii_lowercase()) {
+                    env.insert(pkey, format!("{prefix};{cur}"));
+                }
             }
         }
         env
@@ -667,6 +696,22 @@ Write-Host "[vf fetch] done -> $bin"
                 .forward_dir
                 .as_ref()
                 .map_or_else(|| "not generated yet".into(), |p| p.display().to_string())
+        );
+        let bf16_rt = layout
+            .forward_dir
+            .as_ref()
+            .map(|d| d.join("vf_cublas_bf16.dll"))
+            .filter(|p| p.is_file());
+        println!(
+            "  bf16/i8 TC:  {}",
+            bf16_rt.map_or_else(|| "not built".into(), |p| format!("{} (ok)", p.display()))
+        );
+        println!(
+            "  Triton TC:   {}",
+            layout
+                .python_dir
+                .as_ref()
+                .map_or_else(|| "not installed".into(), |p| format!("{} (ok)", p.display()))
         );
         println!(
             "  CUDA 12.9:   {}",

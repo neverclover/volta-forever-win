@@ -66,7 +66,7 @@ fn write_guard(out: &mut String, reg: &str, id: usize, sources: &BTreeMap<&str, 
     let count = sources.len();
     writeln!(
         out,
-        ".reg .b32 {reg}abs,{reg}nz,{reg}ge,{reg}le,{reg}ok,{reg}any,{reg}x,{reg}y;\n\
+        ".reg .b32 {reg}abs,{reg}nz,{reg}ge,{reg}le,{reg}ok,{reg}any,{reg}x;\n\
          .reg .pred {reg}bad,{reg}warp;\n\
          .reg .b32 {reg}h<{count}>;\n\
          mov.b32 {reg}any,0;"
@@ -79,9 +79,7 @@ fn write_guard(out: &mut String, reg: &str, id: usize, sources: &BTreeMap<&str, 
              add.u32 {reg}nz,{reg}abs,0x7fff7fff;\n\
              add.u32 {reg}ge,{reg}abs,0x47804780;\n\
              sub.u32 {reg}le,0xc77fc77f,{reg}abs;\n\
-             and.b32 {reg}ok,{reg}ge,{reg}le;\n\
-             not.b32 {reg}ok,{reg}ok;\n\
-             and.b32 {reg}ok,{reg}ok,{reg}nz;\n\
+             lop3.b32 {reg}ok,{reg}ge,{reg}le,{reg}nz,0x2a;\n\
              or.b32 {reg}any,{reg}any,{reg}ok;"
         )
         .unwrap();
@@ -101,8 +99,7 @@ fn write_guard(out: &mut String, reg: &str, id: usize, sources: &BTreeMap<&str, 
             out,
             "shl.b32 {reg}x,{src},3;\n\
              and.b32 {reg}x,{reg}x,0x3ff83ff8;\n\
-             and.b32 {reg}y,{src},0xc000c000;\n\
-             or.b32 {reg}h{n},{reg}x,{reg}y;"
+             lop3.b32 {reg}h{n},{reg}x,{src},0xc000c000,0xf8;"
         )
         .unwrap();
     }

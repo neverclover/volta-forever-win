@@ -159,6 +159,7 @@ pub fn count_emulated(body: &[u8]) -> EmulatedCounts {
         } else if has(".NaN.") {
             &mut counts.nan_minmax
         } else if has(".bf16")
+            || opcode.starts_with("cvt.pack.")
             || opcode.starts_with("min.f16")
             || opcode.starts_with("max.f16")
             || has(".tf32")

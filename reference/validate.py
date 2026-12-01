@@ -3268,6 +3268,7 @@ def check_r1_frame_offsets(mc, name, old, parts, tb, result_code, frame_slots,
 
 def main():
     original, result = elf.Elf(open(sys.argv[1], 'rb').read()), elf.Elf(open(sys.argv[2], 'rb').read())
+    orig_sm = original.header[0x31 if original.header[8] >= 8 else 0x30]
     mc = machine.Machine()
     rows = collections.defaultdict(list)
     for line in open(sys.argv[3]):
@@ -3350,14 +3351,30 @@ def main():
     # the end of a section are weak symbols, which the section's own calls go to; anything else
     # that names a place in code does it by a relocation, and is refused above.)
     entered_at = collections.defaultdict(list)
+    local_helpers = {}
     for symbol in original.symbols():
         if symbol[1] & 15 == 2 and symbol[1] >> 4 == 1 and symbol[4] != 0:
             entered_at[symbol[3]].append(symbol[4])
+        if symbol[1] & 15 == 2 and symbol[4] != 0 and symbol[3] not in local_helpers:
+            local_helpers[symbol[3]] = symbol[4] // 16
     for name, listing in rows.items():
         a, b = original.section('.text.' + name), result.section('.text.' + name)
         if a is None or b is None:
             problems.append('%s: in the map, and not a function of %s' % (name[:60], 'the original' if a is None else 'the result'))
             continue
+        ampere_ops = {}
+        if orig_sm >= 80:
+            import ampere
+            import translate as TR
+            sec_idx = original.sections.index(a)
+            try:
+                norm_code, ampere_ops = ampere.normalize(
+                    a.data, mc, TR.relative, TR.signed, ValueError, local_helpers.get(sec_idx)
+                )
+                a.data = bytes(norm_code)
+            except Exception as exc:
+                problems.append('%s: sm_%d normalization failed: %s' % (name[:60], orig_sm, exc))
+                continue
         # The map has every instruction of the result once, and every instruction of the
         # original (which may have become several).
         news, olds = sorted(new for new, old, what in listing), {old for new, old, what in listing}
@@ -3438,7 +3455,7 @@ def main():
         for new, old, what in listing:
             if stands[old] & {'group', 'neighbour', 'halves swapped'} and what not in AROUND and not is_mem(what) and not is_room(what):
                 sequences.add(new)
-            if what in ('settled', 'to pairs', 'from pairs', 'half of a pair') or what.startswith('whole row'):
+            if what in ('settled', 'to pairs', 'from pairs', 'half of a pair') or what.startswith(('whole row', 'sm80: ')):
                 sequences.add(new)
         # ---- level 3: per-function frame checks (rules A1, A2) ----
         frame_slots = borrow_slots.get(name, {})
@@ -4385,6 +4402,69 @@ def main():
                     has_level3_products = True
                     kinds['(matrix) level-3 products'] += 1
                     kinds['(schedule) instructions of matrix sequences'] += len(words)
+            elif all(w.startswith('sm80: ') for w in whats) and orig_sm >= 80:
+                op = ampere_ops.get(old // 16)
+                ok_80 = False
+                if whats == ['sm80: index shared counter', 'sm80: increment by one', 'sm80: shared atomic increment']:
+                    m0 = re.match(r'LEA (R\d+), (R\d+), RZ, 0x2$', unreused(got[0]))
+                    m1 = re.match(r'IMAD(?:\.MOV)?\.U32 (R\d+), RZ, RZ, 0x1$', unreused(got[1]))
+                    m2 = re.match(r'(@!?P\d )?ATOMS\.ADD (?:RZ|PT), \[(R\d+)(?:\+(-?0x[0-9a-f]+))?\], (R\d+)$', unreused(got[2]))
+                    w2 = int.from_bytes(b.data[parts[2][0]:parts[2][0] + 16], 'little')
+                    ok_80 = bool(m0 and m1 and m2 and isinstance(op, tuple) and op[0] == 'increment'
+                                 and m2.group(2) == m0.group(1) and m2.group(4) == m1.group(1)
+                                 and ((w2 >> READ_BARRIER) & 7) != 7)
+                    if ok_80:
+                        scratch.update((m0.group(1), m1.group(1)))
+                elif whats == ['sm80: load asynchronous copy', 'sm80: store asynchronous copy']:
+                    m0 = re.match(r'(@!?P\d )?LDG\.E\.128\.SYS (R\d+), \[', unreused(got[0]))
+                    m1 = re.match(r'(@!?P\d )?STS\.128 \[.*\], (R\d+)$', unreused(got[1]))
+                    w0 = int.from_bytes(b.data[parts[0][0]:parts[0][0] + 16], 'little')
+                    w1 = int.from_bytes(b.data[parts[1][0]:parts[1][0] + 16], 'little')
+                    sb0 = (w0 >> WRITE_BARRIER) & 7
+                    ok_80 = bool(m0 and m1 and isinstance(op, tuple) and op[0] == 'copy128'
+                                 and m0.group(1) == m1.group(1) and m0.group(2) == m1.group(2)
+                                 and int(m0.group(2)[1:]) % 4 == 0 and sb0 != 7
+                                 and (((w1 >> WAIT) & 63) >> sb0) & 1 and ((w1 >> READ_BARRIER) & 7) != 7)
+                    if ok_80:
+                        base_r = int(m0.group(2)[1:])
+                        scratch.update('R%d' % (base_r + k) for k in range(4))
+                elif whats[0].startswith('sm80: bf16 sum:') and whats[-1] == 'sm80: bf16 sum: both halves':
+                    ok_80 = (op == 'bf16add' and len(got) == 23
+                             and got[0].startswith('SHF.L.U32 ') and got[2].startswith('FADD ')
+                             and got[5].startswith('FADD ') and got[-1].startswith('PRMT ')
+                             and '0x5410' in got[-1])
+                    if ok_80:
+                        d_last = mc.decode(70, int.from_bytes(b.data[parts[-1][0]:parts[-1][0] + 16], 'little'))
+                        for new_p, _ in parts[:-1]:
+                            dp = mc.decode(70, int.from_bytes(b.data[new_p:new_p + 16], 'little'))
+                            if dp is not None:
+                                scratch.update('R%d' % r for l, r in dp.writes if l == 'R' and r > highest)
+                        if d_last is None or ('R', mc.decode(75, int.from_bytes(a.data[old:old + 16], 'little')).ops.get('Rd')) not in d_last.writes:
+                            ok_80 = False
+                elif whats[0].startswith('sm80: bf16 pack, ') and whats[-1] == 'sm80: bf16 pack: both halves':
+                    ok_80 = (op == 'bf16pack' and len(got) in (9, 17)
+                             and got[-1].startswith('PRMT ') and '0x5410' in got[-1])
+                    if ok_80:
+                        for new_p, _ in parts[:-1]:
+                            dp = mc.decode(70, int.from_bytes(b.data[new_p:new_p + 16], 'little'))
+                            if dp is not None:
+                                scratch.update('R%d' % r for l, r in dp.writes if l == 'R' and r > highest)
+                elif whats[-1] in ('sm80: pack both halves', 'sm80: zero high half'):
+                    ok_80 = (op == 'pack' and len(got) in (2, 3)
+                             and all(g.startswith('F2F.F16.F32 ') for g in got[:-1])
+                             and got[-1].startswith('PRMT ') and '0x5410' in got[-1])
+                    if ok_80 and len(got) == 3:
+                        dp = mc.decode(70, int.from_bytes(b.data[parts[0][0]:parts[0][0] + 16], 'little'))
+                        if dp is not None:
+                            for l, r in dp.writes:
+                                if l == 'R':
+                                    pool.add('R%d' % r)
+                                    if r <= highest and r >= 2:
+                                        borrowed_regs.add(r)
+                if not ok_80:
+                    say(new, old, ' + '.join(whats), 'sm_80 lowering sequence did not match expected Volta pattern')
+                else:
+                    kinds['(sm80) Ampere sequences validated'] += 1
             else:
                 say(new, old, ' + '.join(whats), 'not a way of rewriting that this checks')
         # A call through a register is told where to return by the place of a LEPC plus the

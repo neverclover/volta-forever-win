@@ -2,14 +2,288 @@
 //! arithmetic and atomic operations: the instructions that Volta lacks and their
 //! replacements built from what it has.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+
+use crate::scan::{self, Item, Kind};
 
 use super::Unsupported;
 use super::body::Body;
 use super::lane::Lane;
-use super::types::{Form, integer};
+use super::parse::{Tensor, WmmaKind, WmmaShape, is_branch, is_tensor, parse};
+use super::types::{ByteElement, Element, Form, first_operand, integer};
+
+/// Fuse pairs of Turing `mma.sync.aligned.m8n8k16.row.col{.satfinite}.s32.{s8,u8}.{s8,u8}.s32`
+/// sharing the same B operand within a straight-line basic block into Ampere `m16n8k16` products
+/// (rows 0..7 from the first, rows 8..15 from the second). When `options.int8_tc` is enabled, this
+/// doubles Volta Tensor Core utilization directly and allows `pairs.rs` to pair two `m16n8k16`
+/// sharing A into four `mma.m8n8k4` (= 1 `mma.m8n8k4` per original `m8n8k16`, 100% TC efficiency).
+pub(super) fn fuse_m8n8k16(text: &str, items: &[Item]) -> Option<(String, usize)> {
+    if !text.contains(".m8n8k16.") {
+        return None;
+    }
+    #[derive(Clone)]
+    struct M8<'a> {
+        types: String,
+        satfinite: bool,
+        d: [&'a str; 2],
+        a: &'a str,
+        b: &'a str,
+        c: [&'a str; 2],
+    }
+    let empty_consts = HashMap::new();
+    let mut cands: Vec<Option<M8<'_>>> = vec![None; items.len()];
+    for (idx, item) in items.iter().enumerate() {
+        let Kind::Statement {
+            guarded: false,
+            opcode,
+            operands,
+        } = &item.kind
+        else {
+            continue;
+        };
+        let opcode_s = &text[opcode.clone()];
+        if !opcode_s.starts_with("mma.") || !opcode_s.contains(".m8n8k16.") {
+            continue;
+        }
+        if let Ok(Tensor::Bytes {
+            types,
+            satfinite,
+            d,
+            a,
+            b,
+            c,
+        }) = parse(opcode_s, &text[operands.clone()], &empty_consts)
+            && d.len() == 2
+            && c.len() == 2
+            && d[0] != d[1]
+            && d[0] != "_"
+            && d[1] != "_"
+            && !d.contains(&a)
+            && !d.contains(&b)
+        {
+            cands[idx] = Some(M8 {
+                types,
+                satfinite,
+                d: [d[0], d[1]],
+                a,
+                b,
+                c: [c[0], c[1]],
+            });
+        }
+    }
+    if cands.iter().flatten().count() < 2 {
+        return None;
+    }
+    let mut deleted: HashSet<usize> = HashSet::new();
+    let mut fused: HashMap<usize, usize> = HashMap::new(); // target_idx -> source_idx
+    let mut extra_all: HashMap<usize, Vec<&str>> = HashMap::new();
+    let mut extra_written: HashMap<usize, Vec<&str>> = HashMap::new();
+
+    for k in 0..items.len() {
+        let Some(first) = cands[k].clone() else {
+            continue;
+        };
+        if deleted.contains(&k) || fused.contains_key(&k) {
+            continue;
+        }
+        let inputs_k = [first.a, first.b, first.c[0], first.c[1]];
+        for j in (k + 1)..items.len().min(k + 65) {
+            match &items[j].kind {
+                Kind::Line => continue,
+                Kind::Label | Kind::Open | Kind::Close => break,
+                Kind::Statement { opcode, operands, .. } => {
+                    let opcode_s = &text[opcode.clone()];
+                    let operands_s = &text[operands.clone()];
+                    if let Some(second) = &cands[j]
+                        && !deleted.contains(&j)
+                        && !fused.contains_key(&j)
+                        && second.types == first.types
+                        && second.satfinite == first.satfinite
+                        && second.b == first.b
+                        && !first.d.iter().any(|r| {
+                            second.d.contains(r) || second.a == *r || second.b == *r || second.c.contains(r)
+                        })
+                        && !second.d.iter().any(|r| first.a == *r || first.b == *r || first.c.contains(r))
+                    {
+                        deleted.insert(k);
+                        fused.insert(j, k);
+                        extra_all
+                            .entry(j)
+                            .or_default()
+                            .extend([first.d[0], first.d[1], first.a, first.b, first.c[0], first.c[1]]);
+                        extra_written
+                            .entry(j)
+                            .or_default()
+                            .extend([first.d[0], first.d[1]]);
+                        break;
+                    }
+                    let head = opcode_s.split('.').next().unwrap_or("");
+                    if is_branch(opcode_s) || matches!(head, "call" | "ret" | "exit" | "trap") {
+                        break;
+                    }
+                    if opcode_s.starts_with('.') {
+                        // A `.reg` declaration in the same block could shadow; don't cross it.
+                        break;
+                    }
+                    // Moving `k` down past `j` requires `j` not to touch `k.d` and not to write
+                    // any of `k`'s inputs. (If `j` itself already absorbed an earlier `m8n8k16`,
+                    // include that earlier op's operands too.)
+                    let touches_kd = scan::names(operands_s).any(|n| first.d.contains(&n))
+                        || extra_all
+                            .get(&j)
+                            .is_some_and(|v| v.iter().any(|n| first.d.contains(n)));
+                    let writes_kin = scan::names(first_operand(operands_s)).any(|n| inputs_k.contains(&n))
+                        || extra_written
+                            .get(&j)
+                            .is_some_and(|v| v.iter().any(|n| inputs_k.contains(n)));
+                    // Also don't reorder an unguarded mma past a statement that may be a tensor load
+                    // writing k's operands (already covered by first_operand, but double-check is_tensor).
+                    if touches_kd || writes_kin || (is_tensor(opcode_s) && scan::names(first_operand(operands_s)).any(|n| inputs_k.contains(&n))) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if fused.is_empty() {
+        return None;
+    }
+    let count = fused.len();
+    let mut out = String::with_capacity(text.len() + count * 32);
+    let mut copied = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        if deleted.contains(&idx) {
+            out.push_str(&text[copied..item.range.start]);
+            copied = item.range.end;
+        } else if let Some(&src_idx) = fused.get(&idx) {
+            let first = cands[src_idx].as_ref().unwrap();
+            let second = cands[idx].as_ref().unwrap();
+            let (ta, tb) = match first.types.as_str() {
+                "s32.s32" => ("s8", "s8"),
+                "s32.u32" => ("s8", "u8"),
+                "u32.s32" => ("u8", "s8"),
+                "u32.u32" => ("u8", "u8"),
+                _ => unreachable!(),
+            };
+            let sat = if first.satfinite { ".satfinite" } else { "" };
+            out.push_str(&text[copied..item.range.start]);
+            let _ = write!(
+                out,
+                "mma.sync.aligned.m16n8k16.row.col{sat}.s32.{ta}.{tb}.s32 \
+                 {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}}}, {{{}, {}, {}, {}}};",
+                first.d[0],
+                first.d[1],
+                second.d[0],
+                second.d[1],
+                first.a,
+                second.a,
+                first.b,
+                first.c[0],
+                first.c[1],
+                second.c[0],
+                second.c[1],
+            );
+            copied = item.range.end;
+        }
+    }
+    out.push_str(&text[copied..]);
+    Some((out, count))
+}
 
 impl<'a> Body<'a> {
+    /// Unpaired INT8 MMA (`m8n8k16`, `m16n8k16`, `m16n8k32`) lowered onto Volta FP16 Tensor Cores
+    /// (`mma.m8n8k4.f32.f16.f16.f32`). Every `s8`/`u8` operand and every single-MMA dot product
+    /// (max magnitude <= 2,080,800 << 2^24) is 100% bit-exact in FP16/FP32.
+    pub(super) fn mma_int8_tc(
+        &mut self,
+        types: &str,
+        satfinite: bool,
+        d: &[&str],
+        a_pairs: &[[&str; 2]],
+        b: &[&str],
+        c: &[&str],
+    ) {
+        let (a_elem, b_elem) = ByteElement::from_dp4a_types(types);
+        let a_signed = a_elem == ByteElement::S8;
+        let b_signed = b_elem == ByteElement::S8;
+        let zero_c = ["0f00000000"; 8].join(", ");
+        let mut acc: [String; 8] = self.fresh_n();
+        let mut first = true;
+
+        for (a_pair, &b_reg) in a_pairs.iter().zip(b) {
+            if self.options.aligned_rows && self.plan.in_halves(a_pair, b_reg) {
+                let a0 = self.plan.origin_reg(a_pair[0]).to_string();
+                let a1 = self.plan.origin_reg(a_pair[1]).to_string();
+                let bc = self.plan.origin_reg(b_reg).to_string();
+                let a_words = self.load_rows(&a0, &a1);
+                let b_words = self.load_cols(&bc);
+                let (a_c64, a_const) = self.byte_elem_consts(a_elem);
+                let (b_c64, b_const) = if b_elem == a_elem {
+                    (a_c64.clone(), a_const.clone())
+                } else {
+                    self.byte_elem_consts(b_elem)
+                };
+                let acc_str = acc.join(", ");
+                for step in 0..4 {
+                    let [af0, af1] =
+                        self.byte_word_to_f16x2(a_elem, &a_words[step], a_c64.as_deref(), a_const.as_deref());
+                    let [bf0, bf1] =
+                        self.byte_word_to_f16x2(b_elem, &b_words[step], b_c64.as_deref(), b_const.as_deref());
+                    let c_in = if first { &zero_c } else { &acc_str };
+                    first = false;
+                    emit!(
+                        self,
+                        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {{{acc_str}}}, {{{af0}, {af1}}}, {{{bf0}, {bf1}}}, {{{c_in}}};",
+                    );
+                }
+            } else {
+                let a0_h = self.int8_halves(a_signed, a_pair[0]);
+                let a1_h = if a_pair[1] == a_pair[0] {
+                    a0_h.clone()
+                } else {
+                    self.int8_halves(a_signed, a_pair[1])
+                };
+                let b_h = self.int8_halves(b_signed, b_reg);
+                for part in 0..2 {
+                    let c_vec: Vec<String> = if first {
+                        vec!["0f00000000".to_string(); 8]
+                    } else {
+                        acc.to_vec()
+                    };
+                    first = false;
+                    acc = self.volta_pair::<8>("f32.f16.f16.f32", &[&a0_h[part], &a1_h[part]], &b_h[part], &c_vec);
+                }
+            }
+        }
+
+        // Extract and accumulate into fresh registers before writing `d` (safe under arbitrary aliasing).
+        let odd = self.lane(Lane::Has(1));
+        let add_op = if satfinite && !self.options.fast_int8_sat {
+            "add.sat.s32"
+        } else {
+            "add.s32"
+        };
+        let mut sums = Vec::with_capacity(d.len());
+        for i in 0..d.len() {
+            let [f, s]: [String; 2] = self.fresh_n();
+            emit!(self, "selp.b32 {f}, {}, {}, {odd};", acc[4 + i], acc[i]);
+            emit!(self, "cvt.rni.s32.f32 {s}, {f};");
+            if !self.zeros.contains(c[i]) && !super::plan::is_zero_literal(c[i]) {
+                emit!(self, "{add_op} {s}, {}, {s};", c[i]);
+            }
+            sums.push(s);
+        }
+        for name in d {
+            self.written(name);
+        }
+        for (name, sum) in d.iter().zip(&sums) {
+            if *name != "_" {
+                emit!(self, "mov.b32 {name}, {sum};");
+            }
+        }
+    }
+
     /// Integer `mma.m8n8k16`: `types` are the `dp4a` operand types for A and B.
     pub(super) fn mma_bytes(
         &mut self,
@@ -20,8 +294,12 @@ impl<'a> Body<'a> {
         b: &str,
         c: &[&str],
     ) -> Result<(), Unsupported> {
+        if self.options.int8_tc {
+            self.mma_int8_tc(types, satfinite, d, &[[a, a]], &[b], c);
+            return Ok(());
+        }
         let (row, columns) = self.byte_operands(a, b)?;
-        if satfinite {
+        if satfinite && !self.options.fast_int8_sat {
             // The manual: "on overflow, the accumulated value is limited to the range" of an s32.
             // The sum of the products alone cannot overflow (16 products of two bytes), so it is
             // made from zero and the accumulator added last, saturating. Both accumulators are read
@@ -89,12 +367,20 @@ impl<'a> Body<'a> {
         b: &[&str],
         c: &[&str],
     ) -> Result<(), Unsupported> {
+        if self.options.int8_tc {
+            let a_pairs: Vec<[&str; 2]> = a.chunks(2).map(|p| [p[0], p[1]]).collect();
+            self.mma_int8_tc(types, satfinite, d, &a_pairs, b, c);
+            return Ok(());
+        }
         // The instruction reads all its operands before it writes a result; the products it is made
         // of here write theirs one after the other. A result register that is also an operand
         // (other than the accumulator it replaces) would be read after it was written: the results
         // then go to registers of their own first.
         let aliased = d.iter().enumerate().any(|(i, name)| {
-            a.contains(name) || b.contains(name) || c.iter().enumerate().any(|(j, other)| j != i && other == name)
+            a.contains(name)
+                || b.contains(name)
+                || c.iter().enumerate().any(|(j, other)| j != i && other == name)
+                || d.iter().enumerate().any(|(j, other)| j != i && other == name)
         });
         if !aliased {
             return self.ampere_bytes_into(types, satfinite, d, a, b, c);
@@ -119,23 +405,26 @@ impl<'a> Body<'a> {
         b: &[&str],
         c: &[&str],
     ) -> Result<(), Unsupported> {
-        if satfinite {
+        if satfinite && !self.options.fast_int8_sat {
             // As in `mma_bytes`: the whole sum of the products from zero (32 products of two bytes
             // at most), then the accumulator, saturating. Saturating after each of the two products
             // of a half would give another result when the first overflows and the second brings
             // the sum back.
-            let steps: Vec<(&str, &str)> = if a.len() == 2 {
+            let steps: Vec<(usize, bool, &str, &str)> = if a.len() == 2 {
                 // m16n8k16: rows 0-7 use a[0],b[0]; rows 8-15 use a[1],b[0].
-                vec![(a[0], b[0]), (a[1], b[0])]
+                vec![(0, true, a[0], b[0]), (1, true, a[1], b[0])]
             } else {
-                // m16n8k32: rows 0-7 use a[0],b[0] then a[2],b[1]; rows 8-15 use a[1],b[0] then a[3],b[1].
-                vec![(a[0], b[0]), (a[2], b[1]), (a[1], b[0]), (a[3], b[1])]
+                // m16n8k32: group by B register so b[0]'s 8 gathered registers die before b[1] is gathered.
+                vec![
+                    (0, true, a[0], b[0]),
+                    (1, true, a[1], b[0]),
+                    (0, false, a[2], b[1]),
+                    (1, false, a[3], b[1]),
+                ]
             };
             let sums: [[String; 2]; 2] = [self.fresh_n(), self.fresh_n()];
-            for (step, &(a_reg, b_reg)) in steps.iter().enumerate() {
-                let half = step / (steps.len() / 2); // 0 for rows 0-7, 1 for rows 8-15
+            for &(half, first_step, a_reg, b_reg) in &steps {
                 let (row, columns) = self.byte_operands(a_reg, b_reg)?;
-                let first_step = (a.len() == 2 && step < 2) || (a.len() == 4 && step % 2 == 0);
                 for column in 0..2 {
                     for part in 0..4 {
                         let accumulator = if first_step && part == 0 {
@@ -172,11 +461,216 @@ impl<'a> Body<'a> {
             self.mma_bytes(types, false, &d[..2], a[0], b[0], &c[..2])?;
             self.mma_bytes(types, false, &d[2..], a[1], b[0], &c[2..])?;
         } else {
-            // m16n8k32: four Turing m8n8k16 products, chaining the accumulators.
+            // m16n8k32: four Turing m8n8k16 products, grouped by B register to halve peak live B regs.
             self.mma_bytes(types, false, &d[..2], a[0], b[0], &c[..2])?;
-            self.mma_bytes(types, false, &d[..2], a[2], b[1], &d[..2])?;
             self.mma_bytes(types, false, &d[2..], a[1], b[0], &c[2..])?;
+            self.mma_bytes(types, false, &d[..2], a[2], b[1], &d[..2])?;
             self.mma_bytes(types, false, &d[2..], a[3], b[1], &d[2..])?;
+        }
+        Ok(())
+    }
+
+    /// 4-bit integer MMA (`m8n8k32`, `m16n8k32`, `m16n8k64` on `s4`/`u4` to `s32`): unpacks each
+    /// register's 8 nibbles into two 8-bit registers `[even, odd]` and accumulates with `dp4a`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mma_nibbles(
+        &mut self,
+        a_signed: bool,
+        b_signed: bool,
+        satfinite: bool,
+        d: &[&str],
+        a: &[&str],
+        b: &[&str],
+        c: &[&str],
+    ) {
+        let types = format!(
+            "{}.{}",
+            if a_signed { "s32" } else { "u32" },
+            if b_signed { "s32" } else { "u32" }
+        );
+        let halves = d.len() / 2;
+        let strict_sat = satfinite && !self.options.fast_int8_sat;
+        let a_unpacked: Vec<Vec<String>> = a.iter().map(|r| self.unpack_nibbles(a_signed, r)).collect();
+        let b_unpacked: Vec<Vec<String>> = b.iter().map(|r| self.unpack_nibbles(b_signed, r)).collect();
+        let sums: Vec<String> = (0..d.len()).map(|_| self.fresh()).collect();
+        let mut started = false;
+        for block in 0..b.len() {
+            for parity in 0..2 {
+                let columns = self.gathered(Form::ColumnPair, &b_unpacked[block][parity], false);
+                for half in 0..halves {
+                    let row = self.gathered(Form::Row, &a_unpacked[halves * block + half][parity], false);
+                    for col in 0..2 {
+                        let sum = &sums[2 * half + col];
+                        for part in 0..4 {
+                            let acc = if !started && part == 0 {
+                                if strict_sat { "0" } else { c[2 * half + col] }
+                            } else {
+                                sum.as_str()
+                            };
+                            emit!(
+                                self,
+                                "dp4a.{types} {sum}, {}, {}, {acc};",
+                                row[part],
+                                columns[4 * col + part]
+                            );
+                        }
+                    }
+                }
+                started = true;
+                self.split();
+            }
+        }
+        if strict_sat {
+            for (sum, &ci) in sums.iter().zip(c) {
+                emit!(self, "add.sat.s32 {sum}, {ci}, {sum};");
+            }
+        }
+        for name in d {
+            self.written(name);
+        }
+        for (name, sum) in d.iter().zip(&sums) {
+            if *name != "_" {
+                emit!(self, "mov.b32 {name}, {sum};");
+            }
+        }
+    }
+
+    /// Non-Volta `wmma.mma.sync.aligned` (`s8`/`u8`, `bf16`, `tf32`, `f64`), decomposed into the
+    /// matching `mma` sub-products (matching `sm_80` fragment layouts).
+    pub(super) fn wmma_mma(
+        &mut self,
+        kind: WmmaKind,
+        d: &[&str],
+        a: &[&str],
+        b: &[&str],
+        c: &[&str],
+        followed: bool,
+    ) -> Result<(), Unsupported> {
+        let wide = kind == WmmaKind::F64;
+        let aliased = d.iter().enumerate().any(|(i, name)| {
+            a.contains(name)
+                || b.contains(name)
+                || c.iter().enumerate().any(|(j, other)| j != i && other == name)
+                || d.iter().enumerate().any(|(j, other)| j != i && other == name)
+        });
+        if !aliased {
+            return self.wmma_mma_into(kind, d, a, b, c, followed);
+        }
+        let temps: Vec<String> = (0..d.len())
+            .map(|_| if wide { self.fresh_wide() } else { self.fresh() })
+            .collect();
+        let names: Vec<&str> = temps.iter().map(String::as_str).collect();
+        self.wmma_mma_into(kind, &names, a, b, c, true)?;
+        let bits = if wide { 64 } else { 32 };
+        for (name, tmp) in d.iter().zip(&temps) {
+            self.written(name);
+            if *name != "_" {
+                emit!(self, "mov.b{bits} {name}, {tmp};");
+            }
+        }
+        Ok(())
+    }
+
+    fn wmma_mma_into(
+        &mut self,
+        kind: WmmaKind,
+        d: &[&str],
+        a: &[&str],
+        b: &[&str],
+        c: &[&str],
+        followed: bool,
+    ) -> Result<(), Unsupported> {
+        match kind {
+            WmmaKind::F64 => self.mma_sums(Element::F64, d, a, b, c, followed),
+            WmmaKind::Tf32 => {
+                self.mma_sums(Element::Tf32, &d[0..4], a, &b[0..2], &c[0..4], true);
+                self.mma_sums(Element::Tf32, &d[4..8], a, &b[2..4], &c[4..8], followed);
+            }
+            WmmaKind::Bf16 {
+                shape: WmmaShape::M16N16K16,
+            } => {
+                self.mma_sums(Element::Bf16, &d[0..4], a, &b[0..2], &c[0..4], true);
+                self.mma_sums(Element::Bf16, &d[4..8], a, &b[2..4], &c[4..8], followed);
+            }
+            WmmaKind::Bf16 {
+                shape: WmmaShape::M32N8K16,
+            } => {
+                self.mma_sums(Element::Bf16, &d[0..4], &a[0..4], b, &c[0..4], true);
+                self.mma_sums(Element::Bf16, &d[4..8], &a[4..8], b, &c[4..8], followed);
+            }
+            WmmaKind::Bf16 {
+                shape: WmmaShape::M8N32K16,
+            } => {
+                // On sm_80+, m8n32k16 stores D^T = B^T * A^T + C^T as two m16n8k16 products with A and B swapped.
+                self.mma_sums(Element::Bf16, &d[0..4], &b[0..4], a, &c[0..4], true);
+                self.mma_sums(Element::Bf16, &d[4..8], &b[4..8], a, &c[4..8], followed);
+            }
+            WmmaKind::Int8 {
+                types,
+                satfinite,
+                shape: WmmaShape::M16N16K16,
+            } => {
+                self.mma_ampere_bytes(&types, satfinite, &d[0..4], a, &[b[0]], &c[0..4])?;
+                self.mma_ampere_bytes(&types, satfinite, &d[4..8], a, &[b[1]], &c[4..8])?;
+            }
+            WmmaKind::Int8 {
+                types,
+                satfinite,
+                shape: WmmaShape::M32N8K16,
+            } => {
+                self.mma_ampere_bytes(&types, satfinite, &d[0..4], &a[0..2], b, &c[0..4])?;
+                self.mma_ampere_bytes(&types, satfinite, &d[4..8], &a[2..4], b, &c[4..8])?;
+            }
+            WmmaKind::Int8 {
+                types,
+                satfinite,
+                shape: WmmaShape::M8N32K16,
+            } => {
+                // On sm_80+, m8n32k16 stores D^T = B^T * A^T + C^T as two m16n8k16 products with A and B swapped.
+                let swapped = types
+                    .split_once('.')
+                    .map_or_else(|| types.clone(), |(ta, tb)| format!("{tb}.{ta}"));
+                self.mma_ampere_bytes(&swapped, satfinite, &d[0..4], &b[0..2], a, &c[0..4])?;
+                self.mma_ampere_bytes(&swapped, satfinite, &d[4..8], &b[2..4], a, &c[4..8])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `ldmatrix.sync.aligned.m16n16.{x1,x2}.trans{.shared,.shared::cta}.b8`: loads 1 or 2
+    /// transposed 16x16 byte matrices (2 destination `.b32` registers per matrix). For matrix `m`,
+    /// lanes `16*m..16*m+15` supply the 16 row addresses; lane `4*g + t` loads bytes at column `g`
+    /// (`r[2*m]`) and `g + 8` (`r[2*m+1]`) across rows `4*t..4*t+3`.
+    pub(super) fn ldmatrix_m16n16_trans_b8(
+        &mut self,
+        opcode: &str,
+        shared: bool,
+        r: &[&str],
+        base: &str,
+        offset: Option<&str>,
+    ) -> Result<(), Unsupported> {
+        let start = self.matrix_address(opcode, base, offset, shared)?;
+        let col = self.lane(Lane::Group);
+        for (m, pair) in r.chunks(2).enumerate() {
+            let mut b0: Vec<String> = Vec::with_capacity(4);
+            let mut b1: Vec<String> = Vec::with_capacity(4);
+            for i in 0..4u32 {
+                let row = self.shuffle(&start, Lane::M16Row(4 * (m as u32) + i));
+                emit!(self, "add.u32 {row}, {row}, {col};");
+                let [v0, v1]: [String; 2] = self.fresh_n();
+                emit!(self, "ld.shared.u8 {v0}, [{row}];");
+                emit!(self, "ld.shared.u8 {v1}, [{row}+8];");
+                b0.push(v0);
+                b1.push(v1);
+            }
+            for (dst, bytes) in [(pair[0], &b0), (pair[1], &b1)] {
+                let [p01, p23]: [String; 2] = self.fresh_n();
+                emit!(self, "prmt.b32 {p01}, {}, {}, 0x0040;", bytes[0], bytes[1]);
+                emit!(self, "prmt.b32 {p23}, {}, {}, 0x0040;", bytes[2], bytes[3]);
+                self.written(dst);
+                emit!(self, "prmt.b32 {dst}, {p01}, {p23}, 0x5410;");
+            }
+            self.split();
         }
         Ok(())
     }
@@ -285,11 +779,28 @@ impl<'a> Body<'a> {
         // The row addresses fetched so far, and the 16-byte loads to do: address, registers.
         let mut rows: Vec<(Lane, String)> = Vec::new();
         let mut wide: Vec<(String, Vec<String>)> = Vec::new();
+        if !transposed {
+            let mut saved_groups: Vec<&str> = Vec::new();
+            for &name in r {
+                if let Some(&(group, _)) = self.plan.multi_ld.get(name)
+                    && !saved_groups.contains(&group)
+                {
+                    saved_groups.push(group);
+                    let slot = self.multi_start_slot(group);
+                    emit!(self, "mov.b32 {slot}, {start};");
+                }
+            }
+        }
         for (matrix, name) in r.iter().enumerate() {
             let matrix = matrix as u32;
-            let planned = self.plan.origins.contains_key(name);
+            let multi = self.plan.multi_ld.contains_key(name);
+            let planned = self.plan.origins.contains_key(name) || multi;
             let plain = !planned || self.plan.plain.contains(name);
             self.written(name);
+            if planned && self.plan.deferred_regs.contains(name) {
+                self.deferred_addr
+                    .insert(name.to_string(), (self.current_index, start.clone(), matrix));
+            }
             if transposed {
                 if plain {
                     // Elements (2 * thread, group) and (2 * thread + 1, group).
@@ -302,10 +813,12 @@ impl<'a> Body<'a> {
                             row
                         })
                         .collect();
-                    emit!(self, "shl.b32 {}, {}, 16;", halves[1], halves[1]);
-                    emit!(self, "or.b32 {name}, {}, {};", halves[0], halves[1]);
+                    emit!(self, "prmt.b32 {name}, {}, {}, 0x5410;", halves[0], halves[1]);
                 }
-                if planned && self.plan.columns.contains(name) {
+                if planned
+                    && self.plan.columns.contains(name)
+                    && !self.plan.is_deferred(Form::Columns, &[name])
+                {
                     // As B of a product: for each Volta instruction, the row of the k this thread
                     // provides, at the columns 2h, 2h+1 and 2h+4, 2h+5 (h: half of the warp).
                     let y = self.operand(Form::Columns, &[name], true);
@@ -322,7 +835,7 @@ impl<'a> Body<'a> {
                     }
                 }
             } else {
-                let as_row = planned && self.plan.row.contains(name);
+                let as_row = planned && !multi && self.plan.row.contains(name);
                 if plain || as_row {
                     let row = self.row_address(&start, Lane::RowOf(matrix), &mut rows);
                     if as_row {
@@ -336,7 +849,14 @@ impl<'a> Body<'a> {
                         emit!(self, "ld.shared.u32 {name}, [{at}];");
                     }
                 }
-                if planned && self.plan.cols.contains(name) {
+                if planned && !multi && self.plan.col_pair.contains(name) {
+                    // As B of an integer product: columns 2 * thread and 2 * thread + 1 are rows
+                    // 2 * thread and 2 * thread + 1 of this matrix in shared memory.
+                    let col0 = self.row_address(&start, Lane::ColumnOf(2 * matrix), &mut rows);
+                    let col1 = self.row_address(&start, Lane::ColumnOf(2 * matrix + 1), &mut rows);
+                    self.col_pair_at.insert(name.to_string(), [col0, col1]);
+                }
+                if planned && self.plan.cols.contains(name) && !self.plan.is_deferred(Form::Cols, &[name]) {
                     // As B of an FP16 product: a column of B is a row of the matrix in memory.
                     let row = self.row_address(&start, Lane::ColumnRow(matrix), &mut rows);
                     wide.push((row, self.operand(Form::Cols, &[name], true)));
@@ -347,7 +867,9 @@ impl<'a> Body<'a> {
             // As A of an FP16 product: the row of the thread's group in one matrix or the other.
             for (first, low) in r.iter().enumerate() {
                 for (second, high) in r.iter().enumerate() {
-                    if !self.plan.rows.contains(&(*low, *high)) {
+                    if !self.plan.rows.contains(&(*low, *high))
+                        || self.plan.is_deferred(Form::Rows, &[low, high])
+                    {
                         continue;
                     }
                     let lane = Lane::PairRow(first as u32, second as u32).canonical();
@@ -428,12 +950,18 @@ impl<'a> Body<'a> {
         if !transposed && !self.plan.pairs.second.is_empty() {
             let at = |name: &str| r.iter().position(|loaded| *loaded == name).map(|m| m as u32);
             for (low, high) in self.plan.pairs.rows.clone() {
+                if self.plan.is_deferred(Form::QRows, &[low, high]) {
+                    continue;
+                }
                 if let (Some(first), Some(second)) = (at(low), at(high)) {
                     let row = self.row_address(&start, Lane::QRows(first, second), &mut rows);
                     wide.push((row, self.operand(Form::QRows, &[low, high], true)));
                 }
             }
             for (x, y) in self.plan.pairs.cols.clone() {
+                if self.plan.is_deferred(Form::QCols, &[x, y]) {
+                    continue;
+                }
                 let (lane, upper) = match (at(x), at(y)) {
                     (Some(first), Some(second)) => (Lane::QColumns(first, second), None),
                     (Some(first), None) => (Lane::QColumnOf(first), Some(false)),
@@ -445,6 +973,49 @@ impl<'a> Body<'a> {
                 match upper {
                     None => wide.push((row, registers)),
                     Some(upper) => halves.push((upper, row, registers)),
+                }
+            }
+        }
+        if transposed && !self.plan.pairs.trans_cols.is_empty() {
+            // As transposed B of paired products (`docs/pairs.md`, section 2): 8 bytes (4 halves)
+            // per half of k from row `8*m + 4*half + (lane & 3)` at byte offset `8 * sc`.
+            let at = |name: &str| r.iter().position(|loaded| *loaded == name).map(|m| m as u32);
+            for (x, y) in self.plan.pairs.trans_cols.clone() {
+                if self.plan.is_deferred(Form::QTransCols, &[x, y]) {
+                    continue;
+                }
+                let (lanes, upper) = match (at(x), at(y)) {
+                    (Some(first), Some(second)) => (
+                        [
+                            Lane::QTransRows(first, second, 0),
+                            Lane::QTransRows(first, second, 1),
+                        ],
+                        None,
+                    ),
+                    (Some(first), None) => ([Lane::QTransRowOf(first, 0), Lane::QTransRowOf(first, 1)], Some(false)),
+                    (None, Some(second)) => (
+                        [Lane::QTransRowOf(second, 0), Lane::QTransRowOf(second, 1)],
+                        Some(true),
+                    ),
+                    (None, None) => continue,
+                };
+                let col_off = self.lane(Lane::QTransOffset);
+                let registers = self.operand(Form::QTransCols, &[x, y], true);
+                let guard = match upper {
+                    None => String::new(),
+                    Some(false) => format!("@!{} ", self.lane(Lane::Has(16))),
+                    Some(true) => format!("@{} ", self.lane(Lane::Has(16))),
+                };
+                for (half, lane) in lanes.into_iter().enumerate() {
+                    let row = self.row_address(&start, lane, &mut rows);
+                    let addr = self.fresh();
+                    emit!(self, "add.u32 {addr}, {row}, {col_off};");
+                    emit!(
+                        self,
+                        "{guard}ld.shared.v2.u32 {{{}, {}}}, [{addr}];",
+                        registers[2 * half],
+                        registers[2 * half + 1]
+                    );
                 }
             }
         }
@@ -464,12 +1035,9 @@ impl<'a> Body<'a> {
     pub(super) fn movmatrix(&mut self, d: &str, a: &str) {
         let low = self.shuffle(a, Lane::Transposed(false));
         let high = self.shuffle(a, Lane::Transposed(true));
-        let shift = self.lane(Lane::TransposedShift);
-        emit!(self, "shr.u32 {low}, {low}, {shift};");
-        emit!(self, "shr.u32 {high}, {high}, {shift};");
-        emit!(self, "shl.b32 {low}, {low}, 16;");
+        let mask = self.lane(Lane::TransposedMask);
         self.written(d);
-        emit!(self, "shf.r.wrap.b32 {d}, {low}, {high}, 16;");
+        emit!(self, "prmt.b32 {d}, {low}, {high}, {mask};");
     }
 
     /// `cp.async`: the copy is made where the program starts it, which is one of the orders the
@@ -482,10 +1050,12 @@ impl<'a> Body<'a> {
     /// register that can only hold one of two numbers, each of them nothing or all (`Plan::choices`:
     /// Triton's `selp.b32 %r, 16, 0, %p`). Any other amount goes through a byte loop behind a
     /// branch. A false outer guard leaves both source and destination untouched.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn copy(
         &mut self,
         guard: &str,
         size: u32,
+        cg: bool,
         to: (&str, u32),
         from: (&str, u32),
         amount: Option<&str>,
@@ -496,7 +1066,8 @@ impl<'a> Body<'a> {
             1 => (String::new(), words[0].clone()),
             n => (format!(".v{n}"), format!("{{{}}}", words.join(", "))),
         };
-        let load = format!("ld.global{shape}.u32 {list}, [{}+{}];", from.0, from.1);
+        let cache = if cg { ".cg" } else { "" };
+        let load = format!("ld.global{cache}{shape}.u32 {list}, [{}+{}];", from.0, from.1);
         let store = format!("st.shared{shape}.u32 [{}+{}], {list};", to.0, to.1);
         let zero = |body: &mut Self| {
             for word in &words {
@@ -565,7 +1136,7 @@ impl<'a> Body<'a> {
                 emit!(self, "@!%vf_n bra {done};");
                 for at in 0..size - 1 {
                     emit!(self, "setp.gt.u32 %vf_n, {amount}, {at};");
-                    emit!(self, "@%vf_n ld.global.u8 {byte}, [{}+{}];", from.0, from.1 + at);
+                    emit!(self, "@%vf_n ld.global{cache}.u8 {byte}, [{}+{}];", from.0, from.1 + at);
                     emit!(self, "@%vf_n st.shared.u8 [{}+{}], {byte};", to.0, to.1 + at);
                 }
                 let _ = write!(self.out, "\n{done}:");
@@ -584,15 +1155,11 @@ impl<'a> Body<'a> {
 
     /// `cvt.rn.f16x2.f32 d, a, b`.
     pub(super) fn pack(&mut self, rounding: &str, d: &str, a: &str, b: &str) {
-        let halves = [self.fresh_half(), self.fresh_half()];
-        let [upper, lower]: [String; 2] = self.fresh_n();
-        emit!(self, "cvt.{rounding}.f16.f32 {}, {a};", halves[0]);
-        emit!(self, "cvt.{rounding}.f16.f32 {}, {b};", halves[1]);
-        emit!(self, "cvt.u32.u16 {upper}, {};", halves[0]);
-        emit!(self, "cvt.u32.u16 {lower}, {};", halves[1]);
-        emit!(self, "shl.b32 {upper}, {upper}, 16;");
+        let [upper, lower] = [self.fresh_half(), self.fresh_half()];
+        emit!(self, "cvt.{rounding}.f16.f32 {upper}, {a};");
+        emit!(self, "cvt.{rounding}.f16.f32 {lower}, {b};");
         self.written(d);
-        emit!(self, "or.b32 {d}, {upper}, {lower};");
+        emit!(self, "mov.b32 {d}, {{{lower}, {upper}}};");
     }
 
     /// `min.NaN.f32` or `max.NaN.f32`: the result of `plain`, or a NaN if an input is one (the manual
@@ -615,22 +1182,31 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// The bits of the bf16 nearest to the f32 `a` (`rounding` is `rn` or `rz`), in a fresh 32-bit
-    /// register: the upper half of the f32, rounded on the lower half; `0x7fff` for a NaN.
-    pub(super) fn bf16(&mut self, rounding: &str, a: &str) -> String {
-        let [bits, odd]: [String; 2] = self.fresh_n();
+    /// The bits of the bf16 nearest to the f32 `a` (`rounding` is `rn` or `rz`), in the upper
+    /// 16 bits of a fresh 32-bit register (`0x7fff0000` for a NaN; low 16 bits unspecified).
+    pub(super) fn bf16_upper(&mut self, rounding: &str, a: &str) -> String {
+        let bits = self.fresh();
         self.scratch_predicate = true;
         emit!(self, "mov.b32 {bits}, {a};");
         if rounding == "rn" {
+            let odd = self.fresh();
             // To nearest, ties to even: add 0x7fff and the lowest bit that stays.
             emit!(self, "shr.u32 {odd}, {bits}, 16;");
             emit!(self, "and.b32 {odd}, {odd}, 1;");
             emit!(self, "add.u32 {odd}, {odd}, 32767;");
             emit!(self, "add.u32 {bits}, {bits}, {odd};");
         }
-        emit!(self, "shr.u32 {bits}, {bits}, 16;");
         emit!(self, "setp.nan.f32 %vf_n, {a}, {a};");
-        emit!(self, "selp.b32 {bits}, 32767, {bits}, %vf_n;");
+        emit!(self, "selp.b32 {bits}, 0x7fff0000, {bits}, %vf_n;");
+        bits
+    }
+
+    /// The bits of the bf16 nearest to the f32 `a` (`rounding` is `rn` or `rz`), in the low
+    /// 16 bits of a fresh 32-bit register: the upper half of the f32, rounded on the lower half;
+    /// `0x7fff` for a NaN.
+    pub(super) fn bf16(&mut self, rounding: &str, a: &str) -> String {
+        let bits = self.bf16_upper(rounding, a);
+        emit!(self, "shr.u32 {bits}, {bits}, 16;");
         bits
     }
 
@@ -650,13 +1226,14 @@ impl<'a> Body<'a> {
         (upper, lower)
     }
 
-    /// `atom.add.noftz.bf16 d, [a], b` and its `bf16x2` form (`pair`): the sum is not something Volta
-    /// adds in memory, so the thread reads the word, adds, and writes the sum back if the word is
-    /// still what it read (`atom.cas`), again until it is. `d` gets what the word held before the sum
-    /// that went in. `addr` is the memory operand with its brackets, `space` the address space
-    /// qualifier, `sem` and `scope` the memory ordering and scope qualifiers of the instruction (each
-    /// with its dot, or empty), which the compare-and-swap that writes takes over. Under a guard the
-    /// whole loop is jumped over: it writes memory.
+    /// `atom.add.noftz.bf16 d, [a], b`, `red.add.noftz.bf16 [a], b`, and their `bf16x2` forms
+    /// (`pair`): the sum is not something Volta adds in memory, so the thread reads the word, adds,
+    /// and writes the sum back if the word is still what it read (`atom.cas`), again until it is.
+    /// When `d` is `Some`, it gets what the word held before the sum that went in. `addr` is the
+    /// memory operand with its brackets, `space` the address space qualifier, `sem` and `scope` the
+    /// memory ordering and scope qualifiers of the instruction (each with its dot, or empty), which
+    /// the compare-and-swap that writes takes over. Under a guard the whole loop is jumped over: it
+    /// writes memory.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn atomic_add_bf16(
         &mut self,
@@ -665,7 +1242,9 @@ impl<'a> Body<'a> {
         space: &str,
         sem: &str,
         scope: &str,
-        [d, addr, b]: [&str; 3],
+        d: Option<&str>,
+        addr: &str,
+        b: &str,
         followed: bool,
     ) {
         let n = self.atomic_loops;
@@ -698,16 +1277,17 @@ impl<'a> Body<'a> {
             emit!(self, "shl.b32 {lower}, {seen}, 16;");
             emit!(self, "add.rn.f32 {upper}, {upper}, {upper_b};");
             emit!(self, "add.rn.f32 {lower}, {lower}, {lower_b};");
-            let upper = self.bf16("rn", &upper);
-            let lower = self.bf16("rn", &lower);
-            emit!(self, "shl.b32 {sum}, {upper}, 16;");
-            emit!(self, "or.b32 {sum}, {sum}, {lower};");
+            let upper = self.bf16_upper("rn", &upper);
+            let lower = self.bf16_upper("rn", &lower);
+            emit!(self, "prmt.b32 {sum}, {lower}, {upper}, 0x7632;");
             emit!(self, "atom{cas_qualifiers}.cas.b32 {now}, {addr}, {seen}, {sum};");
             emit!(self, "setp.ne.b32 %vf_n, {now}, {seen};");
             emit!(self, "mov.b32 {seen}, {now};");
             emit!(self, "@%vf_n bra $vf_at{n};");
-            self.written(d);
-            emit!(self, "mov.b32 {d}, {now};");
+            if let Some(d) = d {
+                self.written(d);
+                emit!(self, "mov.b32 {d}, {now};");
+            }
         } else {
             let [wide_b, wide, sum]: [String; 3] = self.fresh_n();
             let [seen, new, now]: [String; 3] = [self.fresh_half(), self.fresh_half(), self.fresh_half()];
@@ -724,8 +1304,10 @@ impl<'a> Body<'a> {
             emit!(self, "setp.ne.b16 %vf_n, {now}, {seen};");
             emit!(self, "mov.b16 {seen}, {now};");
             emit!(self, "@%vf_n bra $vf_at{n};");
-            self.written(d);
-            emit!(self, "mov.b16 {d}, {now};");
+            if let Some(d) = d {
+                self.written(d);
+                emit!(self, "mov.b16 {d}, {now};");
+            }
         }
         if predicate.is_some() {
             let _ = write!(self.out, "\n$vf_as{n}:");

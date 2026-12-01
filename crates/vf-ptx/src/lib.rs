@@ -315,6 +315,53 @@ fn cluster_directives(text: &[u8], function: &Function) -> Vec<std::ops::Range<u
     ranges
 }
 
+/// Whether `function` is a `.entry` kernel whose `.reqntid` directive requires a CTA thread count
+/// that is a positive multiple of 32 (so every warp enters instruction 0 with all 32 lanes active).
+fn reqntid_whole_warp(text: &[u8], function: &Function) -> bool {
+    if !function.entry {
+        return false;
+    }
+    let header = &text[..function.body.start];
+    let mut at = function.name.end;
+    while at < header.len() {
+        if let Some(end) = skip_comment(header, at) {
+            at = end;
+        } else if header[at] == b'"' {
+            at = skip_string(header, at);
+        } else if header[at] == b'(' {
+            at = matching(header, at).map_or(header.len(), |end| end + 1);
+        } else if is_name_byte(header[at]) {
+            let end = at + header[at..].iter().take_while(|&&b| is_name_byte(b)).count();
+            if &header[at..end] == b".reqntid" {
+                let mut cur = end;
+                let mut product: u64 = 1;
+                let mut count = 0u32;
+                while cur < header.len() && count < 3 {
+                    if let Some(next) = skip_comment(header, cur) {
+                        cur = next;
+                    } else if header[cur].is_ascii_whitespace() || (count > 0 && header[cur] == b',') {
+                        cur += 1;
+                    } else if let Some((val, digits)) = number(&header[cur..]) {
+                        product = match product.checked_mul(val as u64) {
+                            Some(p) => p,
+                            None => return false,
+                        };
+                        count += 1;
+                        cur += digits;
+                    } else {
+                        break;
+                    }
+                }
+                return count > 0 && product > 0 && product % 32 == 0;
+            }
+            at = end;
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
 use scan::{skip_comment, skip_string};
 
 /// Position of the bracket that closes the one at `open` (`(`/`)` or `{`/`}`), comments and
@@ -654,6 +701,7 @@ struct LowerTarget<'a> {
     function: &'a Function,
     cluster: Vec<std::ops::Range<usize>>,
     body: &'a [u8],
+    whole_entry: bool,
 }
 
 struct LoweredTarget {
@@ -671,7 +719,9 @@ fn lower_single_target(
     let lowered = if target.cluster.is_empty() {
         std::str::from_utf8(target.body)
             .map_err(|_| lower::Unsupported("not text".to_string()))
-            .and_then(|body| lower::body_reporting_shared(body, outside, shared_aligned, address_bits, options))
+            .and_then(|body| {
+                lower::body_reporting_shared(body, outside, shared_aligned, address_bits, options, target.whole_entry)
+            })
     } else {
         Err(lower::Unsupported(
             "the kernel asks for a cluster of blocks, which this GPU does not have".to_string(),
@@ -795,10 +845,12 @@ fn lower_to_volta_inner(text: &[u8], options: lower::Options, max_threads: Optio
         }
         need_outside |= cluster.is_empty();
         active_bytes += body.len();
+        let whole_entry = reqntid_whole_warp(text, function);
         targets.push(LowerTarget {
             function,
             cluster,
             body,
+            whole_entry,
         });
     }
     if targets.is_empty() {
@@ -1072,7 +1124,7 @@ mod tests {
     fn lowering_traps_functions_it_cannot_rewrite() {
         let text = MODULE.replace(
             "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%r5, %r6, %r7, %r8}, {%r1, %r2}, {%r3}, {%r5, %r6, %r7, %r8};",
-            "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%r5, %r6}, {%r1}, {%r3}, {%r5, %r6};",
+            "mma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.xor.popc {%r5, %r6}, {%r1}, {%r3}, {%r5, %r6};",
         );
         let (lowered, lowering) = lower_to_volta(text.as_bytes());
         let lowered = String::from_utf8(lowered).unwrap();
@@ -1082,7 +1134,8 @@ mod tests {
             lowering.trapped,
             [Trapped {
                 function: "tensor".to_string(),
-                reason: "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32: no Volta sequence for this form".to_string()
+                reason: "mma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.xor.popc: no Volta sequence for this form"
+                    .to_string()
             }]
         );
         assert!(turing_only_features(lowered.as_bytes()).is_empty());

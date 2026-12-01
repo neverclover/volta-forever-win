@@ -83,6 +83,19 @@ impl Stubs {
 /// The lowest CUDA 13 machine-code target and the default capability reported on Volta.
 pub const TRANSLATED_FROM: u32 = 75;
 
+/// Worker thread count for parallel multi-entry fatbin and linked-object adaptation.
+/// Configured via `VF_ADAPT_THREADS` (1 = sequential; default: min(available_parallelism, 8)).
+pub fn adapt_threads() -> usize {
+    if let Ok(val) = std::env::var("VF_ADAPT_THREADS")
+        && let Ok(n) = val.trim().parse::<usize>()
+    {
+        return n.max(1);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4)
+}
+
 /// The GPU and the driver the image is adapted for.
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
@@ -105,6 +118,13 @@ pub struct Policy {
     /// (`VF_PAIRS=0`: they are not, nor in safe mode). The same variable sets `lowering.pairs`, the
     /// pairs of the program-text lowering.
     pub pairs: bool,
+    /// Expand sm_80/86/89 machine-code translation to cover verified Ampere/Ada forms
+    /// (`VF_AMPERE_EXTENDED=0` or `VF_SAFE=1` disables it).
+    pub ampere_extended: bool,
+    /// Pair `HMMA.1688` whose `B` comes from transposed `LDSM.16.MT88` (`VF_PAIR_TRANS_B=0` or `VF_SAFE=1` disables it).
+    pub pair_trans_b: bool,
+    /// Intra-basic-block DAG local list scheduler for translated SASS (`VF_LIST_SCHEDULE=0` or `VF_SAFE=1` disables it).
+    pub list_schedule: bool,
     /// Where the translation of machine code takes its registers (`VF_BORROW`; the values are
     /// those of `vf_sass::translate::Options::borrow`). The default, 7: above the program's
     /// wherever that translates, and for a kernel refused for want of registers, among the
@@ -264,6 +284,9 @@ impl Default for Policy {
             told_sm: None,
             translate: Translate::WithoutPtx,
             pairs: true,
+            ampere_extended: false,
+            pair_trans_b: false,
+            list_schedule: false,
             borrow: vf_sass::translate::BORROW_DEFAULT,
             keep_sources: false,
             safe: false,
@@ -524,6 +547,14 @@ impl Policy {
             self.lowering.bf16_tc_tiles = false;
             turned_off.push("VF_BF16_TC_TILES=1");
         }
+        if self.lowering.bf16_ptx_tc {
+            self.lowering.bf16_ptx_tc = false;
+            turned_off.push("VF_BF16_PTX_TC=1");
+        }
+        if self.lowering.int8_tc {
+            self.lowering.int8_tc = false;
+            turned_off.push("VF_PTX_INT8_TC");
+        }
         if self.lowering.bf16_column == Bf16Column::Tree {
             self.lowering.bf16_column = Bf16Column::Off;
             turned_off.push("VF_BF16_COLUMN=tree");
@@ -539,6 +570,30 @@ impl Policy {
         }
         if matches!(self.translate, Translate::First | Translate::Force) {
             self.translate = Translate::WithoutPtx;
+        }
+        if self.lowering.fast_int8_sat {
+            self.lowering.fast_int8_sat = false;
+            turned_off.push("VF_FAST_INT8_SAT");
+        }
+        let mut pair_trans_b_off = false;
+        if self.lowering.pair_trans_b {
+            self.lowering.pair_trans_b = false;
+            pair_trans_b_off = true;
+        }
+        if self.pair_trans_b {
+            self.pair_trans_b = false;
+            pair_trans_b_off = true;
+        }
+        if pair_trans_b_off {
+            turned_off.push("VF_PAIR_TRANS_B");
+        }
+        if self.ampere_extended {
+            self.ampere_extended = false;
+            turned_off.push("VF_AMPERE_EXTENDED");
+        }
+        if self.list_schedule {
+            self.list_schedule = false;
+            turned_off.push("VF_LIST_SCHEDULE");
         }
         if self.pairs {
             self.pairs = false;
@@ -588,6 +643,18 @@ impl Policy {
             self.pairs = value != "0";
             self.lowering.pairs = self.pairs;
         }
+        self.lowering.fast_int8_sat = std::env::var("VF_FAST_INT8_SAT").map_or(true, |v| v != "0");
+        self.lowering.int8_tc = std::env::var("VF_PTX_INT8_TC")
+            .or_else(|_| std::env::var("VF_INT8_TC"))
+            .map_or(true, |v| v != "0");
+        if let Ok(value) = std::env::var("VF_BF16_PTX_TC") {
+            self.lowering.bf16_ptx_tc = value == "1";
+        }
+        self.lowering.pair_trans_b =
+            self.lowering.pairs && std::env::var("VF_PAIR_TRANS_B").map_or(true, |v| v != "0");
+        self.pair_trans_b = self.pairs && std::env::var("VF_PAIR_TRANS_B").map_or(true, |v| v != "0");
+        self.ampere_extended = std::env::var("VF_AMPERE_EXTENDED").map_or(true, |v| v != "0");
+        self.list_schedule = std::env::var("VF_LIST_SCHEDULE").map_or(true, |v| v != "0");
         if let Ok(value) = std::env::var("VF_BORROW") {
             self.borrow = vf_sass::translate::borrow_from(Some(&value));
         }
@@ -703,7 +770,9 @@ impl Policy {
     }
 
     fn translatable(&self, sm: u32) -> bool {
-        self.translate != Translate::Never && self.device_sm == 70 && matches!(sm, 75 | 80)
+        self.translate != Translate::Never
+            && self.device_sm == 70
+            && (matches!(sm, 75 | 80) || (self.ampere_extended && matches!(sm, 86 | 89)))
     }
 
     /// Translate one image of the selected architecture into machine code for the device.
@@ -716,6 +785,9 @@ impl Policy {
             pairs: self.pairs,
             aligned_rows: self.lowering.aligned_rows,
             borrow: self.borrow,
+            ampere_extended: self.ampere_extended,
+            pair_trans_b: self.pair_trans_b,
+            list_schedule: self.list_schedule,
         };
         let translated = vf_sass::translate::translate_with_options(cubin, false, &opts)?;
         let (mut refused, mut emulated) = (Vec::new(), Vec::new());
@@ -904,13 +976,55 @@ impl Policy {
                 return Ok(Some(recovered));
             }
         }
+        let target_indices: Vec<usize> = fat
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind() == KIND_ELF && e.sm() == source)
+            .map(|(i, _)| i)
+            .collect();
+        let mut translated_map: std::collections::HashMap<usize, Result<(std::borrow::Cow<'_, [u8]>, Translation), String>> =
+            std::collections::HashMap::with_capacity(target_indices.len());
+        let workers = adapt_threads().min(target_indices.len());
+        if target_indices.len() > 1 && workers > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let batches = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if k >= target_indices.len() {
+                                    break;
+                                }
+                                let idx = target_indices[k];
+                                let res = fat.entries[idx].payload().map(|payload| {
+                                    self.translate_cubin(&payload, source).map(|tr| (payload, tr))
+                                });
+                                local.push((idx, res));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(target_indices.len());
+                for h in handles {
+                    all.extend(h.join().unwrap_or_default());
+                }
+                all
+            });
+            for (idx, res) in batches {
+                translated_map.insert(idx, res?);
+            }
+        }
         let mut entries = Vec::with_capacity(fat.entries.len());
         let (mut translated, mut functions, mut refused, mut emulated) = (0, 0, Vec::new(), Vec::new());
         let mut over_budget = false;
         let mut found = Stubs::default();
         let mut paired = Vec::new();
         let mut all_refused = source == 75 && self.translate == Translate::WithoutPtx;
-        for entry in &fat.entries {
+        for (idx, entry) in fat.entries.iter().enumerate() {
             if entry.kind() != KIND_ELF || entry.sm() != source {
                 // In Force mode, drop native sm_70 entries so the driver uses the translated ones.
                 if self.translate == Translate::Force && entry.kind() == KIND_ELF && self.runs(entry.sm()) {
@@ -919,9 +1033,15 @@ impl Policy {
                 entries.push(NewEntry::copy_of(entry));
                 continue;
             }
-            let payload = entry.payload()?;
-            match self.translate_cubin(&payload, source) {
-                Ok(translation) => {
+            let tr_res = match translated_map.remove(&idx) {
+                Some(res) => res,
+                None => {
+                    let payload = entry.payload()?;
+                    self.translate_cubin(&payload, source).map(|tr| (payload, tr))
+                }
+            };
+            match tr_res {
+                Ok((payload, translation)) => {
                     all_refused = all_refused && translation.all_entries_refused(&payload);
                     if self.keep_sources {
                         entries.push(NewEntry::copy_of(entry));
@@ -1178,28 +1298,18 @@ impl Policy {
     }
 
     fn retarget_fatbin(&self, fat: &FatBinary<'_>, kind: u16, source: u32) -> Result<Adapted, fatbin::Error> {
-        let mut entries = Vec::with_capacity(fat.entries.len());
-        let (mut rewritten, mut tensor_rewritten, mut tanh_expanded, mut trapped) = (0, 0, 0, Vec::new());
-        let (mut refused, mut emulated, mut stubs) = (Vec::new(), Vec::new(), Stubs::default());
-        let (mut replaced, mut reported) = (Vec::new(), Vec::new());
-        for entry in &fat.entries {
-            if entry.kind() != kind || entry.sm() != source {
-                entries.push(NewEntry::copy_of(entry));
-                continue;
-            }
+        let target_indices: Vec<usize> = fat
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind() == kind && e.sm() == source)
+            .map(|(i, _)| i)
+            .collect();
+        let retarget_one = |entry: &Entry<'_>| -> Result<Option<(Vec<u8>, vf_ptx::Lowering, Stubs, (u32, u32))>, fatbin::Error> {
             let payload = entry.payload()?;
             let (text, version) = if kind == KIND_ELF {
-                // Every cubin of the selected architecture must carry its complete source.
-                // Returning a partially rewritten image would silently hide some entry points.
                 let Some((ptx, header)) = embedded_ptx(&payload, source).filter(|_| self.retargetable(source)) else {
-                    let lowest_sm = fat
-                        .entries
-                        .iter()
-                        .filter(|e| e.kind() == KIND_ELF)
-                        .map(Entry::sm)
-                        .min()
-                        .unwrap_or(source);
-                    return Ok(Adapted::unchanged(Outcome::NeedsTranslation { lowest_sm }));
+                    return Ok(None);
                 };
                 (std::borrow::Cow::Owned(ptx), header.version)
             } else {
@@ -1207,6 +1317,65 @@ impl Policy {
                 (payload, (u32::from(major), u32::from(minor)))
             };
             let (text, lowering, found) = self.lower_ptx(&text);
+            Ok(Some((text, lowering, found, version)))
+        };
+        let mut lowered_map: std::collections::HashMap<usize, Option<(Vec<u8>, vf_ptx::Lowering, Stubs, (u32, u32))>> =
+            std::collections::HashMap::with_capacity(target_indices.len());
+        let workers = adapt_threads().min(target_indices.len());
+        if target_indices.len() > 1 && workers > 1 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let batches = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if k >= target_indices.len() {
+                                    break;
+                                }
+                                let idx = target_indices[k];
+                                local.push((idx, retarget_one(&fat.entries[idx])));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(target_indices.len());
+                for h in handles {
+                    all.extend(h.join().unwrap_or_default());
+                }
+                all
+            });
+            for (idx, res) in batches {
+                lowered_map.insert(idx, res?);
+            }
+        }
+        let mut entries = Vec::with_capacity(fat.entries.len());
+        let (mut rewritten, mut tensor_rewritten, mut tanh_expanded, mut trapped) = (0, 0, 0, Vec::new());
+        let (mut refused, mut emulated, mut stubs) = (Vec::new(), Vec::new(), Stubs::default());
+        let (mut replaced, mut reported) = (Vec::new(), Vec::new());
+        for (idx, entry) in fat.entries.iter().enumerate() {
+            if entry.kind() != kind || entry.sm() != source {
+                entries.push(NewEntry::copy_of(entry));
+                continue;
+            }
+            let lowered = match lowered_map.remove(&idx) {
+                Some(v) => v,
+                None => retarget_one(entry)?,
+            };
+            let Some((text, lowering, found, version)) = lowered else {
+                // Every cubin of the selected architecture must carry its complete source.
+                // Returning a partially rewritten image would silently hide some entry points.
+                let lowest_sm = fat
+                    .entries
+                    .iter()
+                    .filter(|e| e.kind() == KIND_ELF)
+                    .map(Entry::sm)
+                    .min()
+                    .unwrap_or(source);
+                return Ok(Adapted::unchanged(Outcome::NeedsTranslation { lowest_sm }));
+            };
             stubs.extend(found);
             if self.keep_sources {
                 entries.push(NewEntry::copy_of(entry));
@@ -1999,7 +2168,7 @@ mod tests {
     fn ptx_with_turing_instructions_is_lowered() {
         let text = b".version 9.5\n.target sm_75\n.entry a()\n{\n\ttanh.approx.f32 %f1, %f2;\n}\n\
                      .entry b()\n{\n\tmovmatrix.sync.aligned.m8n8.trans.b16 %r1, %r2;\n}\n\
-                     .entry c()\n{\n\tmma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%r1, %r2}, {%r3}, {%r4}, {%r1, %r2};\n}\n";
+                     .entry c()\n{\n\tmma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.xor.popc {%r1, %r2}, {%r3}, {%r4}, {%r1, %r2};\n}\n";
         let adapted = Policy::default().adapt_ptx(text);
         let Outcome::Retargeted {
             entries: 1,
@@ -3508,13 +3677,18 @@ mod tests {
             policy
         };
         // Each switch whose results are not bit-identical to the default's: put back, and named.
-        let changing: [(&str, Change); 6] = [
+        let changing: [(&str, Change); 11] = [
             ("VF_BF16_TC_GROUPS=1", &|p| p.lowering.bf16_tc_groups = true),
             ("VF_BF16_TC_TILES=1", &|p| p.lowering.bf16_tc_tiles = true),
+            ("VF_BF16_PTX_TC=1", &|p| p.lowering.bf16_ptx_tc = true),
+            ("VF_PTX_INT8_TC", &|p| p.lowering.int8_tc = true),
             ("VF_BF16_COLUMN=tree", &|p| p.lowering.bf16_column = Bf16Column::Tree),
             ("VF_BF16_ROW=tree", &|p| p.lowering.bf16_row = Bf16Row::Tree),
             ("VF_TRANSLATE=first", &|p| p.translate = Translate::First),
             ("VF_TRANSLATE=force", &|p| p.translate = Translate::Force),
+            ("VF_PAIR_TRANS_B", &|p| { p.lowering.pair_trans_b = true; p.pair_trans_b = true; }),
+            ("VF_AMPERE_EXTENDED", &|p| p.ampere_extended = true),
+            ("VF_LIST_SCHEDULE", &|p| p.list_schedule = true),
         ];
         for (name, change) in changing {
             let mut policy = with(change);
