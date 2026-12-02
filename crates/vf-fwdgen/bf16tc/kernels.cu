@@ -2658,8 +2658,17 @@ static __device__ __forceinline__ float fused_epilogue_val(
 {
     const long long cidx = p.d_trans ? ((long long)r * p.ldc + c) : ((long long)c * p.ldc + r);
     if constexpr (MODE_KIND == 0) {
-        const int iacc = f32_to_i32_exact(acc_val);
-        float v = __fmul_rn(alpha_f, (float)iacc);
+        float v;
+        if (p.a_scale_mode || p.b_scale_mode) {
+            const float sa = p.a_scale_mode == 1 ? __ldg(p.scale_a)
+                             : p.a_scale_mode == 2 ? __ldg(p.scale_a + r) : 1.0f;
+            const float sb = p.b_scale_mode == 1 ? __ldg(p.scale_b)
+                             : p.b_scale_mode == 2 ? __ldg(p.scale_b + c) : 1.0f;
+            v = __fmul_rn(__fmul_rn(alpha_f, __fmul_rn(sa, sb)), acc_val);
+        } else {
+            const int iacc = f32_to_i32_exact(acc_val);
+            v = __fmul_rn(alpha_f, (float)iacc);
+        }
         if (readc) v = __fmaf_rn(beta_f, rd_i8_c_elem(Cb, p.c_dtype, cidx), v);
         if (p.btype >= 0 && bias_b) v = __fadd_rn(v, rd_any_bias(bias_b, p.btype, p.bias_col ? c : r));
         if (p.act) v = apply_act(v, p.act);
@@ -4275,10 +4284,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) vf_univ_splitk_reduce(VfFus
                     if (beta_i != 0 && Cb) res += (unsigned)beta_i * (unsigned)reinterpret_cast<const int *>(Cb)[cidx];
                     reinterpret_cast<int *>(Db)[didx] = (int)res;
                 } else {
-                    float v = __fmul_rn(alpha_f, (float)s_i);
-                    if (readc) v = __fmaf_rn(beta_f, rd_i8_c_elem(Cb, p.c_dtype, cidx), v);
-                    if (p.btype >= 0 && bias_b) v = __fadd_rn(v, rd_any_bias(bias_b, p.btype, p.bias_col ? j : i));
-                    if (p.act) v = apply_act(v, p.act);
+                    const float v = fused_epilogue_val<0, false>(p, Cb, bias_b, NULL, NULL, alpha_f, beta_f, readc, sc_val, sd_val, i, j, (float)s_i, amax_bits);
                     store_one_d<0>(Db, p.out_dtype, didx, v);
                 }
             } else if (mode_kind == 1) {

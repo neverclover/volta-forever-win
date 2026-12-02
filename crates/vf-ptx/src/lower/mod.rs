@@ -554,7 +554,11 @@ pub(crate) fn body_reporting_shared(
                 }
             }
         }
-        if int8_dst_regs.len() > 96 {
+        let max_dst_regs: usize = std::env::var("VF_PTX_INT8_TC_MAX_REGS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(96);
+        if int8_dst_regs.len() > max_dst_regs {
             Options {
                 int8_tc: false,
                 ..options

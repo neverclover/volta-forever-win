@@ -545,7 +545,12 @@ impl<'a> Body<'a> {
         b_elem: ByteElement,
         int8_sat: Option<bool>,
     ) {
-        let can_chain_i8 = self.distinct_int8_pairs <= 12
+        let in_place_or_zero = cx_regs
+            .iter()
+            .zip(x_regs)
+            .chain(cy_regs.iter().zip(y_regs))
+            .all(|(&c, &d)| c == d || c == "0f00000000");
+        let can_chain_i8 = in_place_or_zero
             && matches!(int8_sat, Some(satfinite) if !satfinite || self.options.fast_int8_sat);
         let mut strict_sat_acc: Option<[String; 8]> = None;
         let (accumulators, initial, mut first) = if can_chain_i8 {
@@ -608,8 +613,8 @@ impl<'a> Body<'a> {
             )
         };
 
-        let max_a_slots = if self.distinct_int8_pairs > 12 { 1 } else { 4 };
-        let max_b_slots = if self.distinct_int8_pairs > 12 { 0 } else { 2 };
+        let max_a_slots = if self.distinct_int8_pairs > 24 { 1 } else { 4 };
+        let max_b_slots = if self.distinct_int8_pairs > 12 { 1 } else { 2 };
         let cur_idx = self.current_index;
         for (f, &(a, b, a_ld, b_ld, _)) in operands.iter().enumerate() {
             let later_a = self.plan.pairs.has_later_q_rows.contains(&(cur_idx, f));

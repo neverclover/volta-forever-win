@@ -3138,57 +3138,27 @@ fn emit_imma_168(
     let b_w = if k32 { 2u32 } else { 1 };
     let zero_c = rc == 255;
 
-    if ctx.int8_sass_tc && !sat {
-        let top_clobbers_bot = [ra + 1, rb]
-            .into_iter()
-            .chain(k32.then_some(ra + 3))
-            .chain(k32.then_some(rb + 1))
-            .chain((!zero_c).then_some(rc + 2))
-            .chain((!zero_c).then_some(rc + 3))
-            .any(|r| r == rd || r == rd + 1);
-        let s = ctx.scratch_n(if top_clobbers_bot { 14 } else { 12 })?;
+    if ctx.int8_sass_tc {
+        let s = ctx.scratch_n(16)?;
         let mut out = Vec::new();
-        let (c_top0, c_top1) = if zero_c { (255, 255) } else { (rc, rc + 1) };
-        let (c_bot0, c_bot1) = if zero_c { (255, 255) } else { (rc + 2, rc + 3) };
-        let (top_d0, top_d1) = if top_clobbers_bot {
-            (s + 12, s + 13)
+        let slices: &[(u32, u32, u32)] = if k32 {
+            &[(ra, ra + 1, rb), (ra + 2, ra + 3, rb + 1)]
         } else {
-            (rd, rd + 1)
+            &[(ra, ra + 1, rb)]
         };
-        let top_slices: &[(u32, u32)] = if k32 {
-            &[(ra, rb), (ra + 2, rb + 1)]
-        } else {
-            &[(ra, rb)]
-        };
-        let bot_slices: &[(u32, u32)] = if k32 {
-            &[(ra + 1, rb), (ra + 3, rb + 1)]
-        } else {
-            &[(ra + 1, rb)]
-        };
-        matrix::emit_imma_88k_tc(
-            &mut out, i, wait, lane, s, top_slices, c_top0, c_top1, top_d0, top_d1, a_signed, b_signed,
-        )?;
-        matrix::emit_imma_88k_tc(
+        matrix::emit_imma_168_tc(
             &mut out,
             i,
-            0,
+            wait,
             lane,
             s,
-            bot_slices,
-            c_bot0,
-            c_bot1,
-            rd + 2,
-            rd + 3,
+            slices,
+            rc,
+            rd,
             a_signed,
             b_signed,
+            sat,
         )?;
-        if top_clobbers_bot {
-            for (dst_r, src_r) in [(rd, s + 12), (rd + 1, s + 13)] {
-                let mov = assemble("mov__RRR_RR", &[("Rd", Int(dst_r)), ("Rb", Int(src_r))])
-                    .ok_or_else(|| Refused("cannot assemble MOV for IMMA.168 TC".into()))?;
-                out.push(Item::new(mov, i, "sm80: imma168 tc copy top", true));
-            }
-        }
         return Ok(out);
     }
 

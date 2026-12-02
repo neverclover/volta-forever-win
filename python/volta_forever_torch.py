@@ -18,12 +18,14 @@ Supported scaling & epilogue modes (PyTorch 2.4-2.14, TorchAO, vLLM, SGLang, Dee
     `out_dtype` (`float16`, `bfloat16`, `float32`, `float8_e4m3fn`, `float8_e5m2`), 2D & batched 3D+!
 """
 
+import collections
 import ctypes
 import functools
 import math
 import os
 import sys
 import threading
+import weakref
 
 # ---- CUDA / cuBLASLt ABI constants (matching CUDA 12.9 / 13.x cublasLt.h) --------------------
 
@@ -232,6 +234,26 @@ class _TLSScratch(object):
         self.p_fast_accum = ctypes.cast(ctypes.pointer(self.fast_accum), ctypes.c_void_p)
 
 
+_VOLTA_DEV_CACHE = {}
+
+
+def _is_volta_gpu(torch_mod, device):
+    """True when `device` is a Volta GPU (sm_70 / Tesla V100 / Titan V), even under VF_CAP spoofing."""
+    if device.type != "cuda":
+        return False
+    idx = device.index if device.index is not None else torch_mod.cuda.current_device()
+    v = _VOLTA_DEV_CACHE.get(idx)
+    if v is None:
+        try:
+            name = torch_mod.cuda.get_device_name(idx).lower()
+            cap = torch_mod.cuda.get_device_capability(idx)
+            v = (cap == (7, 0)) or ("v100" in name) or ("titan v" in name) or ("gv100" in name) or ("volta" in name)
+        except Exception:  # noqa: BLE001
+            v = False
+        _VOLTA_DEV_CACHE[idx] = v
+    return v
+
+
 def _should_use_v100_bridge(torch_mod, device):
     if device.type != "cuda":
         return False
@@ -358,6 +380,18 @@ def _exec_scaled_mm(
         raise RuntimeError("volta-forever: _scaled_mm expects at least 2D tensors")
     if mat_a.device != mat_b.device or mat_a.device.type != "cuda":
         raise RuntimeError("volta-forever: _scaled_mm operands must be on the same CUDA device")
+    for _aux_name, _aux_t in (
+        ("scale_a", scale_a),
+        ("scale_b", scale_b),
+        ("bias", bias),
+        ("scale_result", scale_result),
+        ("out", out_tensor),
+    ):
+        if _aux_t is not None and _aux_t.device != mat_a.device:
+            raise RuntimeError(
+                "volta-forever: _scaled_mm %s on %s must match operand device %s"
+                % (_aux_name, _aux_t.device, mat_a.device)
+            )
 
     ta_code = in_map.get(mat_a.dtype)
     tb_code = in_map.get(mat_b.dtype)
@@ -450,10 +484,10 @@ def _exec_scaled_mm(
 
     # Scales: A_lt corresponds to mat_b (outer dim N), B_lt corresponds to mat_a (outer dim M).
     is_int8 = (ta_code == CUDA_R_8I and tb_code == CUDA_R_8I)
-    if not is_int8:
+    if (not is_int8) or (td_code != CUDA_R_32I and (scale_a is not None or scale_b is not None)):
         sb_keep, sb_ptr, sb_mode = _prepare_scale(torch_mod, scale_b, n, k, True)
         sa_keep, sa_ptr, sa_mode = _prepare_scale(torch_mod, scale_a, m, k, False)
-        if scale_result is not None:
+        if not is_int8 and scale_result is not None:
             sr_keep = scale_result if scale_result.dtype == torch_mod.float32 else scale_result.to(torch_mod.float32)
             if not sr_keep.is_contiguous():
                 sr_keep = sr_keep.contiguous()
@@ -521,20 +555,20 @@ def _exec_scaled_mm(
         sc.i32_tmp.value = bias_dtype_code
         _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, sc.p_i32, 4)
 
+    # Remember: A_lt is mat_b (so A_SCALE <- sb), B_lt is mat_a (so B_SCALE <- sa)!
+    if sb_ptr:
+        sc.ptr_tmp.value = sb_ptr
+        _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sc.p_ptr, ctypes.sizeof(ctypes.c_void_p))
+        if sb_mode != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F:
+            sc.i32_tmp.value = sb_mode
+            _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, sc.p_i32, 4)
+    if sa_ptr:
+        sc.ptr_tmp.value = sa_ptr
+        _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sc.p_ptr, ctypes.sizeof(ctypes.c_void_p))
+        if sa_mode != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F:
+            sc.i32_tmp.value = sa_mode
+            _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, sc.p_i32, 4)
     if not is_int8:
-        # Remember: A_lt is mat_b (so A_SCALE <- sb), B_lt is mat_a (so B_SCALE <- sa)!
-        if sb_ptr:
-            sc.ptr_tmp.value = sb_ptr
-            _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sc.p_ptr, ctypes.sizeof(ctypes.c_void_p))
-            if sb_mode != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F:
-                sc.i32_tmp.value = sb_mode
-                _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, sc.p_i32, 4)
-        if sa_ptr:
-            sc.ptr_tmp.value = sa_ptr
-            _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sc.p_ptr, ctypes.sizeof(ctypes.c_void_p))
-            if sa_mode != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F:
-                sc.i32_tmp.value = sa_mode
-                _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, sc.p_i32, 4)
         if sr_ptr:
             sc.ptr_tmp.value = sr_ptr
             _LT.LtDescSet(sc.p_desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, sc.p_ptr, ctypes.sizeof(ctypes.c_void_p))
@@ -571,24 +605,25 @@ def _exec_scaled_mm(
         p_beta = sc.p_beta_f
 
     d_ptr = ctypes.c_void_p(out.data_ptr())
-    st = _LT.LtMatmul(
-        lt_handle,
-        sc.p_desc,
-        p_alpha,
-        ctypes.c_void_p(b_keep.data_ptr()),
-        sc.p_la,
-        ctypes.c_void_p(a_keep.data_ptr()),
-        sc.p_lb,
-        p_beta,
-        d_ptr,
-        sc.p_ld,
-        d_ptr,
-        sc.p_ld,
-        None,
-        None,
-        0,
-        stream_ptr,
-    )
+    with torch_mod.cuda.device(dev_idx):
+        st = _LT.LtMatmul(
+            lt_handle,
+            sc.p_desc,
+            p_alpha,
+            ctypes.c_void_p(b_keep.data_ptr()),
+            sc.p_la,
+            ctypes.c_void_p(a_keep.data_ptr()),
+            sc.p_lb,
+            p_beta,
+            d_ptr,
+            sc.p_ld,
+            d_ptr,
+            sc.p_ld,
+            None,
+            None,
+            0,
+            stream_ptr,
+        )
     # Keep temporary tensor views alive until cublasLtMatmul has enqueued work on the CUDA stream.
     _ = (a_keep, b_keep, sa_keep, sb_keep, sr_keep, bias_keep)
     if st != CUBLAS_STATUS_SUCCESS:
@@ -619,6 +654,10 @@ def _safe_eager_scaled_mm(
     bf = mat_b.to(torch_mod.float32)
     if scale_a is not None:
         sa = scale_a.to(torch_mod.float32)
+        if sa.ndim == 1 and sa.numel() == af.shape[-2]:
+            sa = sa.unsqueeze(-1)
+        elif sa.ndim == 2 and sa.shape == (1, af.shape[-2]) and af.shape[-2] != af.shape[-1]:
+            sa = sa.t()
         if sa.ndim == 2 and sa.shape[0] != af.shape[-2] and (af.shape[-2] + 127) // 128 == sa.shape[0]:
             sa = sa.repeat_interleave(128, dim=0)[: af.shape[-2]]
         if sa.ndim == 2 and sa.shape[1] != af.shape[-1] and (af.shape[-1] + 127) // 128 == sa.shape[1]:
@@ -626,6 +665,10 @@ def _safe_eager_scaled_mm(
         af = af * sa
     if scale_b is not None:
         sb = scale_b.to(torch_mod.float32)
+        if sb.ndim == 1 and sb.numel() == bf.shape[-1]:
+            sb = sb.unsqueeze(0)
+        elif sb.ndim == 2 and sb.shape == (bf.shape[-1], 1) and bf.shape[-2] != bf.shape[-1]:
+            sb = sb.t()
         if sb.ndim == 2 and sb.shape[0] != bf.shape[-2] and (bf.shape[-2] + 127) // 128 == sb.shape[0]:
             sb = sb.repeat_interleave(128, dim=0)[: bf.shape[-2]]
         if sb.ndim == 2 and sb.shape[1] != bf.shape[-1] and (bf.shape[-1] + 127) // 128 == sb.shape[1]:
@@ -738,11 +781,17 @@ def install(torch_mod):
         if extra_args or extra_kwargs or not getattr(self, "is_cuda", False) or not _should_use_v100_bridge(torch_mod, self.device):
             if out_kw is not None:
                 extra_kwargs["out"] = out_kw
+            if extra_args:
+                return orig_scaled_mm(
+                    self, mat2, scale_a, scale_b,
+                    bias, scale_result, out_dtype, use_fast_accum,
+                    *extra_args, **extra_kwargs,
+                )
             return orig_scaled_mm(
                 self, mat2, scale_a, scale_b,
                 bias=bias, scale_result=scale_result,
                 out_dtype=out_dtype, use_fast_accum=use_fast_accum,
-                *extra_args, **extra_kwargs,
+                **extra_kwargs,
             )
         if compiled_op is not None and out_kw is None and not returns_tuple and _is_compiling():
             return compiled_op(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum)
@@ -961,4 +1010,1976 @@ def install(torch_mod):
         except Exception:  # noqa: BLE001
             pass
 
+    # Universal Volta sm_70 HMMA.884 FlashAttention-2 hook on torch.nn.functional.scaled_dot_product_attention
+    # (dense & causal, D=64/128, FP16/BF16, GQA, inference-only with full autograd/mask/dropout/device guards).
+    if (
+        os.environ.get("VF_SAFE") != "1"
+        and os.environ.get("VF_SM70_FLASH_ATTN", "1").strip() != "0"
+        and os.environ.get("VF_UNIVERSAL_SDPA", "1").strip() != "0"
+    ):
+        _install_universal_sdpa(torch_mod, _is_compiling)
+
     torch_mod._volta_forever_scaled_mm_installed = True
+
+
+def _fa_align_4d(x):
+    if x.stride(3) != 1 or (x.data_ptr() % 16) != 0:
+        return x.contiguous()
+    if (
+        (x.shape[0] > 1 and (x.stride(0) % 8) != 0)
+        or (x.shape[1] > 1 and (x.stride(1) % 8) != 0)
+        or (x.shape[2] > 1 and (x.stride(2) % 8) != 0)
+    ):
+        return x.contiguous()
+    return x
+
+
+def _install_universal_sdpa(torch_mod, is_compiling_fn):
+    """Hook torch.nn.functional.scaled_dot_product_attention to dispatch Volta V100 inference
+    calls (dense & causal, D=64/128, FP16/BF16, GQA) to vf_flash_attn_sm70.dll."""
+    try:
+        nn_mod = getattr(torch_mod, "nn", None)
+        F_mod = getattr(nn_mod, "functional", None)
+        orig_sdpa = getattr(F_mod, "scaled_dot_product_attention", None)
+    except Exception:  # noqa: BLE001
+        return
+    if orig_sdpa is None or getattr(F_mod, "_volta_forever_sdpa_installed", False):
+        return
+
+    fa_min_seq = int(os.environ.get("VF_SM70_FA_MIN_SEQ", "256"))
+    _sdpa_said = [False]
+
+    @functools.wraps(orig_sdpa)
+    def _vf_scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        attn_mask=None,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=None,
+        enable_gqa=False,
+        **extra_kwargs,
+    ):
+        if (
+            attn_mask is None
+            and dropout_p == 0.0
+            and not extra_kwargs
+            and os.environ.get("VF_SAFE") != "1"
+            and os.environ.get("VF_SM70_FLASH_ATTN", "1").strip() != "0"
+            and not is_compiling_fn()
+            and not (
+                torch_mod.is_grad_enabled()
+                and (query.requires_grad or key.requires_grad or value.requires_grad)
+            )
+            and query.dim() == 4
+            and key.dim() == 4
+            and value.dim() == 4
+            and query.is_cuda
+            and key.is_cuda
+            and value.is_cuda
+            and query.device == key.device
+            and query.device == value.device
+            and query.dtype in (torch_mod.float16, torch_mod.bfloat16)
+            and key.dtype == query.dtype
+            and value.dtype == query.dtype
+            and _is_volta_gpu(torch_mod, query.device)
+        ):
+            b, hq, sq, d = query.shape
+            bk, hkv, skv, dk = key.shape
+            if (
+                d in (64, 128)
+                and dk == d
+                and bk == b
+                and value.shape == key.shape
+                and hq > 0
+                and hkv > 0
+                and (hq == hkv or (enable_gqa and (hq % hkv) == 0))
+                and b * hq <= 65535
+                and sq >= fa_min_seq
+                and skv >= fa_min_seq
+            ):
+                fa_fn = _load_sm70_flash_attn()
+                if fa_fn is not None:
+                    q_4d = _fa_align_4d(query)
+                    k_4d = _fa_align_4d(key)
+                    v_4d = _fa_align_4d(value)
+                    out = torch_mod.empty((b, hq, sq, d), device=q_4d.device, dtype=q_4d.dtype)
+                    sc = float(scale) if scale is not None else (1.0 / math.sqrt(d))
+                    is_bf16 = 1 if q_4d.dtype == torch_mod.bfloat16 else 0
+                    fp32_acc = 1 if is_causal else (0 if os.environ.get("VF_SM70_FA_FP32_ACC", "1").strip() == "0" else 1)
+                    with torch_mod.cuda.device(q_4d.device):
+                        stream = torch_mod.cuda.current_stream(q_4d.device).cuda_stream
+                        rc = fa_fn(
+                            q_4d.data_ptr(), k_4d.data_ptr(), v_4d.data_ptr(), out.data_ptr(),
+                            int(b), int(hq), int(hkv), int(sq), int(skv), int(d),
+                            int(q_4d.stride(0)), int(q_4d.stride(1)), int(q_4d.stride(2)),
+                            int(k_4d.stride(0)), int(k_4d.stride(1)), int(k_4d.stride(2)),
+                            int(v_4d.stride(0)), int(v_4d.stride(1)), int(v_4d.stride(2)),
+                            int(hq * sq * d), int(sq * d), int(d),
+                            is_bf16, fp32_acc, 1 if is_causal else 0, sc, stream,
+                        )
+                    if rc == 0:
+                        if not _sdpa_said[0]:
+                            _sdpa_said[0] = True
+                            sys.stderr.write(
+                                "[volta-forever] Universal F.scaled_dot_product_attention sm_70 FA2 ACTIVE "
+                                "(causal=%s, acc=%s, shape=(%d,%d,%d,%d), hkv=%d, dtype=%s)\n"
+                                % (bool(is_causal), "FP32" if fp32_acc else "FP16", b, hq, sq, d, hkv, q_4d.dtype)
+                            )
+                        return out
+        call_kwargs = dict(extra_kwargs)
+        if enable_gqa:
+            call_kwargs["enable_gqa"] = enable_gqa
+        return orig_sdpa(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            **call_kwargs,
+        )
+
+    _vf_scaled_dot_product_attention._volta_forever_orig = orig_sdpa
+    F_mod.scaled_dot_product_attention = _vf_scaled_dot_product_attention
+    F_mod._volta_forever_sdpa_installed = True
+
+
+def install_comfy_kitchen(ck_cuda):
+    """Universal Tesla V100 optimizations for comfy_kitchen.backends.cuda (disabled under VF_SAFE=1):
+    1. When VF_CUBLAS_INT8_TC_FAST=1 (and VF_COMFY_INT8_FAST != '0'):
+       - Avoid routing QKV/FFN (N >= 2*K) into emulated Turing sm_75 IMMA (cutlass_turing_int8_dequant),
+         which runs at ~48 T on V100 vs ~84 T on Volta FP16 Tensor Cores.
+       - Replace the 2-pass cublas_gemm_int8 (huge INT32 temp buffer) + dequantize_int8_linear with
+         a single-pass fused scaled INT8 Tensor Core call via torch._scaled_mm -> vf_cublas_bf16.dll
+         (zero INT32 scratch allocation, saving 528MB-1GB VRAM on large DiTs!).
+    2. When VF_SOL_ATTN=1 or VF_SOL_TAU is set:
+       - Lift the Python cap < (8, 0) guard on sol_attn / sol_attn_is_available since vf-sass
+         translates the sm_80 sol_attn cubin cleanly on V100 (cos >= 0.99994).
+    """
+    if os.environ.get("VF_SAFE") == "1":
+        return
+    if getattr(ck_cuda, "_volta_forever_ck_installed", False):
+        return
+    try:
+        import torch as _t
+    except Exception:  # noqa: BLE001
+        return
+
+    # 1. Single-pass fused Volta INT8 Tensor Core for comfy_kitchen.int8_linear
+    if (
+        os.environ.get("VF_CUBLAS_INT8_TC_FAST", "0").strip() == "1"
+        and os.environ.get("VF_COMFY_INT8_FAST", "1").strip() != "0"
+    ):
+        try:
+            ck_cuda._prefer_turing_fused_int8 = lambda m, n, k: False
+            _orig_int8_linear = ck_cuda.int8_linear
+            _fused_enabled = os.environ.get("VF_COMFY_INT8_FUSED", "1").strip() != "0"
+
+            if _fused_enabled:
+                @functools.wraps(_orig_int8_linear)
+                def _vf_int8_linear(
+                    x,
+                    weight,
+                    weight_scale,
+                    bias=None,
+                    out_dtype=None,
+                    convrot=False,
+                    convrot_groupsize=256,
+                    input_act=None,
+                    input_act_weight=None,
+                    input_act_eps=0.0,
+                    residual=None,
+                    residual_scale=None,
+                ):
+                    if not x.is_cuda or residual is not None:
+                        return _orig_int8_linear(
+                            x, weight, weight_scale, bias=bias, out_dtype=out_dtype,
+                            convrot=convrot, convrot_groupsize=convrot_groupsize,
+                            input_act=input_act, input_act_weight=input_act_weight,
+                            input_act_eps=input_act_eps, residual=residual,
+                            residual_scale=residual_scale,
+                        )
+                    target_dt = out_dtype or x.dtype
+                    if target_dt not in (_t.float16, _t.bfloat16, _t.float32):
+                        return _orig_int8_linear(
+                            x, weight, weight_scale, bias=bias, out_dtype=out_dtype,
+                            convrot=convrot, convrot_groupsize=convrot_groupsize,
+                            input_act=input_act, input_act_weight=input_act_weight,
+                            input_act_eps=input_act_eps,
+                        )
+                    orig_shape = x.shape
+                    x_2d = x if (x.dim() == 2 and x.is_contiguous()) else x.reshape(-1, x.shape[-1]).contiguous()
+                    m = x_2d.shape[0]
+                    if m < 4:
+                        return _orig_int8_linear(
+                            x, weight, weight_scale, bias=bias, out_dtype=out_dtype,
+                            convrot=convrot, convrot_groupsize=convrot_groupsize,
+                            input_act=input_act, input_act_weight=input_act_weight,
+                            input_act_eps=input_act_eps,
+                        )
+                    if not weight.is_contiguous():
+                        weight = weight.contiguous()
+                    stream_ptr = _t.cuda.current_stream(x.device).cuda_stream
+                    k_act = x_2d.shape[-1] // ck_cuda._input_act_width(input_act)
+                    _fused_convrot_ok = (
+                        convrot
+                        and convrot_groupsize == 256
+                        and k_act % 256 == 0
+                        and 256 <= k_act <= ck_cuda._CONVROT_FUSED_MAX_K
+                        and ck_cuda._convrot_fused_shared_memory_fits(x_2d, k_act, convrot_groupsize)
+                    )
+                    if input_act not in (None, "none") and not _fused_convrot_ok:
+                        x_2d = ck_cuda._apply_input_act(x_2d, input_act, input_act_weight, input_act_eps)
+                        input_act = None
+                    k = k_act
+                    n, k_w = weight.shape
+                    if k != k_w:
+                        return _orig_int8_linear(
+                            x, weight, weight_scale, bias=bias, out_dtype=out_dtype,
+                            convrot=convrot, convrot_groupsize=convrot_groupsize,
+                            input_act=input_act, input_act_weight=input_act_weight,
+                            input_act_eps=input_act_eps,
+                        )
+                    if convrot:
+                        if _fused_convrot_ok:
+                            x_qdata = _t.empty((m, k), dtype=_t.int8, device=x.device)
+                            x_scale = _t.empty((m, 1), dtype=_t.float32, device=x.device)
+                            act_w = ck_cuda._act_weight_arg(input_act, input_act_weight, x.device, x_2d.dtype)
+                            ck_cuda._C.quantize_int8_rowwise_convrot64(
+                                ck_cuda._wrap_for_dlpack(x_2d),
+                                ck_cuda._wrap_for_dlpack(x_qdata),
+                                ck_cuda._wrap_for_dlpack(x_scale),
+                                convrot_groupsize,
+                                False,
+                                ck_cuda._input_act_code(input_act),
+                                0,
+                                ck_cuda._wrap_for_dlpack(act_w),
+                                float(input_act_eps),
+                                stream_ptr,
+                            )
+                        elif ck_cuda._should_use_convrot_fused_kernel(x_2d, k, convrot_groupsize):
+                            x_qdata, x_scale = ck_cuda.quantize_int8_rowwise_convrot(x_2d, convrot_groupsize)
+                        else:
+                            h = ck_cuda._build_hadamard(convrot_groupsize, device=x_2d.device, dtype=x_2d.dtype)
+                            x_qdata, x_scale = ck_cuda.quantize_and_rotate_rowwise(x_2d, h, convrot_groupsize)
+                    else:
+                        x_qdata = _t.empty((m, k), dtype=_t.int8, device=x.device)
+                        x_scale = _t.empty((m, 1), dtype=_t.float32, device=x.device)
+                        ck_cuda._C.quantize_int8_rowwise(
+                            ck_cuda._wrap_for_dlpack(x_2d),
+                            ck_cuda._wrap_for_dlpack(x_qdata),
+                            ck_cuda._wrap_for_dlpack(x_scale),
+                            False,
+                            0,
+                            stream_ptr,
+                        )
+                    ws = ck_cuda._int8_weight_scale_arg(weight_scale, x.device)
+                    ws_arg = ws.view(1, n) if ws.numel() == n else ws.view(1)
+                    b_arg = None
+                    if bias is not None:
+                        b_arg = ck_cuda._gemm_vector_arg(bias, x.device, target_dt)
+                    out = _t._scaled_mm(
+                        x_qdata,
+                        weight.t(),
+                        scale_a=x_scale,
+                        scale_b=ws_arg,
+                        bias=b_arg,
+                        out_dtype=target_dt,
+                    )
+                    return out if len(orig_shape) == 2 else out.reshape(*orig_shape[:-1], n)
+
+                ck_cuda.int8_linear = _vf_int8_linear
+                # Also update comfy_kitchen registry binding if already registered
+                try:
+                    import comfy_kitchen as _ck
+                    _reg = getattr(_ck, "registry", None)
+                    _bmap = getattr(_reg, "_backends", None) if _reg is not None else None
+                    if isinstance(_bmap, dict) and "cuda" in _bmap:
+                        _funcs = getattr(_bmap["cuda"], "functions", None)
+                        if isinstance(_funcs, dict) and "int8_linear" in _funcs:
+                            _funcs["int8_linear"] = _vf_int8_linear
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2. Unlock comfy_kitchen.sol_attn & sol_attn_chunked (originally sm_80+) on V100 via vf-sass
+    #    Enabled by default (disable with VF_SOL_ATTN=0 or VF_SAFE=1) so ComfyUI's official
+    #    BlockSparseAttention node (SOL-Attn / SLA / FastH3-VSA) works natively on V100!
+    if os.environ.get("VF_SOL_ATTN", "1").strip() != "0":
+        try:
+            def _vf_check_sol_args(device, sink_blocks, sink_q, topk_ratio, **tensors):
+                check = ck_cuda.sol_attn_common_call_rule(
+                    {"sink_blocks": sink_blocks, "sink_q": sink_q, "topk_ratio": topk_ratio, **tensors}
+                )
+                if not check.success:
+                    raise ValueError(f"sol_attn: {check.failed_param}: {check.failure_reason}")
+
+            ck_cuda._check_sol_args = _vf_check_sol_args
+            _unlock_comfy_kitchen_sol_registry()
+        except Exception:  # noqa: BLE001
+            pass
+
+    ck_cuda._volta_forever_ck_installed = True
+
+
+def _unlock_comfy_kitchen_sol_registry():
+    """Lift frozen FunctionConstraints.min_compute_capability=(8, 0) -> (7, 0) for sol_attn on V100."""
+    try:
+        from comfy_kitchen.registry import registry as _reg
+        unlocked = False
+        for _k in ("sol_attn", "sol_attn_chunked"):
+            _c = _reg.get_constraints("cuda", _k)
+            if _c is not None and getattr(_c, "min_compute_capability", None) is not None:
+                if _c.min_compute_capability > (7, 0):
+                    object.__setattr__(_c, "min_compute_capability", (7, 0))
+                    unlocked = True
+        if unlocked and not getattr(sys, "_vf_sol_unlocked_said", False):
+            sys._vf_sol_unlocked_said = True
+            sys.stderr.write(
+                "[volta-forever] comfy_kitchen.sol_attn unlocked on V100 (BlockSparseAttention: SOL-Attn / SLA / VSA ready)\n"
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def install_comfy_kitchen_root(ck_mod):
+    """Post-import hook on comfy_kitchen top-level package so registry constraints are unlocked
+    right after comfy_kitchen registers its CUDA backend."""
+    if os.environ.get("VF_SAFE") == "1" or os.environ.get("VF_SOL_ATTN", "1").strip() == "0":
+        return
+    _unlock_comfy_kitchen_sol_registry()
+    try:
+        import comfy_kitchen.backends.cuda as _ck_cuda
+        install_comfy_kitchen(_ck_cuda)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_SM70_FA_STATE = {"tried": False, "fn": None, "path": None}
+
+
+def _load_sm70_flash_attn():
+    """Lazily load native Volta sm_70 HMMA.884 FlashAttention-2 DLL (vf_flash_attn_sm70.dll).
+    Returns a callable taking `(..., is_bf16, fp32_acc, is_causal, scale, stream)`."""
+    if _SM70_FA_STATE["tried"]:
+        return _SM70_FA_STATE["fn"]
+    _SM70_FA_STATE["tried"] = True
+    try:
+        import ctypes as _ct
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = []
+        env_p = os.environ.get("VF_FLASH_ATTN_DLL", "").strip()
+        if env_p:
+            candidates.append(env_p)
+        candidates.append(os.path.join(os.path.dirname(here), "forward", "vf_flash_attn_sm70.dll"))
+        candidates.append(os.path.join(os.path.dirname(here), "dist", "win", "forward", "vf_flash_attn_sm70.dll"))
+        base_args = [
+            _ct.c_void_p, _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
+            _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
+            _ct.c_longlong, _ct.c_longlong, _ct.c_longlong,
+            _ct.c_longlong, _ct.c_longlong, _ct.c_longlong,
+            _ct.c_longlong, _ct.c_longlong, _ct.c_longlong,
+            _ct.c_longlong, _ct.c_longlong, _ct.c_longlong,
+        ]
+        for p in candidates:
+            if p and os.path.isfile(p):
+                dll = _ct.CDLL(p)
+                fn2 = getattr(dll, "vf_flash_attn_sm70_strided_ex2", None)
+                if fn2 is not None:
+                    fn2.argtypes = base_args + [_ct.c_int, _ct.c_int, _ct.c_int, _ct.c_float, _ct.c_void_p]
+                    fn2.restype = _ct.c_int
+                    _SM70_FA_STATE["fn"] = fn2
+                    _SM70_FA_STATE["path"] = p
+                    return fn2
+                fn = dll.vf_flash_attn_sm70_strided_ex
+                fn.argtypes = base_args + [_ct.c_int, _ct.c_int, _ct.c_float, _ct.c_void_p]
+                fn.restype = _ct.c_int
+
+                def _compat_ex2(
+                    q, k, v, o, b, hq, hkv, sq, skv, d,
+                    qbs, qhs, qrs, kbs, khs, krs, vbs, vhs, vrs, obs, ohs, ors,
+                    is_bf16, fp32_acc, is_causal, sc, stream, _fn=fn,
+                ):
+                    if is_causal:
+                        return -3
+                    return _fn(
+                        q, k, v, o, b, hq, hkv, sq, skv, d,
+                        qbs, qhs, qrs, kbs, khs, krs, vbs, vhs, vrs, obs, ohs, ors,
+                        is_bf16, fp32_acc, sc, stream,
+                    )
+
+                _SM70_FA_STATE["fn"] = _compat_ex2
+                _SM70_FA_STATE["path"] = p
+                return _compat_ex2
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def install_comfy_attention(attn_mod):
+    """ComfyUI Volta Attention Accelerator (disabled under VF_SAFE=1):
+    1. Opt-in SOL Sparse Attention when VF_SOL_TAU is set (e.g. VF_SOL_TAU=1.2).
+    2. Default-ON native Volta sm_70 HMMA.884 FlashAttention-2 (vf_flash_attn_sm70.dll,
+       disable via VF_SM70_FLASH_ATTN=0): 100% exact dense FlashAttention-2 for head_dim in
+       (64, 128), FP16/BF16 I/O, native GQA, ~58-60 TFLOPS vs PyTorch sm_75-emulated SDPA's
+       24 TFLOPS (2.4-2.7x faster, cos=0.99998+ vs FP32).
+    """
+    if os.environ.get("VF_SAFE") == "1":
+        return
+    if getattr(attn_mod, "_volta_forever_sol_installed", False):
+        return
+
+    tau_str = os.environ.get("VF_SOL_TAU", "").strip()
+    use_sol = bool(tau_str)
+    use_sm70_fa = os.environ.get("VF_SM70_FLASH_ATTN", "1").strip() != "0"
+    fa_fn = _load_sm70_flash_attn() if use_sm70_fa else None
+    if (not use_sol) and (fa_fn is None):
+        return
+
+    try:
+        import math as _math
+        import torch as _t
+        fa_min_seq = int(os.environ.get("VF_SM70_FA_MIN_SEQ", "256"))
+        tau = 0.0
+        min_seq = 1024
+        topk_ratio = 0.0
+        _ck_cuda = None
+        if use_sol:
+            tau = float(tau_str)
+            min_seq = int(os.environ.get("VF_SOL_MIN_SEQ", "1024"))
+            topk_str = os.environ.get("VF_SOL_TOPK", "0.0").strip()
+            topk_ratio = float(topk_str) if topk_str else 0.0
+            import comfy_kitchen.backends.cuda as _ck_cuda
+            install_comfy_kitchen(_ck_cuda)
+    except Exception:  # noqa: BLE001
+        if fa_fn is None:
+            return
+        use_sol = False
+
+    _orig_opt = getattr(attn_mod, "optimized_attention", None)
+    _orig_opt_masked = getattr(attn_mod, "optimized_attention_masked", None)
+    if _orig_opt is None:
+        return
+
+    _Container = getattr(attn_mod, "AttentionTensorContainer", None)
+    _sol_fired = [False]
+    _fa_fired = [False]
+
+    def _ensure_sol_aligned(x):
+        if x.stride(-1) != 1 or (x.data_ptr() % 16) != 0:
+            return x.contiguous()
+        for dim in range(3):
+            if x.shape[dim] > 1 and (x.stride(dim) % 8) != 0:
+                return x.contiguous()
+        return x
+
+    def _make_attn_wrapper(orig_fn):
+        @functools.wraps(orig_fn)
+        def _vf_optimized_attention(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+            q_arg, k_arg, v_arg = q, k, v
+            is_causal = bool(kwargs.get("causal", False) or kwargs.get("is_causal", False))
+            if mask is None:
+                q_t = q.tensor if (_Container is not None and isinstance(q, _Container)) else q
+                k_t = k.tensor if (_Container is not None and isinstance(k, _Container)) else k
+                v_t = v.tensor if (_Container is not None and isinstance(v, _Container)) else v
+                if (
+                    q_t is not None and k_t is not None and v_t is not None
+                    and q_t.is_cuda and k_t.is_cuda and v_t.is_cuda
+                    and q_t.device == k_t.device and q_t.device == v_t.device
+                    and q_t.dtype in (_t.float16, _t.bfloat16)
+                    and k_t.dtype == q_t.dtype and v_t.dtype == q_t.dtype
+                    and not (_t.is_grad_enabled() and (q_t.requires_grad or k_t.requires_grad or v_t.requires_grad))
+                    and _is_volta_gpu(_t, q_t.device)
+                ):
+                    in_dt = q_t.dtype
+                    # Path 1: Opt-in SOL Sparse Attention (when VF_SOL_TAU is explicitly set, non-causal)
+                    if (not is_causal) and use_sol and _ck_cuda is not None and not kwargs.get("enable_gqa", False):
+                        if skip_reshape and q_t.dim() == 4:
+                            b, h, s, d = q_t.shape
+                            if d == 128 and s >= min_seq and k_t.shape == q_t.shape and v_t.shape == q_t.shape:
+                                if _Container is not None:
+                                    if isinstance(q, _Container): q_t = q_arg = q.take()
+                                    if isinstance(k, _Container): k_t = k_arg = k.take()
+                                    if isinstance(v, _Container): v_t = v_arg = v.take()
+                                q_nhd = _ensure_sol_aligned(q_t.transpose(1, 2))
+                                k_nhd = _ensure_sol_aligned(k_t.transpose(1, 2))
+                                v_nhd = _ensure_sol_aligned(v_t.transpose(1, 2))
+                                if in_dt != _t.bfloat16:
+                                    q_nhd = q_nhd.to(_t.bfloat16)
+                                    k_nhd = k_nhd.to(_t.bfloat16)
+                                    v_nhd = v_nhd.to(_t.bfloat16)
+                                if not _sol_fired[0]:
+                                    _sol_fired[0] = True
+                                    sys.stderr.write("[volta-forever] SOL Sparse Attention active on shape %s (in=%s, tau=%.2f, topk=%.2f)\n" % (tuple(q_nhd.shape), in_dt, tau, topk_ratio))
+                                out = _ck_cuda.sol_attn(
+                                    q_nhd, k_nhd, v_nhd, tau=tau, topk_ratio=topk_ratio, scale=kwargs.get("scale")
+                                )
+                                if in_dt != _t.bfloat16:
+                                    out = out.to(in_dt)
+                                return out.transpose(1, 2) if skip_output_reshape else out.reshape(b, s, h * d)
+                        elif (not skip_reshape) and q_t.dim() == 3:
+                            b, s, hd = q_t.shape
+                            d = hd // heads
+                            if d == 128 and s >= min_seq and k_t.shape == q_t.shape and v_t.shape == q_t.shape:
+                                q_nhd = q_t.reshape(b, s, heads, d).contiguous()
+                                k_nhd = k_t.reshape(b, s, heads, d).contiguous()
+                                v_nhd = v_t.reshape(b, s, heads, d).contiguous()
+                                if in_dt != _t.bfloat16:
+                                    q_nhd = q_nhd.to(_t.bfloat16)
+                                    k_nhd = k_nhd.to(_t.bfloat16)
+                                    v_nhd = v_nhd.to(_t.bfloat16)
+                                out = _ck_cuda.sol_attn(
+                                    q_nhd, k_nhd, v_nhd, tau=tau, topk_ratio=topk_ratio, scale=kwargs.get("scale")
+                                )
+                                if in_dt != _t.bfloat16:
+                                    out = out.to(in_dt)
+                                return out.transpose(1, 2) if skip_output_reshape else out.reshape(b, s, hd)
+
+                    # Path 2: Native Volta sm_70 HMMA.884 FlashAttention-2 (zero-copy strided, dense & causal, D=64/128, FP16/BF16, GQA)
+                    if fa_fn is not None:
+                        q_4d = k_4d = v_4d = None
+                        if skip_reshape and q_t.dim() == 4 and k_t.dim() == 4 and v_t.dim() == 4:
+                            b, hq, sq, d = q_t.shape
+                            bk, hkv, skv, dk = k_t.shape
+                            if (
+                                d in (64, 128) and dk == d and bk == b
+                                and v_t.shape == k_t.shape
+                                and hq > 0 and hkv > 0 and (hq % hkv) == 0
+                                and b * hq <= 65535
+                                and sq >= fa_min_seq and skv >= fa_min_seq
+                            ):
+                                if _Container is not None:
+                                    if isinstance(q, _Container): q_t = q_arg = q.take()
+                                    if isinstance(k, _Container): k_t = k_arg = k.take()
+                                    if isinstance(v, _Container): v_t = v_arg = v.take()
+                                q_4d = _fa_align_4d(q_t)
+                                k_4d = _fa_align_4d(k_t)
+                                v_4d = _fa_align_4d(v_t)
+                        elif (not skip_reshape) and q_t.dim() == 3 and k_t.dim() == 3 and v_t.dim() == 3:
+                            b, sq, hd = q_t.shape
+                            if heads > 0 and (hd % heads) == 0:
+                                d = hd // heads
+                                bk, skv, hkd = k_t.shape
+                                if (
+                                    d in (64, 128) and bk == b and v_t.shape == k_t.shape
+                                    and (hkd % d) == 0
+                                    and b * heads <= 65535
+                                    and sq >= fa_min_seq and skv >= fa_min_seq
+                                ):
+                                    hkv = hkd // d
+                                    if hkv > 0 and (heads % hkv) == 0:
+                                        if _Container is not None:
+                                            if isinstance(q, _Container): q_t = q_arg = q.take()
+                                            if isinstance(k, _Container): k_t = k_arg = k.take()
+                                            if isinstance(v, _Container): v_t = v_arg = v.take()
+                                        hq = heads
+                                        # Zero-copy view [B, S, H*D] -> [B, H, S, D] when 16B-aligned (safe .reshape for non-contiguous!)
+                                        q_4d = _fa_align_4d(q_t.reshape(b, sq, hq, d).transpose(1, 2))
+                                        k_4d = _fa_align_4d(k_t.reshape(b, skv, hkv, d).transpose(1, 2))
+                                        v_4d = _fa_align_4d(v_t.reshape(b, skv, hkv, d).transpose(1, 2))
+                        if q_4d is not None:
+                            if skip_output_reshape:
+                                out = _t.empty((b, hq, sq, d), device=q_4d.device, dtype=in_dt)
+                                o_bs, o_hs, o_rs = hq * sq * d, sq * d, d
+                            else:
+                                # Write directly in [B, S, H*D] layout: zero post-transpose copy!
+                                out = _t.empty((b, sq, hq * d), device=q_4d.device, dtype=in_dt)
+                                o_bs, o_hs, o_rs = sq * hq * d, d, hq * d
+                            sc_arg = kwargs.get("scale", None)
+                            sc = float(sc_arg) if sc_arg is not None else (1.0 / _math.sqrt(d))
+                            is_bf16 = 1 if in_dt == _t.bfloat16 else 0
+                            fp32_acc = 1 if is_causal else (0 if os.environ.get("VF_SM70_FA_FP32_ACC", "1").strip() == "0" else 1)
+                            with _t.cuda.device(q_4d.device):
+                                stream = _t.cuda.current_stream(q_4d.device).cuda_stream
+                                rc = fa_fn(
+                                    q_4d.data_ptr(), k_4d.data_ptr(), v_4d.data_ptr(), out.data_ptr(),
+                                    int(b), int(hq), int(hkv), int(sq), int(skv), int(d),
+                                    int(q_4d.stride(0)), int(q_4d.stride(1)), int(q_4d.stride(2)),
+                                    int(k_4d.stride(0)), int(k_4d.stride(1)), int(k_4d.stride(2)),
+                                    int(v_4d.stride(0)), int(v_4d.stride(1)), int(v_4d.stride(2)),
+                                    int(o_bs), int(o_hs), int(o_rs),
+                                    is_bf16, fp32_acc, 1 if is_causal else 0, sc, stream,
+                                )
+                            if rc == 0:
+                                if not _fa_fired[0]:
+                                    _fa_fired[0] = True
+                                    sys.stderr.write(
+                                        "[volta-forever] Native Volta sm_70 HMMA.884 FlashAttention-2 ACTIVE "
+                                        "(zero-copy strided, causal=%s, acc=%s, shape=(%d,%d,%d,%d), hkv=%d, dtype=%s)\n"
+                                        % (is_causal, "FP32" if fp32_acc else "FP16", b, hq, sq, d, hkv, in_dt)
+                                    )
+                                if os.environ.get("VF_SM70_FA_VERIFY") == "1":
+                                    _fa_fired.append(1)
+                                    if len(_fa_fired) <= 6 or _fa_fired[-1] == 1:
+                                        _f32 = _t.nn.functional.scaled_dot_product_attention(
+                                            q_4d.float(),
+                                            k_4d.repeat_interleave(hq // hkv, dim=1).float() if hq != hkv else k_4d.float(),
+                                            v_4d.repeat_interleave(hq // hkv, dim=1).float() if hq != hkv else v_4d.float(),
+                                            is_causal=is_causal,
+                                            scale=sc,
+                                        )
+                                        _f32 = _f32 if skip_output_reshape else _f32.transpose(1, 2).reshape(b, sq, hq * d)
+                                        _of = out.float().reshape(-1)
+                                        _ff = _f32.reshape(-1)
+                                        _cos_o32 = _t.nn.functional.cosine_similarity(_of, _ff, dim=0).item()
+                                        _rel_o32 = (_of - _ff).abs().mean().item() / max(_ff.abs().mean().item(), 1e-8)
+                                        if len(_fa_fired) <= 6 or _cos_o32 < 0.9995:
+                                            sys.stderr.write(
+                                                "[vf-fa-verify #%02d] shape=%s o_vs_f32=%.6f(rel=%.5f) o_nan=%s\n"
+                                                % (len(_fa_fired)-1, tuple(q_4d.shape), _cos_o32, _rel_o32, bool(_t.isnan(_of).any()))
+                                            )
+                                        if len(_fa_fired) > 35:
+                                            _fa_fired[-1] = 0
+                                return out
+            return orig_fn(
+                q_arg, k_arg, v_arg, heads, mask=mask, attn_precision=attn_precision,
+                skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs,
+            )
+        return _vf_optimized_attention
+
+    attn_mod.optimized_attention = _make_attn_wrapper(_orig_opt)
+    if _orig_opt_masked is not None:
+        attn_mod.optimized_attention_masked = _make_attn_wrapper(_orig_opt_masked)
+    attn_mod._volta_forever_sol_installed = True
+    if use_sol:
+        sys.stderr.write(
+            "[volta-forever] ComfyUI SOL Sparse Attention enabled on V100 (tau=%.2f, topk=%.2f, min_seq=%d)\n"
+            % (tau, topk_ratio, min_seq)
+        )
+    if fa_fn is not None:
+        sys.stderr.write(
+            "[volta-forever] ComfyUI Native Volta sm_70 FlashAttention-2 enabled (D=64/128, FP16/BF16, GQA, min_seq=%d)\n"
+            % (fa_min_seq,)
+        )
+
+
+_VF_LORA_GPU_CACHE_MAX = 512
+_VF_LORA_GPU_CACHE = collections.OrderedDict()
+_VF_LORA_GPU_LOCK = threading.Lock()
+_VF_TEMP_LORA_TLS = threading.local()
+
+
+def _temp_lora_state():
+    st = getattr(_VF_TEMP_LORA_TLS, "state", None)
+    if st is None:
+        st = [0, {}]
+        _VF_TEMP_LORA_TLS.state = st
+    return st
+
+
+def _lora_cache_get(cache, ckey, ref_objs, is_lru=False):
+    entry = cache.get(ckey)
+    if entry is None:
+        return None
+    refs, val = entry
+    if len(refs) == len(ref_objs) and all(r() is obj for r, obj in zip(refs, ref_objs)):
+        if is_lru:
+            cache.move_to_end(ckey)
+        return val
+    # Stale entry from GC'd tensor whose id() was reused: evict immediately.
+    cache.pop(ckey, None)
+    return None
+
+
+def _lora_cache_put(cache, ckey, ref_objs, val, is_lru=False):
+    refs = tuple(weakref.ref(obj) for obj in ref_objs)
+    cache[ckey] = (refs, val)
+    if is_lru:
+        cache.move_to_end(ckey)
+        while len(cache) > _VF_LORA_GPU_CACHE_MAX:
+            cache.popitem(last=False)
+
+
+def _clear_lora_gpu_cache():
+    with _VF_LORA_GPU_LOCK:
+        _VF_LORA_GPU_CACHE.clear()
+    st = getattr(_VF_TEMP_LORA_TLS, "state", None)
+    if st is not None:
+        st[1].clear()
+
+
+def _logical_weight_shape(w):
+    """Return logical (out_features, in_features) even for packed sub-byte QuantizedTensors (NVFP4/W4A4)."""
+    params = getattr(w, "_params", None)
+    orig = getattr(params, "orig_shape", None) if params is not None else None
+    if orig is not None and len(orig) >= 2:
+        return int(orig[0]), int(orig[1])
+    return int(w.shape[0]), int(w.shape[1])
+
+
+def _extract_factorized_loras_from_patches(patches, expected_out, expected_in):
+    """Extract pure linear LoRA tuples (mat1_up, mat2_down, scale) from a ComfyUI patch list.
+    Returns None (fail-closed) if any patch is non-LoRA, DoRA, Tucker, offset, custom function,
+    or strength_model != 1.0."""
+    if not patches:
+        return None
+    items = []
+    for patch in patches:
+        if not isinstance(patch, tuple) or len(patch) < 5:
+            return None
+        strength_patch, adapter, strength_model, offset, func = patch[:5]
+        if float(strength_model) != 1.0 or offset is not None or func is not None:
+            return None
+        if getattr(adapter, "name", None) != "lora" or not hasattr(adapter, "weights"):
+            return None
+        w = adapter.weights
+        if not isinstance(w, tuple) or len(w) < 6:
+            return None
+        mat1, mat2, alpha, mid, dora_scale, reshape = w[:6]
+        if mid is not None or dora_scale is not None or reshape is not None:
+            return None
+        if mat1 is None or mat2 is None or mat1.dim() != 2 or mat2.dim() != 2:
+            return None
+        if mat1.shape[0] != expected_out or mat2.shape[1] != expected_in or mat1.shape[1] != mat2.shape[0]:
+            return None
+        rank = mat2.shape[0]
+        sc = float(strength_patch) * (float(alpha) / float(rank) if alpha is not None else 1.0)
+        if sc != 0.0:
+            items.append((mat1, mat2, sc))
+    return items if items else None
+
+
+def _extract_factorized_loras(weight_funcs, expected_out, expected_in):
+    """Extract pure linear LoRA adapters (mat1_up, mat2_down, scale) from LowVramPatch
+    weight_function entries. Returns None (fail-closed) if any entry is unsupported."""
+    if not weight_funcs:
+        return None
+    items = []
+    for wf in weight_funcs:
+        if type(wf).__name__ != "LowVramPatch":
+            return None
+        patches = wf.prepared_patches if wf.prepared_patches is not None else wf.patches.get(wf.key)
+        if not patches:
+            continue
+        sub = _extract_factorized_loras_from_patches(patches, expected_out, expected_in)
+        if sub is None:
+            return None
+        items.extend(sub)
+    return items if items else None
+
+
+def _apply_factorized_loras(out, x_act, loras):
+    """Fused in-place factorized LoRA: out += scale * ((x_act @ down.T) @ up.T) via addmm_
+    (zero giant temp allocation). Optionally caches (d, u) on GPU when VF_COMFY_LORA_GPU_CACHE=1
+    or VF_H3_PIPELINE_SPLIT is active."""
+    import torch.nn.functional as _F
+    import comfy.model_management as _mm
+
+    x_dev = x_act.device
+    x_dt = x_act.dtype
+    out_2d = out.reshape(-1, out.shape[-1])
+    x_2d = x_act.reshape(-1, x_act.shape[-1])
+    can_addmm = out_2d.is_contiguous() and out_2d.dtype == x_dt and out_2d.data_ptr() == out.data_ptr()
+    use_cache = (
+        os.environ.get("VF_COMFY_LORA_GPU_CACHE", "").strip() == "1"
+        or (
+            os.environ.get("VF_H3_PIPELINE_SPLIT", "").strip() not in ("", "0")
+            and os.environ.get("VF_COMFY_LORA_GPU_CACHE", "").strip() != "0"
+        )
+    )
+    def _emit_addmm(d_mat, u_mat, sc_val):
+        h = _F.linear(x_2d, d_mat)
+        if can_addmm:
+            # Chunk rows for S > 8192 so vf_cublas_bf16.dll never allocates multi-GB FP32 scratch on 67K tokens
+            n_rows = x_2d.shape[0]
+            if n_rows > 8192:
+                u_t = u_mat.t()
+                for r0 in range(0, n_rows, 8192):
+                    r1 = r0 + 8192
+                    out_2d[r0:r1].addmm_(h[r0:r1], u_t, beta=1.0, alpha=sc_val)
+            else:
+                out_2d.addmm_(h, u_mat.t(), beta=1.0, alpha=sc_val)
+        else:
+            delta = _F.linear(h, u_mat)
+            if delta.dtype != out_2d.dtype:
+                delta = delta.to(out_2d.dtype)
+            out_2d.add_(delta, alpha=sc_val)
+
+    # Concatenate stacked LoRAs (>=2) into a single rank-sum(r) pair so out_2d is read/written ONCE
+    # instead of N times (cuts LoRA HBM2 traffic N-fold, e.g. 4x on Krea 2 multi-LoRA workflows!).
+    tls_st = _temp_lora_state()
+    if len(loras) >= 2:
+        import torch as _t
+        ckey = tuple((id(m1), id(m2), float(sc)) for m1, m2, sc in loras) + (str(x_dev), x_dt)
+        ref_objs = tuple(obj for m1, m2, _sc in loras for obj in (m1, m2))
+        cached = None
+        if use_cache:
+            with _VF_LORA_GPU_LOCK:
+                cached = _lora_cache_get(_VF_LORA_GPU_CACHE, ckey, ref_objs, is_lru=True)
+        elif tls_st[0] > 0:
+            cached = _lora_cache_get(tls_st[1], ckey, ref_objs, is_lru=False)
+        if cached is not None:
+            d_cat, u_cat = cached
+        else:
+            ds = []
+            us = []
+            for mat1, mat2, sc in loras:
+                d_i = mat2 if (mat2.device == x_dev and mat2.dtype == x_dt) else _mm.cast_to_device(mat2, x_dev, x_dt)
+                u_i = mat1 if (mat1.device == x_dev and mat1.dtype == x_dt) else _mm.cast_to_device(mat1, x_dev, x_dt)
+                ds.append(d_i)
+                us.append(u_i * sc if sc != 1.0 else u_i)
+            d_cat = _t.cat(ds, dim=0).contiguous()
+            u_cat = _t.cat(us, dim=1).contiguous()
+            if use_cache:
+                with _VF_LORA_GPU_LOCK:
+                    _lora_cache_put(_VF_LORA_GPU_CACHE, ckey, ref_objs, (d_cat, u_cat), is_lru=True)
+            elif tls_st[0] > 0:
+                _lora_cache_put(tls_st[1], ckey, ref_objs, (d_cat, u_cat), is_lru=False)
+        _emit_addmm(d_cat, u_cat, 1.0)
+        return out
+
+    for mat1, mat2, sc in loras:
+        if mat2.device == x_dev and mat2.dtype == x_dt and mat1.device == x_dev and mat1.dtype == x_dt:
+            d, u = mat2, mat1
+        elif use_cache:
+            ckey = (id(mat1), id(mat2), str(x_dev), x_dt)
+            ref_objs = (mat1, mat2)
+            with _VF_LORA_GPU_LOCK:
+                cached = _lora_cache_get(_VF_LORA_GPU_CACHE, ckey, ref_objs, is_lru=True)
+            if cached is None:
+                d = _mm.cast_to_device(mat2, x_dev, x_dt).contiguous()
+                u = _mm.cast_to_device(mat1, x_dev, x_dt).contiguous()
+                with _VF_LORA_GPU_LOCK:
+                    _lora_cache_put(_VF_LORA_GPU_CACHE, ckey, ref_objs, (d, u), is_lru=True)
+            else:
+                d, u = cached
+        elif tls_st[0] > 0:
+            ckey = (id(mat1), id(mat2), str(x_dev), x_dt)
+            ref_objs = (mat1, mat2)
+            cached = _lora_cache_get(tls_st[1], ckey, ref_objs, is_lru=False)
+            if cached is None:
+                d = _mm.cast_to_device(mat2, x_dev, x_dt).contiguous()
+                u = _mm.cast_to_device(mat1, x_dev, x_dt).contiguous()
+                _lora_cache_put(tls_st[1], ckey, ref_objs, (d, u), is_lru=False)
+            else:
+                d, u = cached
+        else:
+            d = mat2 if (mat2.device == x_dev and mat2.dtype == x_dt) else _mm.cast_to_device(mat2, x_dev, x_dt)
+            u = mat1 if (mat1.device == x_dev and mat1.dtype == x_dt) else _mm.cast_to_device(mat1, x_dev, x_dt)
+        _emit_addmm(d, u, sc)
+    return out
+
+
+def install_comfy_ops(ops_mod):
+    """Universal Factorized Additive LoRA for Quantized Tensors in ComfyUI (disabled under VF_SAFE=1).
+    When a LoRA (e.g. Turbo / Lightning) is applied via LowVramPatch onto an offloaded QuantizedTensor
+    (INT8 ConvRot / FP8 / NVFP4), ComfyUI's default path dequantizes the entire weight (including inverse
+    Hadamard rotation), materializes up @ down, and falls back to slow BF16 GEMM every step.
+    Factorized evaluation computes the mathematically identical `base_quant(x) + scale * ((x @ down.T) @ up.T)`
+    so base weights stay 100% quantized on Volta Tensor Cores with zero dequantization overhead.
+    """
+    if os.environ.get("VF_SAFE") == "1" or os.environ.get("VF_COMFY_LORA_FAST", "1").strip() == "0":
+        return
+    if getattr(ops_mod, "_volta_forever_ops_installed", False):
+        return
+    try:
+        import torch as _t
+        import torch.nn.functional as _F
+        import comfy.model_management as _mm
+        from comfy.quant_ops import QuantizedTensor as _QT
+    except Exception:  # noqa: BLE001
+        return
+
+    # 1. Wrap mixed_precision_ops factory so every generated MixedPrecisionOps.Linear gets:
+    #    (a) Direct NVFP4 -> FP16/BF16 Volta Tensor Core fast-path (skips wasted input NVFP4 quant/dequant
+    #        round-trip and avoids 616MB FP32 weight dequantization on SM70!)
+    #    (b) Factorized Fused-addmm_ LoRA for QuantizedTensors (INT8 ConvRot / FP8 / NVFP4)
+    _nvfp4_said = [False]
+    def _nvfp4_dequant_weight(w, dev, dt):
+        import comfy_kitchen as _ck
+        qdata = w._qdata if w._qdata.device == dev else _mm.cast_to_device(w._qdata, dev, None)
+        sc = w._params.scale if w._params.scale.device == dev else _mm.cast_to_device(w._params.scale, dev, None)
+        bsc = w._params.block_scale if w._params.block_scale.device == dev else _mm.cast_to_device(w._params.block_scale, dev, None)
+        w_f = _ck.dequantize_nvfp4(qdata, sc, bsc, dt)
+        orig_shape = w._params.orig_shape
+        if w_f.shape[0] != orig_shape[0] or w_f.shape[1] != orig_shape[1]:
+            w_f = w_f[:orig_shape[0], :orig_shape[1]]
+        return w_f
+
+    def _nvfp4_direct_linear(self, x_in, w, loras=None):
+        dev = x_in.device
+        dt = x_in.dtype
+        use_scaled_fp16 = (
+            dt == _t.bfloat16
+            and os.environ.get("VF_NVFP4_SCALED_FP16", "1").strip() != "0"
+        )
+        comp_dt = _t.float16 if use_scaled_fp16 else dt
+        if not _nvfp4_said[0]:
+            _nvfp4_said[0] = True
+            _mode_s = "row-scaled FP16 (zero-overflow Volta TC)" if use_scaled_fp16 else str(dt)
+            sys.stderr.write("[volta-forever] NVFP4 direct-to-%s fast-path ACTIVE (shape=%s)\n" % (_mode_s, tuple(w._params.orig_shape)))
+        cached_w = getattr(self, "_vf_cached_nvfp4_w", None)
+        if cached_w is not None and cached_w.device == dev and cached_w.dtype == comp_dt:
+            w_f = cached_w
+            own_w = False
+        else:
+            w_f = _nvfp4_dequant_weight(w, dev, comp_dt)
+            own_w = True
+        b = getattr(self, "bias", None)
+        if use_scaled_fp16:
+            # Per-row dynamic scaling: guarantees |x_fp16| <= 8.0 so native Volta FP16 volta_h884gemm
+            # and native FP16 LoRA addmm_ NEVER overflow even on 1e5+ MiniMax-H3 audio spikes, while
+            # leaving normal tokens (<= 8.0) unscaled (row_s = 1.0) with full 10-bit FP16 mantissa!
+            row_s = _t.nan_to_num(x_in.abs().amax(dim=-1, keepdim=True) * 0.125, nan=1.0, posinf=1.0, neginf=1.0).clamp_(1.0, 1e30)
+            inv_s = (1.0 / row_s.float()).to(dt)
+            x_16 = (x_in * inv_s).to(_t.float16)
+            out_16 = _F.linear(x_16, w_f, None)
+            if own_w:
+                del w_f
+            if loras is not None:
+                out_16 = _apply_factorized_loras(out_16, x_16, loras)
+            del x_16
+            out = out_16.to(dt)
+            del out_16
+            out.mul_(row_s)
+            if b is not None:
+                b_d = b if (b.device == dev and b.dtype == dt) else _mm.cast_to_device(b, dev, dt)
+                out.add_(b_d)
+            return out
+        if b is not None:
+            b = b if (b.device == dev and b.dtype == dt) else _mm.cast_to_device(b, dev, dt)
+        out = _F.linear(x_in, w_f, b)
+        if own_w:
+            del w_f
+        return _apply_factorized_loras(out, x_in, loras) if loras is not None else out
+
+    _fp8_said = [False]
+    _FP8_LAYOUTS = ("TensorCoreFP8E4M3Layout", "TensorCoreFP8E5M2Layout", "TensorCoreFP8Layout")
+
+    def _fp8_direct_linear(self, x_in, w, loras=None):
+        import comfy_kitchen as _ck
+        dev = x_in.device
+        dt = x_in.dtype
+        use_scaled_fp16 = (
+            dt == _t.bfloat16
+            and os.environ.get("VF_NVFP4_SCALED_FP16", "1").strip() != "0"
+        )
+        comp_dt = _t.float16 if (dt == _t.float16 or use_scaled_fp16) else dt
+        if not _fp8_said[0]:
+            _fp8_said[0] = True
+            sys.stderr.write(
+                "[volta-forever] FP8 direct-to-%s Volta TC fast-path ACTIVE (shape=%s, 86.8 TFLOPS volta_h884gemm)\n"
+                % ("row-scaled FP16" if use_scaled_fp16 else str(comp_dt), tuple(w.shape))
+            )
+        qdata = w._qdata if w._qdata.device == dev else _mm.cast_to_device(w._qdata, dev, None)
+        sc = w._params.scale if w._params.scale.device == dev else _mm.cast_to_device(w._params.scale, dev, None)
+        w_f = _ck.dequantize_per_tensor_fp8(qdata, sc, comp_dt)
+        b = getattr(self, "bias", None)
+        if use_scaled_fp16:
+            row_s = _t.nan_to_num(x_in.abs().amax(dim=-1, keepdim=True) * 0.125, nan=1.0, posinf=1.0, neginf=1.0).clamp_(1.0, 1e30)
+            inv_s = (1.0 / row_s.float()).to(dt)
+            x_16 = (x_in * inv_s).to(_t.float16)
+            out_16 = _F.linear(x_16, w_f, None)
+            del w_f
+            if loras is not None:
+                out_16 = _apply_factorized_loras(out_16, x_16, loras)
+            del x_16
+            out = out_16.to(dt)
+            del out_16
+            out.mul_(row_s)
+            if b is not None:
+                b_d = b if (b.device == dev and b.dtype == dt) else _mm.cast_to_device(b, dev, dt)
+                out.add_(b_d)
+            return out
+        if b is not None:
+            b = b if (b.device == dev and b.dtype == dt) else _mm.cast_to_device(b, dev, dt)
+        out = _F.linear(x_in, w_f, b)
+        del w_f
+        return _apply_factorized_loras(out, x_in, loras) if loras is not None else out
+
+    _orig_mp_ops = getattr(ops_mod, "mixed_precision_ops", None)
+    if _orig_mp_ops is not None:
+        @functools.wraps(_orig_mp_ops)
+        def _vf_mixed_precision_ops(*args, **kwargs):
+            cls = _orig_mp_ops(*args, **kwargs)
+            lin_cls = getattr(cls, "Linear", None)
+            if lin_cls is not None and not getattr(lin_cls, "_vf_lora_wrapped", False):
+                _orig_fwd = lin_cls.forward
+
+                @functools.wraps(_orig_fwd)
+                def _vf_mp_linear_forward(self, input, *fargs, **fkwargs):
+                    wfs_raw = getattr(self, "weight_function", None)
+                    w_lv = getattr(self, "weight_lowvram_function", None)
+                    wfs = ([w_lv] if w_lv is not None else []) + (list(wfs_raw) if wfs_raw else [])
+                    has_bias_fn = bool(getattr(self, "bias_function", ())) or (getattr(self, "bias_lowvram_function", None) is not None)
+                    w = getattr(self, "weight", None)
+                    w_qdata = getattr(w, "_qdata", None) if isinstance(w, _QT) else None
+                    w_ready = (w_qdata is not None and not getattr(w_qdata, "is_meta", False))
+                    grad_active = _mm.in_training or (
+                        _t.is_grad_enabled() and (input.requires_grad or getattr(w, "requires_grad", False))
+                    )
+                    # Fast path A: NVFP4 on Volta (SM70 lacks SM100 FP4 TC -> ComfyUI sets _full_precision_mm=True
+                    # and dequantizes NVFP4 to 616MB FP32 every step! Instead dequantize directly to input.dtype
+                    # FP16/BF16 in 0.94ms and run native Volta volta_h884gemm + fused addmm_ LoRA!)
+                    if (
+                        w_ready
+                        and not grad_active
+                        and getattr(w, "_layout_cls", None) == "TensorCoreNVFP4Layout"
+                        and not has_bias_fn
+                        and not isinstance(input, _QT)
+                        and input.is_cuda
+                        and input.dtype in (_t.float16, _t.bfloat16)
+                    ):
+                        loras = None
+                        if wfs:
+                            lo_out, lo_in = _logical_weight_shape(w)
+                            loras = _extract_factorized_loras(wfs, lo_out, lo_in)
+                            if loras is None:
+                                return _orig_fwd(self, input, *fargs, **fkwargs)
+                        x_in = input
+                        pqs = getattr(self, "pre_quant_scale", None)
+                        if pqs is not None:
+                            x_in = x_in * _mm.cast_to_device(pqs, x_in.device, x_in.dtype)
+                        return _nvfp4_direct_linear(self, x_in, w, loras)
+
+                    # Fast path A2: Per-tensor FP8 (E4M3/E5M2) on Volta (SM70 lacks native FP8 TC:
+                    # quantize_fp8(x) + _scaled_mm runs ~49 TFLOPS, while dequantize_fp8(w)->FP16 (0.22ms)
+                    # + native cuBLAS volta_h884gemm runs ~86.8 TFLOPS (1.77x faster AND higher precision!)
+                    # and cleanly handles stacked LoRAs even when _full_precision_mm=True or DynamicVRAM!)
+                    if (
+                        w_ready
+                        and os.environ.get("VF_FP8_DIRECT_FP16", "1").strip() != "0"
+                        and not grad_active
+                        and getattr(w, "_layout_cls", None) in _FP8_LAYOUTS
+                        and getattr(getattr(w, "_params", None), "scale", None) is not None
+                        and w._params.scale.numel() == 1
+                        and not has_bias_fn
+                        and not isinstance(input, _QT)
+                        and input.is_cuda
+                        and input.dtype in (_t.float16, _t.bfloat16)
+                    ):
+                        loras = None
+                        if wfs:
+                            lo_out, lo_in = _logical_weight_shape(w)
+                            loras = _extract_factorized_loras(wfs, lo_out, lo_in)
+                            if loras is None:
+                                return _orig_fwd(self, input, *fargs, **fkwargs)
+                        x_in = input
+                        pqs = getattr(self, "pre_quant_scale", None)
+                        if pqs is not None:
+                            x_in = x_in * _mm.cast_to_device(pqs, x_in.device, x_in.dtype)
+                        return _fp8_direct_linear(self, x_in, w, loras)
+
+                    # Fast path B: Factorized LoRA on INT8 ConvRot / FP8 QuantizedTensors
+                    if (
+                        wfs
+                        and w_ready
+                        and not grad_active
+                        and getattr(self, "layout_type", None) is not None
+                        and not getattr(self, "_full_precision_mm", False)
+                        and not getattr(self, "comfy_force_cast_weights", False)
+                        and not has_bias_fn
+                        and not isinstance(input, _QT)
+                        and getattr(self, "pre_quant_scale", None) is None
+                    ):
+                        loras = _extract_factorized_loras(wfs, w.shape[0], w.shape[1])
+                        if loras is not None:
+                            saved = self.weight_function
+                            has_lv_attr = hasattr(self, "weight_lowvram_function")
+                            saved_lv = getattr(self, "weight_lowvram_function", None)
+                            self.weight_function = []
+                            if has_lv_attr:
+                                self.weight_lowvram_function = None
+                            try:
+                                out = _orig_fwd(self, input, *fargs, **fkwargs)
+                            finally:
+                                self.weight_function = saved
+                                if has_lv_attr:
+                                    self.weight_lowvram_function = saved_lv
+                            return _apply_factorized_loras(out, input, loras)
+                    return _orig_fwd(self, input, *fargs, **fkwargs)
+
+                lin_cls.forward = _vf_mp_linear_forward
+                lin_cls._vf_lora_wrapped = True
+            return cls
+
+        ops_mod.mixed_precision_ops = _vf_mixed_precision_ops
+
+    # 2. Wrap comfy.ops.linear_input_act (handles fused SwiGLU mlp.fc2 with NVFP4 or INT8 + LoRA!)
+    _orig_lia = getattr(ops_mod, "linear_input_act", None)
+    if _orig_lia is not None:
+        @functools.wraps(_orig_lia)
+        def _vf_linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0, residual=None, residual_scale=None):
+            wfs_raw = getattr(linear, "weight_function", None)
+            w_lv = getattr(linear, "weight_lowvram_function", None)
+            wfs = ([w_lv] if w_lv is not None else []) + (list(wfs_raw) if wfs_raw else [])
+            has_bias_fn = bool(getattr(linear, "bias_function", ())) or (getattr(linear, "bias_lowvram_function", None) is not None)
+            w = getattr(linear, "weight", None)
+            w_qdata = getattr(w, "_qdata", None) if isinstance(w, _QT) else None
+            w_ready = (w_qdata is not None and not getattr(w_qdata, "is_meta", False))
+            if (
+                w_ready
+                and not _mm.in_training
+                and not x.requires_grad
+                and getattr(w, "_layout_cls", None) == "TensorCoreNVFP4Layout"
+                and not has_bias_fn
+                and residual is None
+                and x.is_cuda
+                and x.dtype in (_t.float16, _t.bfloat16)
+            ):
+                loras = None
+                if wfs:
+                    lo_out, lo_in = _logical_weight_shape(w)
+                    loras = _extract_factorized_loras(wfs, lo_out, lo_in)
+                    if loras is None:
+                        return _orig_lia(linear, x, input_act, act_weight=act_weight, act_eps=act_eps,
+                                         residual=residual, residual_scale=residual_scale)
+                x_act = ops_mod._eager_input_act(x, input_act, act_weight, act_eps)
+                pqs = getattr(linear, "pre_quant_scale", None)
+                if pqs is not None:
+                    x_act = x_act * _mm.cast_to_device(pqs, x_act.device, x_act.dtype)
+                return _nvfp4_direct_linear(linear, x_act, w, loras)
+            if (
+                wfs
+                and w_ready
+                and not _mm.in_training
+                and not x.requires_grad
+                and not getattr(linear, "comfy_force_forward", False)
+                and not getattr(linear, "_full_precision_mm", False)
+                and not has_bias_fn
+                and getattr(linear, "pre_quant_scale", None) is None
+            ):
+                loras = _extract_factorized_loras(wfs, w.shape[0], w.shape[1])
+                if loras is not None:
+                    saved = linear.weight_function
+                    has_lv_attr = hasattr(linear, "weight_lowvram_function")
+                    saved_lv = getattr(linear, "weight_lowvram_function", None)
+                    linear.weight_function = []
+                    if has_lv_attr:
+                        linear.weight_lowvram_function = None
+                    try:
+                        out = _orig_lia(linear, x, input_act, act_weight=act_weight, act_eps=act_eps,
+                                        residual=residual, residual_scale=residual_scale)
+                    finally:
+                        linear.weight_function = saved
+                        if has_lv_attr:
+                            linear.weight_lowvram_function = saved_lv
+                    x_act = ops_mod._eager_input_act(x, input_act, act_weight, act_eps)
+                    return _apply_factorized_loras(out, x_act, loras)
+            return _orig_lia(linear, x, input_act, act_weight=act_weight, act_eps=act_eps,
+                             residual=residual, residual_scale=residual_scale)
+
+        ops_mod.linear_input_act = _vf_linear_input_act
+
+    ops_mod._volta_forever_ops_installed = True
+    sys.stderr.write("[volta-forever] ComfyUI Factorized Quantized-LoRA acceleration enabled\n")
+
+
+def _parse_h3_pipeline_split(num_blocks):
+    raw = os.environ.get("VF_H3_PIPELINE_SPLIT", "").strip().lower()
+    if not raw or raw in ("0", "false", "off", "no"):
+        return None
+    if raw in ("auto", "1", "true", "on", "yes"):
+        # Reserve ~4 blocks of budget on cuda:0 for token_refiner + embeds + final_layer
+        return max(1, num_blocks // 2 - 4) if num_blocks >= 16 else num_blocks // 2
+    try:
+        v = int(raw)
+        return v if 1 <= v < num_blocks else None
+    except ValueError:
+        return None
+
+
+def install_comfy_model_management(mm_mod):
+    """Zero-node-change Multi-GPU device routing for ComfyUI (disabled under VF_SAFE=1):
+    - VF_VAE_DEVICE=cuda:1  -> keeps VAE permanently on secondary GPU so UNet on cuda:0 is NEVER unloaded for decode!
+    - VF_CLIP_DEVICE=cuda:1 -> keeps CLIP/TextEncoder permanently on secondary GPU so editing prompts NEVER evicts UNet!
+    Falls back cleanly if the requested CUDA device index is unavailable (e.g. single-GPU launch).
+    """
+    if os.environ.get("VF_SAFE") == "1":
+        return
+    if getattr(mm_mod, "_volta_forever_mm_installed", False):
+        return
+    vae_dev_s = os.environ.get("VF_VAE_DEVICE", "").strip()
+    clip_dev_s = os.environ.get("VF_CLIP_DEVICE", "").strip()
+    if not vae_dev_s and not clip_dev_s:
+        return
+    try:
+        import torch as _t
+    except Exception:  # noqa: BLE001
+        return
+
+    def _parse_dev(spec):
+        if not spec:
+            return None
+        try:
+            d = _t.device(spec)
+            if d.type == "cuda":
+                idx = 0 if d.index is None else int(d.index)
+                if not _t.cuda.is_available() or idx < 0 or idx >= _t.cuda.device_count():
+                    return None
+                return _t.device("cuda", idx)
+            return d
+        except Exception:  # noqa: BLE001
+            return None
+
+    vae_dev = _parse_dev(vae_dev_s)
+    clip_dev = _parse_dev(clip_dev_s)
+    if vae_dev is None and clip_dev is None:
+        return
+
+    if vae_dev is not None and hasattr(mm_mod, "vae_device"):
+        _orig_vae_dev = mm_mod.vae_device
+        @functools.wraps(_orig_vae_dev)
+        def _vf_vae_device():
+            if getattr(getattr(mm_mod, "args", None), "cpu_vae", False):
+                return _t.device("cpu")
+            return vae_dev
+        mm_mod.vae_device = _vf_vae_device
+
+    if clip_dev is not None and hasattr(mm_mod, "text_encoder_device"):
+        _orig_te_dev = mm_mod.text_encoder_device
+        @functools.wraps(_orig_te_dev)
+        def _vf_text_encoder_device():
+            return clip_dev
+        mm_mod.text_encoder_device = _vf_text_encoder_device
+
+    mm_mod._volta_forever_mm_installed = True
+    sys.stderr.write(
+        "[volta-forever] Dual-GPU Split ACTIVE: UNet=cuda:0 (100%% resident), CLIP=%s, VAE=%s\n"
+        % (str(clip_dev) if clip_dev is not None else "default", str(vae_dev) if vae_dev is not None else "default")
+    )
+
+
+def install_comfy_model_patcher(mp_mod):
+    """Two V100-critical ModelPatcher enhancements (disabled under VF_SAFE=1):
+    1. Keep resident QuantizedTensors (INT8 ConvRot / NVFP4 / FP8) quantized (1x VRAM) when patched
+       with pure linear LoRAs, instead of ComfyUI dequantizing them to 2x-3.6x BF16/FP16 on GPU.
+    2. True 2-GPU Pipeline Stage Splitting for MiniMax-H3 when VF_H3_PIPELINE_SPLIT is set (e.g.
+       'auto' or '25') and >=2 CUDA devices are visible: pins blocks[split:] on cuda:1 and keeps
+       blocks[:split] resident on cuda:0 for 0.00 GB CPU-GPU weight offloading per step.
+    """
+    if os.environ.get("VF_SAFE") == "1":
+        return
+    if getattr(mp_mod, "_volta_forever_mp_installed", False):
+        return
+    try:
+        import torch as _t
+        import comfy.utils as _cutils
+        from comfy.quant_ops import QuantizedTensor as _QT
+    except Exception:  # noqa: BLE001
+        return
+
+    MP = getattr(mp_mod, "ModelPatcher", None)
+    if MP is None:
+        return
+
+    _orig_patch_weight = MP.patch_weight_to_device
+    _orig_load_list = MP._load_list
+    _orig_load = MP.load
+    _orig_unpatch = MP.unpatch_model
+
+    def _get_parent_module(model, key):
+        if not key.endswith(".weight"):
+            return None
+        mod_path = key[:-7]
+        try:
+            return _cutils.get_attr(model, mod_path)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _can_keep_quantized_lora(self, key):
+        if os.environ.get("VF_COMFY_LORA_FAST", "1").strip() == "0":
+            return None, None
+        patches = self.patches.get(key)
+        if not patches:
+            return None, None
+        m = _get_parent_module(self.model, key)
+        if m is None or not hasattr(m, "weight_function") or getattr(m, "layout_type", None) is None:
+            return None, None
+        w = getattr(m, "weight", None)
+        if not isinstance(w, _QT) or getattr(m, "pre_quant_scale", None) is not None:
+            return None, None
+        lo_out, lo_in = _logical_weight_shape(w)
+        if _extract_factorized_loras_from_patches(patches, lo_out, lo_in) is None:
+            return None, None
+        return m, w
+
+    @functools.wraps(_orig_patch_weight)
+    def _vf_patch_weight_to_device(self, key, device_to=None, inplace_update=False, return_weight=False, **kwargs):
+        if not return_weight and not kwargs.get("force_cast", False) and key in self.patches:
+            m, w = _can_keep_quantized_lora(self, key)
+            if m is not None:
+                existing_wfs = [
+                    wf for wf in (getattr(m, "weight_function", None) or ())
+                    if not (type(wf).__name__ == "LowVramPatch" and getattr(wf, "key", None) == key)
+                ]
+                existing_wfs.append(mp_mod.LowVramPatch(key, self.patches))
+                m.weight_function = existing_wfs
+                m._vf_quant_lora_key = key
+                if device_to is not None and w.device != device_to:
+                    m.to(device_to)
+                tracked = getattr(self, "_vf_quant_lora_mods", None)
+                if tracked is None:
+                    tracked = []
+                    self._vf_quant_lora_mods = tracked
+                if m not in tracked:
+                    tracked.append(m)
+                return
+        return _orig_patch_weight(self, key, device_to=device_to, inplace_update=inplace_update, return_weight=return_weight, **kwargs)
+
+    @functools.wraps(_orig_load_list)
+    def _vf_load_list(self, *args, **kwargs):
+        res = _orig_load_list(self, *args, **kwargs)
+        split = getattr(self, "_vf_h3_split", None)
+        if split is None:
+            return res
+        filtered = []
+        for item in res:
+            # item = (*sort_criteria, module_mem, n, m, params)
+            n = item[-3]
+            if isinstance(n, str) and n.startswith("diffusion_model.blocks."):
+                rest = n[23:]
+                dot = rest.find(".")
+                idx_s = rest[:dot] if dot >= 0 else rest
+                if idx_s.isdigit() and int(idx_s) >= split:
+                    continue
+            filtered.append(item)
+        return filtered
+
+    def _stage1_move_blocks(self, dm, split, dev0, dev1):
+        dm._vf_pipeline_split = split
+        dm._vf_pipeline_dev0 = dev0
+        dm._vf_pipeline_dev1 = dev1
+        self._vf_h3_split = split
+        self._vf_h3_dev1 = dev1
+        stage1_bytes = 0
+        quant_lora_cnt = 0
+        for idx in range(split, len(dm.blocks)):
+            blk = dm.blocks[idx]
+            prefix = f"diffusion_model.blocks.{idx}"
+            for sub_name, m in blk.named_modules():
+                full_name = f"{prefix}.{sub_name}" if sub_name else prefix
+                w_key = f"{full_name}.weight"
+                b_key = f"{full_name}.bias"
+                if hasattr(m, "comfy_cast_weights"):
+                    m.weight_function = []
+                    m.bias_function = []
+                if w_key in self.patches:
+                    qm, _qw = _can_keep_quantized_lora(self, w_key)
+                    if qm is not None:
+                        m.weight_function = [mp_mod.LowVramPatch(w_key, self.patches)]
+                        quant_lora_cnt += 1
+                    else:
+                        _orig_patch_weight(self, w_key, device_to=dev1)
+                if b_key in self.patches:
+                    _orig_patch_weight(self, b_key, device_to=dev1)
+                if hasattr(m, "comfy_cast_weights"):
+                    m.comfy_cast_weights = False
+                m.comfy_patched_weights = True
+            blk.to(dev1)
+            for p in blk.parameters():
+                if hasattr(p, "_qdata"):
+                    stage1_bytes += p._qdata.numel() * p._qdata.element_size()
+                else:
+                    stage1_bytes += p.numel() * p.element_size()
+        _t.cuda.synchronize(dev1)
+        sys.stderr.write(
+            "[volta-forever] MiniMax-H3 2-GPU Pipeline Split ACTIVE: blocks[0..%d] -> %s, "
+            "blocks[%d..%d] -> %s (%.2f GB resident on %s, %d factorized LoRA layers)\n"
+            % (split - 1, dev0, split, len(dm.blocks) - 1, dev1, stage1_bytes / 1e9, dev1, quant_lora_cnt)
+        )
+
+    @functools.wraps(_orig_load)
+    def _vf_load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False, **kwargs):
+        dm = getattr(self.model, "diffusion_model", None)
+        if dm is not None and type(dm).__name__ == "MiniMaxH3Model" and _t.cuda.device_count() >= 2:
+            split = _parse_h3_pipeline_split(len(dm.blocks))
+            if split is not None and device_to is not None and str(device_to).startswith("cuda"):
+                dev1_str = os.environ.get("VF_H3_PIPELINE_DEV1", "cuda:1").strip()
+                dev1 = _t.device(dev1_str)
+                if dev1 != device_to:
+                    _stage1_move_blocks(self, dm, split, device_to, dev1)
+                    # With Chunked MLP (0.7GB peak vs 5.8GB) + Chunked SOL-Attn (zero full QKV),
+                    # ComfyUI's unchunked dense VRAM estimator over-reserves >16GB on 67K tokens
+                    # and wrongly evicts all of Stage 0 (blocks[:split]) to CPU. Clamp to a safe
+                    # activation reserve so Stage 0 stays resident in cuda:0 HBM2!
+                    if lowvram_model_memory > 0:
+                        try:
+                            free_b, _tot_b = _t.cuda.mem_get_info(device_to)
+                            res_gb = float(os.environ.get("VF_H3_PIPELINE_RESERVE_GB", "5.8"))
+                            floor_b = max(0, int(free_b - res_gb * (1024 ** 3)))
+                            if floor_b > lowvram_model_memory:
+                                sys.stderr.write(
+                                    "[volta-forever] Pipeline Stage 0 budget override on %s: %.2f GB -> %.2f GB "
+                                    "(free=%.2f GB, reserve=%.1f GB for chunked MLP/SOL)\n"
+                                    % (device_to, lowvram_model_memory / (1024 ** 3), floor_b / (1024 ** 3),
+                                       free_b / (1024 ** 3), res_gb)
+                                )
+                                lowvram_model_memory = floor_b
+                        except Exception:  # noqa: BLE001
+                            pass
+        res = _orig_load(self, device_to=device_to, lowvram_model_memory=lowvram_model_memory,
+                         force_patch_weights=force_patch_weights, full_load=full_load, **kwargs)
+        # Re-attach factorized LoRA LowVramPatch on resident modules where ComfyUI's ModelPatcher.load
+        # ran wipe_lowvram_weight(m) (clearing m.weight_function) and then skipped patch_weight_to_device
+        # because m.comfy_patched_weights was already True from Run 1!
+        if self.patches:
+            for _m in self.model.modules():
+                _lk = getattr(_m, "_vf_quant_lora_key", None)
+                if (
+                    _lk is not None
+                    and getattr(_m, "comfy_patched_weights", False)
+                    and _lk in self.patches
+                    and not getattr(_m, "weight_function", None)
+                    and getattr(_m, "weight_lowvram_function", None) is None
+                ):
+                    _m.weight_function = [mp_mod.LowVramPatch(_lk, self.patches)]
+        return res
+
+    @functools.wraps(_orig_unpatch)
+    def _vf_unpatch_model(self, device_to=None, unpatch_weights=True, **kwargs):
+        if unpatch_weights:
+            _clear_lora_gpu_cache()
+            tracked = getattr(self, "_vf_quant_lora_mods", None)
+            if tracked:
+                for m in tracked:
+                    if hasattr(m, "weight_function"):
+                        m.weight_function = []
+                    if hasattr(m, "_vf_quant_lora_key"):
+                        m._vf_quant_lora_key = None
+                tracked.clear()
+            for _m in self.model.modules():
+                if getattr(_m, "_vf_quant_lora_key", None) is not None:
+                    _m._vf_quant_lora_key = None
+            split = getattr(self, "_vf_h3_split", None)
+            if split is not None:
+                dm = getattr(self.model, "diffusion_model", None)
+                dev1 = getattr(self, "_vf_h3_dev1", None)
+                if dm is not None and hasattr(dm, "blocks"):
+                    off = device_to if device_to is not None else self.offload_device
+                    for idx in range(split, len(dm.blocks)):
+                        blk = dm.blocks[idx]
+                        for m in blk.modules():
+                            if hasattr(m, "weight_function"):
+                                m.weight_function = []
+                            if hasattr(m, "bias_function"):
+                                m.bias_function = []
+                            if hasattr(m, "comfy_patched_weights"):
+                                m.comfy_patched_weights = False
+                        blk.to(off)
+                    dm._vf_pipeline_split = None
+                    dm._vf_pipeline_dev0 = None
+                    dm._vf_pipeline_dev1 = None
+                self._vf_h3_split = None
+                self._vf_h3_dev1 = None
+                if dev1 is not None:
+                    try:
+                        with _t.cuda.device(dev1):
+                            _t.cuda.empty_cache()
+                    except Exception:  # noqa: BLE001
+                        pass
+        return _orig_unpatch(self, device_to=device_to, unpatch_weights=unpatch_weights, **kwargs)
+
+    MP.patch_weight_to_device = _vf_patch_weight_to_device
+    MP._load_list = _vf_load_list
+    MP.load = _vf_load
+    MP.unpatch_model = _vf_unpatch_model
+    mp_mod._volta_forever_mp_installed = True
+
+
+def install_comfy_minimax(mm_mod):
+    """Wraps MiniMaxH3Model._forward to support 2-GPU Pipeline Stage Splitting (blocks[:split] on
+    dev0, blocks[split:] on dev1) with 100% compatibility with BlockSparseAttention & SageAttention."""
+    if os.environ.get("VF_SAFE") == "1":
+        return
+    if getattr(mm_mod, "_volta_forever_minimax_installed", False):
+        return
+    cls = getattr(mm_mod, "MiniMaxH3Model", None)
+    if cls is None or not hasattr(cls, "_forward"):
+        return
+    import torch as _t
+
+    _orig_fwd = cls._forward
+    _fp32_ctx_said = [False]
+    _sa_hooked = [False]
+
+    def _ensure_sparse_attention_hooked(transformer_options=None):
+        if _sa_hooked[0]:
+            return
+        found_closure = False
+        # 1. Patch any copy in sys.modules
+        for _m in list(sys.modules.values()):
+            if _m is not None and hasattr(_m, "h3_sparse_attention"):
+                install_comfy_sparse_attention(_m)
+        # 2. ComfyUI loads comfy_extras/*.py via spec_from_file_location into an isolated module;
+        #    patch the EXACT globals dict bound to block_patch in patches_replace["dit"]!
+        if isinstance(transformer_options, dict):
+            dit_rep = transformer_options.get("patches_replace", {}).get("dit", {})
+            for _fn in dit_rep.values():
+                _g = getattr(_fn, "__globals__", None)
+                if isinstance(_g, dict) and "h3_sparse_attention" in _g:
+                    install_comfy_sparse_attention(_g)
+                    found_closure = True
+        if found_closure:
+            _sa_hooked[0] = True
+
+    @functools.wraps(_orig_fwd)
+    def _vf_h3_forward(self, x, timestep, context, transformer_options={}, minimax_payload=None,
+                       denoise_mask=None, audio_denoise_mask=None, **kwargs):
+        _ensure_sparse_attention_hooked(transformer_options)
+        # ComfyUI-ClipProj (4B CLIP mapping) returns FP32 context, which causes MiniMaxH3Model._forward
+        # (dtype = context.dtype) to silently drop the entire 50-block DiT into 15 TF FP32 CUDA cores!
+        if context is not None and context.dtype == _t.float32 and os.environ.get("VF_H3_KEEP_FP32", "0") != "1":
+            env_dt = os.environ.get("VF_H3_COMPUTE_DTYPE", "bf16").strip().lower()
+            target_dt = _t.float16 if env_dt == "fp16" else _t.bfloat16
+            context = context.to(dtype=target_dt)
+            if not _fp32_ctx_said[0]:
+                _fp32_ctx_said[0] = True
+                sys.stderr.write(
+                    "[volta-forever] MiniMax-H3 FP32 context (e.g. ClipProj 4B) auto-cast -> %s for Volta Tensor Cores\n"
+                    % (target_dt,)
+                )
+        split = getattr(self, "_vf_pipeline_split", None)
+        if split is None:
+            return _orig_fwd(self, x, timestep, context, transformer_options=transformer_options,
+                             minimax_payload=minimax_payload, denoise_mask=denoise_mask,
+                             audio_denoise_mask=audio_denoise_mask, **kwargs)
+        dev0 = self._vf_pipeline_dev0
+        dev1 = self._vf_pipeline_dev1
+        n_blocks = len(self.blocks)
+        stage_state = {"moved": False, "t_emb": None, "mod_segments": None, "rope_freqs": None}
+
+        def _ensure_stage1(t_emb, mod_segments, rope_freqs):
+            if not stage_state["moved"]:
+                stage_state["t_emb"] = t_emb.to(dev1, non_blocking=True)
+                stage_state["rope_freqs"] = rope_freqs.to(dev1, non_blocking=True) if rope_freqs is not None else None
+                ms1 = []
+                for seg in mod_segments:
+                    a, b, idx = seg
+                    ms1.append((a, b, idx.to(dev1, non_blocking=True) if _t.is_tensor(idx) else idx))
+                stage_state["mod_segments"] = ms1
+                stage_state["moved"] = True
+            return stage_state["t_emb"], stage_state["mod_segments"], stage_state["rope_freqs"]
+
+        # Shallow-copy transformer_options patches_replace["dit"] so every block >= split runs cleanly on dev1
+        topts = dict(transformer_options)
+        pr = dict(topts.get("patches_replace", {}))
+        dit_rep = dict(pr.get("dit", {}))
+        for i in range(split, n_blocks):
+            orig_rep = dit_rep.get(("double_block", i))
+            is_first = (i == split)
+            is_last = (i == n_blocks - 1)
+
+            def _make_stage1_rep(orig_r, first_blk, last_blk):
+                def _stage1_rep(args, extra):
+                    h = args["img"]
+                    if first_blk or h.device != dev1:
+                        h = h.to(dev1)
+                    te1, ms1, rf1 = _ensure_stage1(args["t_emb"], args["mod_segments"], args["rope_freqs"])
+                    new_args = {**args, "img": h, "t_emb": te1, "mod_segments": ms1, "rope_freqs": rf1}
+                    with _t.cuda.device(dev1):
+                        if orig_r is not None:
+                            out_d = orig_r(new_args, extra)
+                        else:
+                            out_d = extra["original_block"](new_args)
+                    if last_blk:
+                        out_d = {**out_d, "img": out_d["img"].to(dev0)}
+                    return out_d
+                return _stage1_rep
+
+            dit_rep[("double_block", i)] = _make_stage1_rep(orig_rep, is_first, is_last)
+        pr["dit"] = dit_rep
+        topts["patches_replace"] = pr
+        if os.environ.get("VF_H3_PROFILE", "0") == "1":
+            import time as _time
+            _t.cuda.synchronize(dev0); _t.cuda.synchronize(dev1)
+            _p_t0 = _time.perf_counter()
+            res = _orig_fwd(self, x, timestep, context, transformer_options=topts,
+                            minimax_payload=minimax_payload, denoise_mask=denoise_mask,
+                            audio_denoise_mask=audio_denoise_mask, **kwargs)
+            _t.cuda.synchronize(dev0); _t.cuda.synchronize(dev1)
+            _p_tot = _time.perf_counter() - _p_t0
+            _st = getattr(mm_mod, "_vf_prof_acc", None)
+            if _st is not None:
+                sys.stderr.write(
+                    "[vf-prof] step=%.2fs | attn=%.2fs (%.0f%%) | mlp=%.2fs (%.0f%%) | other=%.2fs (%.0f%%)\n"
+                    % (_p_tot, _st["attn"], 100*_st["attn"]/max(_p_tot, 1e-6),
+                       _st["mlp"], 100*_st["mlp"]/max(_p_tot, 1e-6),
+                       _p_tot - _st["attn"] - _st["mlp"], 100*(_p_tot - _st["attn"] - _st["mlp"])/max(_p_tot, 1e-6))
+                )
+                _st["attn"] = 0.0; _st["mlp"] = 0.0
+            return res
+        return _orig_fwd(self, x, timestep, context, transformer_options=topts,
+                         minimax_payload=minimax_payload, denoise_mask=denoise_mask,
+                         audio_denoise_mask=audio_denoise_mask, **kwargs)
+
+    cls._forward = _vf_h3_forward
+
+    # Shared helper: stage an offloaded or NVFP4 Linear weight onto `dev` ONCE across multi-chunk loops.
+    # - NVFP4: pre-dequantize ONCE to `compute_dt` on `dev` (avoids 9x-34x redundant dequantize_nvfp4!)
+    # - Offloaded INT8 ConvRot / FP8 QuantizedTensor or plain Tensor: stage 1x quantized weight onto `dev`
+    #   ONCE via `_parameters["weight"]` (avoids 9x-34x redundant 115-154MB CPU->GPU PCIe copies!).
+    def _stage_linear_once(lin, dev, compute_dt):
+        import comfy.model_management as _mm
+        import comfy_kitchen as _ck
+        from comfy.quant_ops import QuantizedTensor as _QT
+
+        if lin is None:
+            return None
+        w = getattr(lin, "weight", None)
+        if w is None:
+            return None
+        if isinstance(w, _QT) and getattr(w, "_layout_cls", None) == "TensorCoreNVFP4Layout" and compute_dt in (_t.float16, _t.bfloat16):
+            deq_dt = _t.float16 if (compute_dt == _t.bfloat16 and os.environ.get("VF_NVFP4_SCALED_FP16", "1").strip() != "0") else compute_dt
+            qdata = w._qdata if w._qdata.device == dev else _mm.cast_to_device(w._qdata, dev, None)
+            sc = w._params.scale if w._params.scale.device == dev else _mm.cast_to_device(w._params.scale, dev, None)
+            bsc = w._params.block_scale if w._params.block_scale.device == dev else _mm.cast_to_device(w._params.block_scale, dev, None)
+            w_f = _ck.dequantize_nvfp4(qdata, sc, bsc, deq_dt)
+            orig_shape = w._params.orig_shape
+            if w_f.shape[0] != orig_shape[0] or w_f.shape[1] != orig_shape[1]:
+                w_f = w_f[:orig_shape[0], :orig_shape[1]]
+            lin._vf_cached_nvfp4_w = w_f
+            def _undo_nvfp4():
+                try:
+                    delattr(lin, "_vf_cached_nvfp4_w")
+                except AttributeError:
+                    pass
+            return _undo_nvfp4
+        w_dev = w._qdata.device if (isinstance(w, _QT) and hasattr(w, "_qdata")) else w.device
+        if w_dev != dev and hasattr(lin, "_parameters") and "weight" in lin._parameters:
+            orig_param = lin._parameters["weight"]
+            w_gpu = orig_param.to(dev)
+            lin._parameters["weight"] = w_gpu
+            def _undo_staged():
+                lin._parameters["weight"] = orig_param
+            return _undo_staged
+        return None
+
+    mm_mod._vf_stage_linear_once = _stage_linear_once
+
+    # Token-Chunked + Native Volta FP16 MLP:
+    # - Shrinks peak MLP activation on 67,230 tokens from 5.79 GB -> 0.70 GB (-5.1 GB VRAM per GPU!)
+    # - Runs fc1 -> SwiGLU -> fc2 + LoRA addmm_ in native Volta FP16 (HFMA2 SwiGLU + 2.7x faster FP16
+    #   cuBLAS LoRA addmm_!) while keeping residual stream 100% BF16 (cos=0.999945, zero audio NaN).
+    # - Stages offloaded INT8/FP8/NVFP4 weights ONCE per block across all chunks (eliminates ~28 GB/step PCIe!).
+    mlp_cls = getattr(mm_mod, "MLP", None)
+    if mlp_cls is not None and hasattr(mlp_cls, "forward"):
+        _orig_mlp_fwd = mlp_cls.forward
+        _mlp_chunk_said = [False]
+
+        @functools.wraps(_orig_mlp_fwd)
+        def _vf_mlp_forward(self, x):
+            if x.dim() != 2 or x.requires_grad or not x.is_cuda:
+                return _orig_mlp_fwd(self, x)
+            try:
+                chunk = int(os.environ.get("VF_H3_MLP_CHUNK", "8192"))
+            except ValueError:
+                chunk = 8192
+            s = x.shape[0]
+            dev = x.device
+            dt = x.dtype
+            _mlp_mode = os.environ.get("VF_H3_MLP_FP16", "0").strip().lower()
+            mlp_fp16 = _mlp_mode in ("1", "full") and dt == _t.bfloat16
+            fc1_fp16 = (_mlp_mode in ("1", "full", "safe", "fc1")) and dt == _t.bfloat16
+            do_chunk = chunk > 0 and s > chunk
+            if not do_chunk and not fc1_fp16:
+                return _orig_mlp_fwd(self, x)
+
+            import comfy.ops as _cops
+            fc1_dt = _t.float16 if fc1_fp16 else dt
+            fc2_dt = _t.float16 if mlp_fp16 else dt
+            if not _mlp_chunk_said[0]:
+                _mlp_chunk_said[0] = True
+                _mode_lbl = "fp16" if mlp_fp16 else ("fc1=fp16/swiglu+fc2=bf16" if fc1_fp16 else str(dt))
+                sys.stderr.write(
+                    "[volta-forever] MiniMax-H3 Fast MLP ACTIVE (S=%d, chunk=%s, compute=%s)\n"
+                    % (s, chunk if do_chunk else "full", _mode_lbl)
+                )
+
+            undos = []
+            _tls = _temp_lora_state()
+            _tls[0] += 1
+            _prof = os.environ.get("VF_H3_PROFILE", "0") == "1"
+            if _prof:
+                import time as _time
+                _t.cuda.synchronize(dev)
+                _mt0 = _time.perf_counter()
+            try:
+                if not do_chunk:
+                    xc = x.to(_t.float16) if fc1_fp16 else x
+                    h1 = self.fc1(xc)
+                    if fc1_fp16 and not mlp_fp16:
+                        h1 = h1.to(dt)
+                    y = _cops.linear_input_act(self.fc2, h1, "swiglu")
+                    del h1
+                    return y.to(dt) if mlp_fp16 else y
+                # Allocate large output BEFORE staging weights so 154MB/77MB staged weights
+                # cannot fragment/split large free CachingAllocator blocks (e.g. 2.1GB SOL ws).
+                out = _t.empty_like(x)
+                for lin, ldt in ((self.fc1, fc1_dt), (self.fc2, fc2_dt)):
+                    u = _stage_linear_once(lin, dev, ldt)
+                    if u is not None:
+                        undos.append(u)
+                for i in range(0, s, chunk):
+                    j = min(i + chunk, s)
+                    xc = x[i:j].to(_t.float16) if fc1_fp16 else x[i:j]
+                    h1 = self.fc1(xc)
+                    if fc1_fp16 and not mlp_fp16:
+                        h1 = h1.to(dt)
+                    y = _cops.linear_input_act(self.fc2, h1, "swiglu")
+                    out[i:j] = y.to(dt) if mlp_fp16 else y
+                    del h1, y
+                return out
+            finally:
+                if _prof:
+                    _t.cuda.synchronize(dev)
+                    _st = getattr(mm_mod, "_vf_prof_acc", None)
+                    if _st is None:
+                        _st = {"attn": 0.0, "mlp": 0.0}
+                        mm_mod._vf_prof_acc = _st
+                    _st["mlp"] += _time.perf_counter() - _mt0
+                _tls[0] -= 1
+                if _tls[0] <= 0:
+                    _tls[0] = 0
+                    _tls[1].clear()
+                for u in undos:
+                    u()
+
+        mlp_cls.forward = _vf_mlp_forward
+
+    mm_mod._volta_forever_minimax_installed = True
+
+
+def install_comfy_sparse_attention(sa_target):
+    """Optimize ComfyUI BlockSparseAttention (h3_sparse_attention) on V100:
+    Accepts either a module object or its `__globals__` dict (when loaded via spec_from_file_location).
+    1. Stage offloaded INT8/FP8/NVFP4 qkv_proj weights ONCE across all chunks (eliminates 17x-34x
+       redundant CPU->GPU PCIe copies or NVFP4 dequantizations per block!).
+    2. Bump PRODUCER_CHUNK 4096 -> VF_H3_QKV_CHUNK (default 8192) to halve GEMM/LoRA launch count.
+    3. Token-chunk out_proj (VF_H3_OUT_CHUNK, default 8192) with once-per-block weight staging
+       (saves ~1.5 GB peak activation VRAM per GPU; optional FP16 via VF_H3_ATTN_PROJ_FP16=1).
+    """
+    if os.environ.get("VF_SAFE") == "1":
+        return
+    is_dict = isinstance(sa_target, dict)
+    if (sa_target.get("_volta_forever_sa_installed", False) if is_dict else getattr(sa_target, "_volta_forever_sa_installed", False)):
+        return
+    _orig_h3_sa = sa_target.get("h3_sparse_attention") if is_dict else getattr(sa_target, "h3_sparse_attention", None)
+    if _orig_h3_sa is None:
+        return
+    import torch as _t
+
+    try:
+        qkv_chunk = int(os.environ.get("VF_H3_QKV_CHUNK", "4096"))
+    except ValueError:
+        qkv_chunk = 4096
+    if qkv_chunk >= 64 and (qkv_chunk % 64) == 0:
+        if is_dict and "PRODUCER_CHUNK" in sa_target:
+            sa_target["PRODUCER_CHUNK"] = qkv_chunk
+        elif (not is_dict) and hasattr(sa_target, "PRODUCER_CHUNK"):
+            sa_target.PRODUCER_CHUNK = qkv_chunk
+
+    _sa_said = [False]
+
+    class _VfAttnProxy:
+        __slots__ = ("_attn", "_qkv_fn", "_out_fn")
+        def __init__(self, attn, qkv_fn, out_fn):
+            self._attn = attn
+            self._qkv_fn = qkv_fn
+            self._out_fn = out_fn
+        def __getattr__(self, name):
+            if name == "qkv_proj" and self._qkv_fn is not None:
+                return self._qkv_fn
+            if name == "out_proj" and self._out_fn is not None:
+                return self._out_fn
+            return getattr(self._attn, name)
+
+    @functools.wraps(_orig_h3_sa)
+    def _vf_h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch, block_index):
+        dev = x.device
+        dt = x.dtype
+        proj_fp16 = os.environ.get("VF_H3_ATTN_PROJ_FP16", "0").strip() == "1" and dt == _t.bfloat16 and dev.type == "cuda"
+        compute_dt = _t.float16 if proj_fp16 else dt
+        try:
+            out_chunk = int(os.environ.get("VF_H3_OUT_CHUNK", "8192"))
+        except ValueError:
+            out_chunk = 8192
+
+        if not _sa_said[0]:
+            _sa_said[0] = True
+            cur_pc = sa_target.get("PRODUCER_CHUNK", 4096) if is_dict else getattr(sa_target, "PRODUCER_CHUNK", 4096)
+            sys.stderr.write(
+                "[volta-forever] MiniMax-H3 Sparse-Attn Fast Hook ACTIVE "
+                "(S=%d, qkv_chunk=%d, out_chunk=%d, proj=%s, once-staging=ON)\n"
+                % (x.shape[0], cur_pc, out_chunk, "fp16" if proj_fp16 else str(dt))
+            )
+
+        _mm_mod = sys.modules.get("comfy.ldm.minimax.model")
+        _stage_fn = getattr(_mm_mod, "_vf_stage_linear_once", None) if _mm_mod is not None else None
+        qkv = getattr(attn, "qkv_proj", None)
+        out_proj = getattr(attn, "out_proj", None)
+
+        # Stage qkv_proj LAZILY on the first chunk (AFTER sol_attn_chunked claims its ~2.1GB ws
+        # segment so staged weights never split the ws segment!) and release it IMMEDIATELY after
+        # the final chunk (BEFORE sol_attn_chunked allocates its ~918MB output buffer!).
+        qkv_state = [None, 0, False]  # [undo_fn, seen_tokens, staged_attempted]
+        expected_qkv_tokens = 0
+        if not getattr(patch, "vsa", False):
+            _n_tok = x.shape[0]
+            _pkey = (block_index, _n_tok, tuple(transformer_options.get("uuids", ())))
+            _first_pass = getattr(patch, "pooled", {}).get(_pkey) is None
+            expected_qkv_tokens = _n_tok * (2 if _first_pass else 1)
+
+        qkv_fn = None
+        if qkv is not None and (proj_fp16 or (_stage_fn is not None and x.shape[0] > 4096)):
+            def _fast_qkv(xc):
+                if not qkv_state[2] and _stage_fn is not None and x.shape[0] > 4096:
+                    qkv_state[2] = True
+                    qkv_state[0] = _stage_fn(qkv, dev, compute_dt)
+                res_c = qkv(xc.to(_t.float16)).to(dt) if proj_fp16 else qkv(xc)
+                qkv_state[1] += xc.shape[0]
+                if expected_qkv_tokens > 0 and qkv_state[1] >= expected_qkv_tokens:
+                    if qkv_state[0] is not None:
+                        qkv_state[0]()
+                        qkv_state[0] = None
+                    _temp_lora_state()[1].clear()
+                return res_c
+            qkv_fn = _fast_qkv
+
+        out_fn = None
+        if out_proj is not None and (proj_fp16 or (out_chunk > 0 and x.shape[0] > out_chunk)):
+            def _fast_out_proj(o):
+                if qkv_state[0] is not None:
+                    qkv_state[0]()
+                    qkv_state[0] = None
+                s_o = o.shape[0]
+                do_oc = out_chunk > 0 and s_o > out_chunk
+                if not do_oc:
+                    return out_proj(o.to(_t.float16)).to(o.dtype) if proj_fp16 else out_proj(o)
+                out_dim = _logical_weight_shape(out_proj.weight)[0]
+                res = _t.empty((s_o, out_dim), dtype=o.dtype, device=dev)
+                o_undo = _stage_fn(out_proj, dev, compute_dt) if _stage_fn is not None else None
+                try:
+                    for i in range(0, s_o, out_chunk):
+                        j = min(i + out_chunk, s_o)
+                        oc = o[i:j].to(_t.float16) if proj_fp16 else o[i:j]
+                        y = out_proj(oc)
+                        res[i:j] = y.to(o.dtype) if proj_fp16 else y
+                        del y
+                    return res
+                finally:
+                    if o_undo is not None:
+                        o_undo()
+            out_fn = _fast_out_proj
+
+        attn_arg = _VfAttnProxy(attn, qkv_fn, out_fn) if (qkv_fn is not None or out_fn is not None) else attn
+        _tls_sa = _temp_lora_state()
+        _tls_sa[0] += 1
+        _prof = os.environ.get("VF_H3_PROFILE", "0") == "1"
+        if _prof:
+            import time as _time
+            _t.cuda.synchronize(dev)
+            _at0 = _time.perf_counter()
+        try:
+            return _orig_h3_sa(attn_arg, x, rope_freqs, transformer_options, patch, block_index)
+        finally:
+            if _prof:
+                _t.cuda.synchronize(dev)
+                if _mm_mod is not None:
+                    _st = getattr(_mm_mod, "_vf_prof_acc", None)
+                    if _st is None:
+                        _st = {"attn": 0.0, "mlp": 0.0}
+                        _mm_mod._vf_prof_acc = _st
+                    _st["attn"] += _time.perf_counter() - _at0
+            _tls_sa[0] -= 1
+            if _tls_sa[0] <= 0:
+                _tls_sa[0] = 0
+                _tls_sa[1].clear()
+            if qkv_state[0] is not None:
+                qkv_state[0]()
+                qkv_state[0] = None
+
+    if is_dict:
+        sa_target["h3_sparse_attention"] = _vf_h3_sparse_attention
+        sa_target["_volta_forever_sa_installed"] = True
+    else:
+        sa_target.h3_sparse_attention = _vf_h3_sparse_attention
+        sa_target._volta_forever_sa_installed = True
+
+
+def install_comfy_gguf_convert(conv_mod):
+    """Unlock MiniMax-H3 GGUF (Q4_K / Q5_K / Q8_0) architecture detection in ComfyUI-GGUF."""
+    if os.environ.get("VF_SAFE") == "1":
+        return
+    if getattr(conv_mod, "_volta_forever_gguf_conv_installed", False):
+        return
+    _orig_detect = getattr(conv_mod, "detect_arch", None)
+    if _orig_detect is None:
+        return
+    from types import SimpleNamespace as _NS
+
+    @functools.wraps(_orig_detect)
+    def _vf_detect_arch(keys):
+        if "adaln_t_table" in keys or "audio_patch_proj.weight" in keys:
+            return _NS(arch="minimax_h3")
+        return _orig_detect(keys)
+
+    conv_mod.detect_arch = _vf_detect_arch
+    conv_mod._volta_forever_gguf_conv_installed = True
+    sys.stderr.write("[volta-forever] ComfyUI-GGUF MiniMax-H3 architecture support enabled\n")
+
+
+def install_comfy_gguf_ops(gguf_ops_mod):
+    """Apply Factorized Fused-addmm_ LoRA to GGMLOps.Linear (Q4_K / GGUF) so LoRA adapters do not
+    materialize up @ down (308 MB) onto dequantized weights every step."""
+    if os.environ.get("VF_SAFE") == "1" or os.environ.get("VF_COMFY_LORA_FAST", "1").strip() == "0":
+        return
+    if getattr(gguf_ops_mod, "_volta_forever_gguf_ops_installed", False):
+        return
+    GGMLOps = getattr(gguf_ops_mod, "GGMLOps", None)
+    dequantize_tensor = getattr(gguf_ops_mod, "dequantize_tensor", None)
+    if GGMLOps is None or dequantize_tensor is None or not hasattr(GGMLOps, "Linear"):
+        return
+    import torch as _t
+    import torch.nn.functional as _F
+    import comfy.ops as _cops
+    import comfy.model_management as _mm
+
+    lin_cls = GGMLOps.Linear
+    _orig_fwd_ggml = lin_cls.forward_ggml_cast_weights
+
+    @functools.wraps(_orig_fwd_ggml)
+    def _vf_forward_ggml_cast_weights(self, input):
+        w = self.weight
+        w_patches = getattr(w, "patches", None) if w is not None else None
+        if (
+            w_patches
+            and not _mm.in_training
+            and not (_t.is_grad_enabled() and (input.requires_grad or getattr(w, "requires_grad", False)))
+            and len(getattr(self, "weight_function", ())) == 0
+            and getattr(self, "weight_lowvram_function", None) is None
+            and len(getattr(self, "bias_function", ())) == 0
+            and getattr(self, "bias_lowvram_function", None) is None
+        ):
+            # Flatten [(patches, key), ...] and check if all are pure linear LoRAs
+            all_patches = []
+            for p_list, _k in w_patches:
+                all_patches.extend(p_list)
+            w_shape = getattr(w, "tensor_shape", w.shape)
+            loras = _extract_factorized_loras_from_patches(all_patches, w_shape[0], w_shape[1])
+            if loras is not None:
+                dtype = input.dtype
+                device = input.device
+                non_blocking = _mm.device_supports_non_blocking(device)
+                bias = None
+                if self.bias is not None:
+                    bias = self.get_weight(self.bias.to(device), dtype)
+                    bias = _cops.cast_to(bias, dtype, device, non_blocking=non_blocking, copy=False)
+                # Dequantize Q4_K weight directly on GPU WITHOUT merging LoRA
+                w_dev = w if w.device == device else w.to(device)
+                weight = dequantize_tensor(w_dev, dtype, self.dequant_dtype)
+                if type(weight) is not _t.Tensor:
+                    weight = _t.Tensor(weight)
+                weight = _cops.cast_to(weight, dtype, device, non_blocking=non_blocking, copy=False)
+                out = _F.linear(input, weight, bias)
+                del weight
+                return _apply_factorized_loras(out, input, loras)
+        return _orig_fwd_ggml(self, input)
+
+    lin_cls.forward_ggml_cast_weights = _vf_forward_ggml_cast_weights
+    gguf_ops_mod._volta_forever_gguf_ops_installed = True
+    sys.stderr.write("[volta-forever] ComfyUI-GGUF Factorized LoRA acceleration enabled\n")

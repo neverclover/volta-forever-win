@@ -368,9 +368,18 @@ impl<'a> Body<'a> {
         c: &[&str],
     ) -> Result<(), Unsupported> {
         if self.options.int8_tc {
-            let a_pairs: Vec<[&str; 2]> = a.chunks(2).map(|p| [p[0], p[1]]).collect();
-            self.mma_int8_tc(types, satfinite, d, &a_pairs, b, c);
-            return Ok(());
+            // For unpaired m16n8k32/m16n8k16 with >8 distinct INT8 pairs (e.g. sol_exact P×V),
+            // non-ldmatrix `volta_pair` emits more SHFLs than `dp4a` and wastes half the TC.
+            // Keep `mma_int8_tc` when operands come from `ldmatrix` (`in_halves`) or in smaller kernels.
+            let from_ld = self.options.aligned_rows
+                && a.chunks(2)
+                    .zip(b)
+                    .all(|(p, &br)| self.plan.in_halves(&[p[0], p[1]], br));
+            if from_ld || self.distinct_int8_pairs == 0 {
+                let a_pairs: Vec<[&str; 2]> = a.chunks(2).map(|p| [p[0], p[1]]).collect();
+                self.mma_int8_tc(types, satfinite, d, &a_pairs, b, c);
+                return Ok(());
+            }
         }
         // The instruction reads all its operands before it writes a result; the products it is made
         // of here write theirs one after the other. A result register that is also an operand

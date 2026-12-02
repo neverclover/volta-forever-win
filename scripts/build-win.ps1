@@ -30,11 +30,26 @@ try {
     # Keep dist\win\bin present so cuda-pathfinder/CuPy 14.x (which infers CUDA_PATH from
     # loaded nvrtc64_130_0.dll's grandparent and calls os.add_dll_directory(CUDA_PATH\bin)) works.
     New-Item -ItemType Directory -Force -Path (Join-Path $dist "bin") | Out-Null
-    Copy-Item "target\release\cuda.dll" (Join-Path $dist "nvcuda.dll") -Force
-    Copy-Item "target\release\vf_inject.dll" (Join-Path $dist "vf_inject.dll") -Force
-    Copy-Item "target\release\nvJitLink.dll" (Join-Path $dist "nvJitLink_130_0.dll") -Force
-    Copy-Item "target\release\vf.exe" (Join-Path $dist "vf.exe") -Force
-    Copy-Item "target\release\vf-translate.exe" (Join-Path $dist "vf-translate.exe") -Force
+    New-Item -ItemType Directory -Force -Path (Join-Path $dist "python") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $dist "forward") | Out-Null
+
+    function Copy-HotSwap([string]$Src, [string]$Dst) {
+        try {
+            Copy-Item $Src $Dst -Force
+        } catch {
+            $prev = "$Dst.prev"
+            if (Test-Path $prev) { Remove-Item $prev -Force -ErrorAction SilentlyContinue }
+            if (Test-Path $Dst) { Move-Item $Dst $prev -Force }
+            Copy-Item $Src $Dst -Force
+        }
+    }
+
+    Copy-HotSwap "target\release\cuda.dll" (Join-Path $dist "nvcuda.dll")
+    Copy-HotSwap "target\release\vf_inject.dll" (Join-Path $dist "vf_inject.dll")
+    Copy-HotSwap "target\release\nvJitLink.dll" (Join-Path $dist "nvJitLink_130_0.dll")
+    Copy-HotSwap "target\release\vf.exe" (Join-Path $dist "vf.exe")
+    Copy-HotSwap "target\release\vf-translate.exe" (Join-Path $dist "vf-translate.exe")
+    Copy-Item "python\*.py" (Join-Path $dist "python") -Force
 
     if (Test-Path $Cuda12Bin) {
         Write-Host "=== Generating 22 Windows CUDA 13 forwarding DLLs ==="
@@ -43,6 +58,33 @@ try {
             $fwdArgs += @("--new", $Cuda13Bin)
         }
         & ".\target\release\vf-fwdgen.exe" @fwdArgs
+
+        $nvcc = Join-Path $Cuda12Bin "nvcc.exe"
+        $faSrc = Join-Path $root "crates\vf-fwdgen\bf16tc\flash_attn_sm70.cu"
+        if ((Test-Path $nvcc) -and (Test-Path $faSrc)) {
+            Write-Host "=== Compiling native sm_70 FlashAttention-2 DLL (vf_flash_attn_sm70.dll) ==="
+            $faOut = Join-Path $dist "forward\vf_flash_attn_sm70.dll"
+            $faTmp = Join-Path $dist "forward\vf_flash_attn_sm70.new.dll"
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vcvars = $null
+            if (Test-Path $vswhere) {
+                $vsPath = & $vswhere -latest -property installationPath
+                if ($vsPath) {
+                    $cand = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+                    if (Test-Path $cand) { $vcvars = $cand }
+                }
+            }
+            if ($vcvars) {
+                cmd /c "`"$vcvars`" >nul && `"$nvcc`" -arch=sm_70 -O3 --use_fast_math -std=c++17 --shared -o `"$faTmp`" `"$faSrc`""
+            } else {
+                & $nvcc -arch=sm_70 -O3 --use_fast_math -std=c++17 --shared -o $faTmp $faSrc
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "nvcc failed compiling flash_attn_sm70.cu (exit $LASTEXITCODE)"
+            }
+            Copy-HotSwap $faTmp $faOut
+            Remove-Item $faTmp, ($faTmp -replace '\.dll$', '.lib'), ($faTmp -replace '\.dll$', '.exp') -Force -ErrorAction SilentlyContinue
+        }
     } else {
         Write-Warning "CUDA 12.9 bin directory not found at $Cuda12Bin; skipping forwarder generation. Run `vf fetch --all` or pass -Cuda12Bin."
     }

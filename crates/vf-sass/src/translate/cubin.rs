@@ -229,16 +229,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
         let parsed = tables.and_then(|tables| {
             let code = &e.sections[si].data;
             if arch == 75 {
-                let mut fd = parse_function(dec75, &name, code, registers, tables)?;
-                if opts.int8_sass_tc
-                    && fd
-                        .src
-                        .iter()
-                        .any(|d| d.name == "imma_8816_8_8_" && d.op_or_name("SAT", 0) == 0)
-                {
-                    fd.scratch_need = fd.scratch_need.max(12);
-                }
-                return Ok(fd);
+                return parse_function(dec75, &name, code, registers, tables);
             }
             let mut helpers_list: Vec<(usize, u64, u64, u8, u8)> = symbols
                 .iter()
@@ -288,11 +279,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     .src
                     .iter()
                     .enumerate()
-                    .any(|(idx, d)| {
-                        !fd.ampere_ops.contains_key(&idx)
-                            && d.name == "imma_8816_8_8_"
-                            && d.op_or_name("SAT", 0) == 0
-                    })
+                    .any(|(idx, d)| !fd.ampere_ops.contains_key(&idx) && d.name == "imma_8816_8_8_")
             {
                 fd.scratch_need = fd.scratch_need.max(12);
             }
@@ -436,24 +423,12 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         bump_highest(&mut fd.highest, *ra, a_w);
                         bump_highest(&mut fd.highest, *rb, b_w);
                         bump_highest(&mut fd.highest, *rd, 4);
-                        if opts.int8_sass_tc && !*sat {
-                            let top_clobbers_bot = [*ra + 1, *rb]
-                                .into_iter()
-                                .chain(k32.then_some(*ra + 3))
-                                .chain(k32.then_some(*rb + 1))
-                                .chain((*rc != 255).then_some(*rc + 2))
-                                .chain((*rc != 255).then_some(*rc + 3))
-                                .any(|r| r == *rd || r == *rd + 1);
-                            fd.ampere_scratch_need =
-                                fd.ampere_scratch_need.max(if top_clobbers_bot { 14 } else { 12 });
-                        } else {
-                            let overlaps = |base: u32, len: u32| (base..base + len).any(|r| r >= *rd && r < *rd + 4);
-                            let need_extra = overlaps(*ra, a_w)
-                                || overlaps(*rb, b_w)
-                                || (*rc != 255 && *rd != *rc && overlaps(*rc, 4))
-                                || (*sat && *rc != 255);
-                            fd.ampere_scratch_need = fd.ampere_scratch_need.max(if need_extra { 12 } else { 8 });
-                        }
+                        let overlaps = |base: u32, len: u32| (base..base + len).any(|r| r >= *rd && r < *rd + 4);
+                        let need_extra = overlaps(*ra, a_w)
+                            || overlaps(*rb, b_w)
+                            || (*rc != 255 && *rd != *rc && overlaps(*rc, 4))
+                            || (*sat && *rc != 255);
+                        fd.ampere_scratch_need = fd.ampere_scratch_need.max(if need_extra { 12 } else { 8 });
                     }
                 }
             }
@@ -635,7 +610,22 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
             // The predicates of each, then the registers of the translation, which start after
             // the last one any of them uses.
             let predicates: Result<Vec<Predicates>, Refused> = fs.iter().map(|f| stand_ins(f)).collect();
-            let attempt_result = predicates.and_then(|predicates| {
+            let int8_tc_scratch_for = |f: &FuncData| -> u32 {
+                if f.ampere_ops
+                    .values()
+                    .any(|o| matches!(o, super::ampere::Operation::Imma168 { .. }))
+                {
+                    16
+                } else if f.src.iter().enumerate().any(|(i, d)| {
+                    d.name == "imma_8816_8_8_" && !f.ampere_ops.contains_key(&i) && d.op_or_name("SAT", 0) == 0
+                }) {
+                    12
+                } else {
+                    0
+                }
+            };
+            let has_int8_imma = fs.iter().any(|f| int8_tc_scratch_for(f) > 0);
+            let mut run_group = |predicates: &[Predicates], use_int8_sass_tc: bool| -> Result<Vec<(usize, TransResult)>, Refused> {
                 let saves = predicates.iter().map(|p| p.save_slots).max().unwrap_or(0);
                 // A function's pairing plan depends on the original instructions and control
                 // flow. Register-placement retries and budget alternatives can reuse it.
@@ -841,7 +831,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             borrowed.as_mut(),
                             None,
                             opts.list_schedule,
-                            opts.int8_sass_tc,
+                            use_int8_sass_tc,
                             0,
                             &reloc_origins,
                         ) {
@@ -900,6 +890,9 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     let mut lane_needed_after_entry = false;
                     for (k, (f, plan)) in fs.iter().zip(plans.iter()).enumerate() {
                         let mut need = f.ampere_scratch_need;
+                        if use_int8_sass_tc {
+                            need = need.max(int8_tc_scratch_for(f));
+                        }
                         if let Some(plan) = plan {
                             if !plan.kept().is_empty() {
                                 need = need.max(2);
@@ -924,7 +917,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                     need = need.max(movm_scratch_need());
                                     lane_needed_after_entry = true;
                                 } else if d.name == "imma_8816_8_8_" && !f.ampere_ops.contains_key(&i) {
-                                    let imma_s = if opts.int8_sass_tc && d.op_or_name("SAT", 0) == 0 {
+                                    let imma_s = if use_int8_sass_tc && d.op_or_name("SAT", 0) == 0 {
                                         12
                                     } else {
                                         imma_scratch_need()
@@ -1200,7 +1193,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         place.insert(u, r);
                     }
                     let mut result = Vec::new();
-                    for (k, (&si, predicates)) in indices.iter().zip(&predicates).enumerate() {
+                    for (k, (&si, predicates)) in indices.iter().zip(predicates.iter()).enumerate() {
                         let plan = &plans[k];
                         let mut func_rows_at = HashMap::new();
                         if let Some(plan) = plan {
@@ -1238,7 +1231,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             borrowed.as_mut(),
                             compact_overlay.as_ref(),
                             opts.list_schedule,
-                            opts.int8_sass_tc,
+                            use_int8_sass_tc,
                             ldgsts_scratch_regs,
                             &reloc_origins,
                         ) {
@@ -1648,6 +1641,13 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 Err(Refused(format!(
                     "more registers than its required block of {threads} threads allows ({limit})"
                 )))
+            };
+            let attempt_result = predicates.and_then(|predicates| {
+                if opts.int8_sass_tc && has_int8_imma {
+                    run_group(&predicates, true).or_else(|_| run_group(&predicates, false))
+                } else {
+                    run_group(&predicates, opts.int8_sass_tc)
+                }
             });
             match attempt_result {
                 Ok(d) => done = d,

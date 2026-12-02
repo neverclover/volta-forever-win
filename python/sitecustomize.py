@@ -25,6 +25,8 @@ def _volta_forever_triton():
     here = sys._volta_forever_site = os.path.dirname(os.path.abspath(__file__))
     is_safe = os.environ.get("VF_SAFE") == "1"
     if not is_safe and sys.version_info >= (3, 9):
+        if not os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:512"
         if os.environ.get("VF_TRITON_TC", "").strip() not in ("", "0") \
                 and not any(getattr(f, "volta_forever_triton", False) for f in sys.meta_path):
             sys.meta_path.insert(0, _volta_forever_Finder(here))
@@ -34,22 +36,27 @@ def _volta_forever_triton():
                 try:
                     _volta_forever_torch_module(here).install(existing_torch)
                 except Exception as e:  # noqa: BLE001
-                    if not getattr(sys, "_volta_forever_torch_said", False):
-                        sys._volta_forever_torch_said = True
+                    said = getattr(sys, "_volta_forever_torch_said", None)
+                    if not isinstance(said, set):
+                        said = set()
+                        sys._volta_forever_torch_said = said
+                    if "install" not in said:
+                        said.add("install")
                         sys.stderr.write("[volta-forever] VF_TORCH_SCALED_MM is not used: %s: %s\n" % (type(e).__name__, e))
-            elif not any(getattr(f, "volta_forever_torch", False) for f in sys.meta_path):
+            if not any(getattr(f, "volta_forever_torch", False) for f in sys.meta_path):
                 sys.meta_path.insert(0, _volta_forever_TorchFinder(here))
     return True
 
 
 class _volta_forever_TorchLoader(object):
-    """Wraps torch's original loader once, restoring __loader__ before exec_module so TorchScript
-    and inspect see the original SourceFileLoader, then installing the V100 _scaled_mm bridge."""
+    """Wraps torch / comfy_kitchen / comfy attention loaders once, restoring __loader__ before
+    exec_module, then installing volta-forever's V100 hooks."""
 
-    def __init__(self, orig_loader, spec, here):
+    def __init__(self, orig_loader, spec, here, hook_name):
         self._orig = orig_loader
         self._spec = spec
         self._here = here
+        self._hook_name = hook_name
 
     def create_module(self, spec):
         create = getattr(self._orig, "create_module", None)
@@ -60,24 +67,46 @@ class _volta_forever_TorchLoader(object):
         module.__loader__ = self._orig
         self._orig.exec_module(module)
         try:
-            _volta_forever_torch_module(self._here).install(module)
-        except Exception as e:  # noqa: BLE001 (PyTorch is left as it is)
+            vf_mod = _volta_forever_torch_module(self._here)
+            getattr(vf_mod, self._hook_name)(module)
+        except Exception as e:  # noqa: BLE001 (target library is left as it is)
             sys = _volta_forever_sys
-            if not getattr(sys, "_volta_forever_torch_said", False):
-                sys._volta_forever_torch_said = True
-                sys.stderr.write("[volta-forever] VF_TORCH_SCALED_MM is not used: %s: %s\n" % (type(e).__name__, e))
+            said = getattr(sys, "_volta_forever_torch_said", None)
+            if not isinstance(said, set):
+                said = set()
+                sys._volta_forever_torch_said = said
+            if self._hook_name not in said:
+                said.add(self._hook_name)
+                sys.stderr.write("[volta-forever] %s is not used: %s: %s\n" % (self._hook_name, type(e).__name__, e))
 
 
 class _volta_forever_TorchFinder(object):
-    """On sys.meta_path: intercepts top-level `torch` import to install the V100 _scaled_mm bridge."""
+    """On sys.meta_path: intercepts torch, comfy_kitchen.backends.cuda, and comfy.ldm.modules.attention."""
     volta_forever_torch = True
+    _TARGETS = {
+        "torch": "install",
+        "comfy_kitchen": "install_comfy_kitchen_root",
+        "comfy_kitchen.backends.cuda": "install_comfy_kitchen",
+        "comfy.ldm.modules.attention": "install_comfy_attention",
+        "comfy.ops": "install_comfy_ops",
+        "comfy.model_management": "install_comfy_model_management",
+        "comfy.model_patcher": "install_comfy_model_patcher",
+        "comfy.ldm.minimax.model": "install_comfy_minimax",
+        "comfy_extras.nodes_sparse_attention": "install_comfy_sparse_attention",
+    }
 
     def __init__(self, here):
         self.here = here
         self._in_find = False
 
     def find_spec(self, name, path=None, target=None):
-        if name != "torch" or self._in_find:
+        hook_name = self._TARGETS.get(name)
+        if hook_name is None and "GGUF" in name:
+            if name.endswith(".tools.convert"):
+                hook_name = "install_comfy_gguf_convert"
+            elif name.endswith(".ops"):
+                hook_name = "install_comfy_gguf_ops"
+        if hook_name is None or self._in_find:
             return None
         sys = _volta_forever_sys
         self._in_find = True
@@ -94,7 +123,7 @@ class _volta_forever_TorchFinder(object):
                     continue
                 spec = find(name, path, target)
                 if spec is not None and spec.loader is not None:
-                    spec.loader = _volta_forever_TorchLoader(spec.loader, spec, self.here)
+                    spec.loader = _volta_forever_TorchLoader(spec.loader, spec, self.here, hook_name)
                     return spec
             return None
         except Exception as e:  # noqa: BLE001

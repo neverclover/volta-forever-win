@@ -9206,3 +9206,86 @@ fn phase1_int8_bounded_b_cache_dead_a_eviction_and_k1024_chain_exact() {
     }
 }
 
+#[test]
+fn pairs_layout_dataflow_soundness_regressions() {
+    let opts = Options {
+        pairs: true,
+        pair_trans_b: true,
+        ..Options::default()
+    };
+
+    // Regression 1a: `q_alu_op` whose sources are NOT in Layout::Q (e.g. `add.f32 %d0, %other, 0f3f800000`)
+    // executes in Normal layout; downstream read of %d0 must NOT unshuffle it as if it were Layout::Q.
+    let src_1a = "{\n\
+        \t.reg .b32 %a0, %a1, %bx, %by, %sa, %sb;\n\
+        \t.reg .f32 %d0, %d1, %d2, %d3, %e0, %e1, %e2, %e3, %other, %out;\n\
+        \tmov.f32 %d0, 0f00000000; mov.f32 %d1, 0f00000000; mov.f32 %d2, 0f00000000; mov.f32 %d3, 0f00000000;\n\
+        \tmov.f32 %e0, 0f00000000; mov.f32 %e1, 0f00000000; mov.f32 %e2, 0f00000000; mov.f32 %e3, 0f00000000;\n\
+        \tldmatrix.sync.aligned.m8n8.x2.shared.b16 {%a0, %a1}, [%sa];\n\
+        \tldmatrix.sync.aligned.m8n8.x2.shared.b16 {%bx, %by}, [%sb];\n\
+        \tmma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1}, {%bx}, {%d0, %d1, %d2, %d3};\n\
+        \tmma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%e0, %e1, %e2, %e3}, {%a0, %a1}, {%by}, {%e0, %e1, %e2, %e3};\n\
+        \tadd.f32 %d0, %other, 0f3f800000;\n\
+        \tmov.f32 %out, %d0;\n\
+        \tret;\n\
+    }";
+    let (ptx_1a, _, _) = body_reporting_shared(src_1a, &[], &HashMap::new(), 64, opts, true).unwrap();
+    // Because %d0 was overwritten in Normal layout by `add.f32 %d0, %other, 1.0`, `mov.f32 %out, %d0`
+    // must NOT be preceded by a `shfl.sync.idx.b32 %d0, %d0` unshuffle!
+    let add_pos = ptx_1a.find("add.f32 %d0, %other, 0f3f800000;").expect(&ptx_1a);
+    let mov_pos = ptx_1a.find("mov.f32 %out, %d0;").expect(&ptx_1a);
+    assert!(
+        !ptx_1a[add_pos..mov_pos].contains("shfl.sync.idx.b32 %d0"),
+        "Normal-layout q_alu_op result must not be unshuffled:\n{ptx_1a}"
+    );
+
+    // Regression 1b: Guarded write to a paired accumulator in Layout::Q joins Q with Normal -> Conflict,
+    // which must drop the pair instead of silently leaving half the lanes in Q layout.
+    let src_1b = "{\n\
+        \t.reg .b32 %a0, %a1, %bx, %by, %sa, %sb;\n\
+        \t.reg .f32 %d0, %d1, %d2, %d3, %e0, %e1, %e2, %e3, %other, %out;\n\
+        \t.reg .pred %p;\n\
+        \tmov.f32 %d0, 0f00000000; mov.f32 %d1, 0f00000000; mov.f32 %d2, 0f00000000; mov.f32 %d3, 0f00000000;\n\
+        \tmov.f32 %e0, 0f00000000; mov.f32 %e1, 0f00000000; mov.f32 %e2, 0f00000000; mov.f32 %e3, 0f00000000;\n\
+        \tldmatrix.sync.aligned.m8n8.x2.shared.b16 {%a0, %a1}, [%sa];\n\
+        \tldmatrix.sync.aligned.m8n8.x2.shared.b16 {%bx, %by}, [%sb];\n\
+        \tmma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1}, {%bx}, {%d0, %d1, %d2, %d3};\n\
+        \tmma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%e0, %e1, %e2, %e3}, {%a0, %a1}, {%by}, {%e0, %e1, %e2, %e3};\n\
+        \t@%p mov.f32 %d0, %other;\n\
+        \tmov.f32 %out, %d0;\n\
+        \tret;\n\
+    }";
+    let (ptx_1b, _, _) = body_reporting_shared(src_1b, &[], &HashMap::new(), 64, opts, true).unwrap();
+    // Pair must be dropped: unpaired lowering emits 4 m8n8k4 instructions (2 per m16n8k8), whereas paired emits 2.
+    assert_eq!(
+        count(&ptx_1b, "mma.sync.aligned.m8n8k4."),
+        4,
+        "Guarded write to Q-layout register must drop the pair:\n{ptx_1b}"
+    );
+
+    // Regression 1c: Read-only first operand (e.g., `st.shared.f32 [%d0], %other`) must treat %d0 as a READ
+    // (unshuffling it before the store if paired, or dropping the pair), NOT overwrite its layout to Normal.
+    let src_1c = "{\n\
+        \t.reg .b32 %a0, %a1, %bx, %by, %sa, %sb;\n\
+        \t.reg .b32 %d0, %d1, %d2, %d3, %e0, %e1, %e2, %e3, %other, %out;\n\
+        \tmov.b32 %d0, 0; mov.b32 %d1, 0; mov.b32 %d2, 0; mov.b32 %d3, 0;\n\
+        \tmov.b32 %e0, 0; mov.b32 %e1, 0; mov.b32 %e2, 0; mov.b32 %e3, 0;\n\
+        \tldmatrix.sync.aligned.m8n8.x2.shared.b16 {%a0, %a1}, [%sa];\n\
+        \tldmatrix.sync.aligned.m8n8.x2.shared.b16 {%bx, %by}, [%sb];\n\
+        \tmma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1}, {%bx}, {%d0, %d1, %d2, %d3};\n\
+        \tmma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%e0, %e1, %e2, %e3}, {%a0, %a1}, {%by}, {%e0, %e1, %e2, %e3};\n\
+        \tst.shared.b32 [%d0], %other;\n\
+        \tmov.b32 %out, %d0;\n\
+        \tret;\n\
+    }";
+    let (ptx_1c, _, _) = body_reporting_shared(src_1c, &[], &HashMap::new(), 64, opts, true).unwrap();
+    if count(&ptx_1c, "mma.sync.aligned.m8n8k4.") == 2 {
+        let st_pos = ptx_1c.find("st.shared.b32 [%d0], %other;").expect(&ptx_1c);
+        assert!(
+            ptx_1c[..st_pos].contains("shfl.sync.idx.b32 %d0, %d0"),
+            "Paired store address %d0 must be unshuffled before st.shared:\n{ptx_1c}"
+        );
+    }
+}
+
+

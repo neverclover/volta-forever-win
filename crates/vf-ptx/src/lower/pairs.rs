@@ -456,10 +456,10 @@ fn whole_places(graph: &Graph, whole_entry: bool) -> Vec<bool> {
 struct Candidate<'a> {
     kind: PairKind,
     d: Vec<&'a str>,
-    /// Initial C value for each of the four accumulator slots (`d[i]` or `"0f00000000"`).
+    /// Initial C value for each of the four accumulator slots (a register or `"0f00000000"`).
     c_init: Vec<&'a str>,
-    /// Whether slot `i` reads `d[i]` (true for in-place, false for known-zero).
-    reads_d: [bool; 4],
+    /// Distinct non-zero accumulator registers read from `c` (`c[i]` when not known-zero).
+    c_reads: Vec<&'a str>,
     /// Canonical `ldmatrix` destination names where `a_from_ld[f]`, else raw register names.
     a: Vec<&'a str>,
     /// Raw A operand names as written in the instruction (for write-hazard checks).
@@ -603,13 +603,21 @@ fn candidate<'a>(
         transposed.push(b_trans);
     }
     let mut c_init = Vec::with_capacity(4);
-    let mut reads_d = [false; 4];
+    let mut c_reads = Vec::with_capacity(4);
     for (i, (&di, &ci)) in d.iter().zip(&c).enumerate() {
         if di == ci {
             c_init.push(di);
-            reads_d[i] = true;
+            c_reads.push(di);
         } else if super::plan::is_zero_literal(ci) || plan.zeros.contains(ci) || local_zeros.contains(ci) {
             c_init.push("0f00000000");
+        } else if kind != PairKind::Fp16Half
+            && let Some(reg) = scan::register(ci)
+            && !d.iter().enumerate().any(|(j, &dj)| j != i && dj == reg)
+        {
+            c_init.push(reg);
+            if !c_reads.contains(&reg) {
+                c_reads.push(reg);
+            }
         } else {
             return None;
         }
@@ -636,7 +644,7 @@ fn candidate<'a>(
         kind,
         d,
         c_init,
-        reads_d,
+        c_reads,
         a,
         raw_a,
         b,
@@ -794,19 +802,63 @@ fn q_alu_op<'a>(
     Some(QAlu { dst, sources })
 }
 
-/// The registers of S that the instruction reads, when it does not write any: what follows its
-/// first operand (the first operand of an instruction that writes no register, such as the address
-/// of a store, counts as written: such an instruction drops the pairs). Registers currently known
-/// to hold a lane-uniform literal (`local_uniform`) have the same value in both layouts and need
-/// no conversion.
+/// Returns true when the PTX instruction's first operand is a destination register written by the
+/// instruction (as opposed to a read-only address, branch target, barrier, or side-effect operand).
+fn writes_first_operand(instruction: &Instruction<'_>) -> bool {
+    let first = first_operand(instruction.operands).trim_start();
+    if first.starts_with('[') {
+        return false;
+    }
+    let head = instruction.opcode.split('.').next().unwrap_or(instruction.opcode);
+    if head == "call" {
+        return first.starts_with('(');
+    }
+    !matches!(
+        head,
+        "st"
+            | "stmatrix"
+            | "red"
+            | "prefetch"
+            | "prefetchu"
+            | "bra"
+            | "brx"
+            | "cp"
+            | "bar"
+            | "barrier"
+            | "mbarrier"
+            | "fence"
+            | "membar"
+            | "discard"
+            | "applypriority"
+            | "trap"
+            | "exit"
+            | "ret"
+            | "brkpt"
+            | "nanosleep"
+            | "pmevent"
+            | "setmaxnreg"
+            | "wgmma"
+    )
+}
+
+/// The registers of S that the instruction reads. For instructions that write their first operand,
+/// reads are everything after the first operand; for instructions whose first operand is read-only
+/// (e.g. stores, reductions, prefetches, branches), all operands are scanned. Registers currently
+/// known to hold a lane-uniform literal (`local_uniform`) have the same value in both layouts and
+/// need no conversion.
 fn read<'a>(
     instruction: &Instruction<'a>,
     registers: &HashSet<&'a str>,
     local_uniform: &HashSet<&str>,
 ) -> Vec<&'a str> {
-    let first = first_operand(instruction.operands);
+    let rest = if writes_first_operand(instruction) {
+        let first = first_operand(instruction.operands);
+        &instruction.operands[first.len()..]
+    } else {
+        instruction.operands
+    };
     let mut found: Vec<&str> = Vec::new();
-    for name in scan::names(&instruction.operands[first.len()..]) {
+    for name in scan::names(rest) {
         if registers.contains(name) && !local_uniform.contains(name) && !found.contains(&name) {
             found.push(name);
         }
@@ -858,53 +910,136 @@ pub(super) fn plan<'a>(
     if candidates.iter().flatten().count() < 2 {
         return Pairs::default();
     }
-    // Two products with the same A, the first computed at the second: straight-line code between
-    // them (entered from nowhere else, no bound of a block), nothing between that names the first's
-    // accumulator or writes/loads its operands again.
+    // Two products (or matching K-accumulation chains on the same D_x / D_y) with the same A,
+    // the first computed at the second: straight-line code between them, nothing between that
+    // names D_x (except later steps of the same K-chain) or writes/loads its operands again.
     let mut partner: Vec<Option<usize>> = vec![None; n];
     let mut found: Vec<(usize, usize)> = Vec::new();
+    let operands_match = |x: &Candidate<'_>, y: &Candidate<'_>| {
+        y.kind == x.kind
+            && y.a == x.a
+            && y.a_from_ld == x.a_from_ld
+            && y.b.len() == x.b.len()
+            && y.transposed == x.transposed
+            && y.d.iter().all(|register| {
+                !x.d.contains(register)
+                    && !x.c_reads.contains(register)
+                    && !x.raw_a.contains(register)
+                    && !x.raw_b.contains(register)
+                    && !x.a.contains(register)
+                    && !x.b.contains(register)
+            })
+            && x.d.iter().all(|register| {
+                !y.c_reads.contains(register) && !y.raw_b.contains(register) && !y.b.contains(register)
+            })
+    };
+    let collect_loads = |c: &Candidate<'_>, loads: &mut HashSet<usize>| {
+        for register in c.a.iter().chain(&c.b) {
+            if let Some(origin) = plan.origins.get(register) {
+                loads.insert(origin.statement);
+            }
+        }
+    };
     for k in 0..n {
-        let Some(x) = &candidates[k] else { continue };
+        let Some(x0) = &candidates[k] else { continue };
         if partner[k].is_some() {
             continue;
         }
-        let loads: HashSet<usize> =
-            x.a.iter()
-                .chain(&x.b)
-                .filter_map(|register| plan.origins.get(register))
-                .map(|origin| origin.statement)
-                .collect();
+        let mut xs: Vec<usize> = vec![k];
+        let mut loads: HashSet<usize> = HashSet::new();
+        collect_loads(x0, &mut loads);
+        let allow_chain = x0.c_reads.is_empty() || x0.c_reads == x0.d;
         for j in k + 1..n {
             if graph.predecessors[j] != [j - 1] || graph.instructions[j].scope {
                 break;
             }
-            if let Some(y) = &candidates[j]
+            if let Some(y0) = &candidates[j]
                 && partner[j].is_none()
-                && y.kind == x.kind
-                && y.a == x.a
-                && y.a_from_ld == x.a_from_ld
-                && y.b.len() == x.b.len()
-                && y.transposed == x.transposed
-                && y.d.iter().all(|register| {
-                    !x.d.contains(register)
-                        && !x.raw_a.contains(register)
-                        && !x.raw_b.contains(register)
-                        && !x.a.contains(register)
-                        && !x.b.contains(register)
-                })
-                && x.d.iter().all(|register| !y.raw_b.contains(register) && !y.b.contains(register))
+                && operands_match(x0, y0)
             {
-                partner[k] = Some(j);
-                partner[j] = Some(k);
-                found.push((k, j));
-                break;
+                if xs.len() == 1 {
+                    partner[k] = Some(j);
+                    partner[j] = Some(k);
+                    found.push((k, j));
+                    break;
+                }
+                // Match the remaining steps `xs[1..]` against a matching K-chain on `y0.d`.
+                if y0.c_reads.is_empty() || y0.c_reads == y0.d {
+                    let mut ys: Vec<usize> = vec![j];
+                    let mut next_step = 1usize;
+                    let mut m = j + 1;
+                    while m < n && next_step < xs.len() {
+                        if graph.predecessors[m] != [m - 1] || graph.instructions[m].scope {
+                            break;
+                        }
+                        let x_cur = candidates[xs[next_step]].as_ref().unwrap();
+                        if let Some(ym) = &candidates[m]
+                            && partner[m].is_none()
+                            && ym.d == y0.d
+                            && ym.c_reads == y0.d
+                            && operands_match(x_cur, ym)
+                        {
+                            ys.push(m);
+                            next_step += 1;
+                            m += 1;
+                            continue;
+                        }
+                        let between = &graph.instructions[m];
+                        if between.flow != Flow::Next
+                            || scan::names(between.operands).any(|name| x0.d.contains(&name) || y0.d.contains(&name))
+                            || loads.contains(&between.item)
+                            || scan::names(first_operand(between.operands)).any(|name| {
+                                xs[next_step..].iter().any(|&xi| {
+                                    let xc = candidates[xi].as_ref().unwrap();
+                                    xc.raw_a.contains(&name)
+                                        || xc.raw_b.contains(&name)
+                                        || xc.a.contains(&name)
+                                        || xc.b.contains(&name)
+                                })
+                            })
+                        {
+                            break;
+                        }
+                        m += 1;
+                    }
+                    if ys.len() == xs.len() {
+                        for (&xi, &yi) in xs.iter().zip(&ys) {
+                            partner[xi] = Some(yi);
+                            partner[yi] = Some(xi);
+                            found.push((xi, yi));
+                        }
+                        break;
+                    }
+                }
+            }
+            // Check if `j` is the next K-step accumulating in-place into the same `x0.d`.
+            if allow_chain
+                && let Some(xm) = &candidates[j]
+                && partner[j].is_none()
+                && xm.kind == x0.kind
+                && xm.d == x0.d
+                && xm.c_reads == x0.d
+                && xm.b.len() == x0.b.len()
+                && xm.a_from_ld == x0.a_from_ld
+                && xm.transposed == x0.transposed
+            {
+                xs.push(j);
+                collect_loads(xm, &mut loads);
+                continue;
             }
             let between = &graph.instructions[j];
             if between.flow != Flow::Next
-                || scan::names(between.operands).any(|name| x.d.contains(&name))
+                || scan::names(between.operands).any(|name| x0.d.contains(&name))
                 || loads.contains(&between.item)
                 || scan::names(first_operand(between.operands)).any(|name| {
-                    x.raw_a.contains(&name) || x.raw_b.contains(&name) || x.a.contains(&name) || x.b.contains(&name)
+                    xs.iter().any(|&xi| {
+                        let xc = candidates[xi].as_ref().unwrap();
+                        xc.c_reads.contains(&name)
+                            || xc.raw_a.contains(&name)
+                            || xc.raw_b.contains(&name)
+                            || xc.a.contains(&name)
+                            || xc.b.contains(&name)
+                    })
                 })
             {
                 break;
@@ -921,8 +1056,28 @@ pub(super) fn plan<'a>(
         let (x, y) = (candidates[k].as_ref(), candidates[j].as_ref());
         x.into_iter().chain(y).flat_map(|c| c.d.iter().copied())
     };
+    // Forward layout dataflow lattice for registers in `S`:
+    //   0 = Uninit, 1 = Both (lane-uniform literal), 2 = Q (paired layout),
+    //   3 = Normal (reused by ordinary PTX), 4 = Conflict (Q mixed with Normal).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Layout {
+        Uninit,
+        Both,
+        Q,
+        Normal,
+        Conflict,
+    }
+    let join_layout = |a: Layout, b: Layout| match (a, b) {
+        (Layout::Uninit, x) | (x, Layout::Uninit) => x,
+        (Layout::Conflict, _) | (_, Layout::Conflict) => Layout::Conflict,
+        (Layout::Both, x) | (x, Layout::Both) => x,
+        (Layout::Q, Layout::Q) => Layout::Q,
+        (Layout::Normal, Layout::Normal) => Layout::Normal,
+        (Layout::Q, Layout::Normal) | (Layout::Normal, Layout::Q) => Layout::Conflict,
+    };
+
     let mut standing = vec![true; found.len()];
-    let (registers, int8_registers, paired) = loop {
+    let (registers, int8_registers, paired, numbered, number, layout_in) = loop {
         let mut registers: HashSet<&str> = HashSet::new();
         let mut int8_registers: HashSet<&str> = HashSet::new();
         let mut paired: HashSet<usize> = HashSet::new();
@@ -938,46 +1093,167 @@ pub(super) fn plan<'a>(
                 paired.extend([ends.0, ends.1]);
             }
         }
-        let mut bad: HashSet<&str> = registers.iter().copied().filter(|name| !clean(name)).collect();
-        let mut local_uniform: HashSet<&'a str> = HashSet::new();
+        let mut numbered: Vec<&str> = registers.iter().copied().collect();
+        numbered.sort_unstable();
+        let number: HashMap<&str, usize> = numbered.iter().enumerate().map(|(at, name)| (*name, at)).collect();
+        let m = numbered.len();
+
+        // Precompute local_uniform at each instruction for copy_into / q_alu_op.
+        let mut local_uni_at: Vec<HashSet<&'a str>> = Vec::with_capacity(n);
+        let mut cur_lu: HashSet<&'a str> = HashSet::new();
         for (k, instruction) in graph.instructions.iter().enumerate() {
             if k == 0 || graph.predecessors[k] != [k - 1] || instruction.scope {
-                local_uniform.clear();
+                cur_lu.clear();
             }
-            if !paired.contains(&k)
-                && copy_into(instruction, &registers, uniform, &local_uniform).is_none()
-                && !(allow_trans_b
-                    && q_alu_op(instruction, whole[k], &registers, uniform, &local_uniform, clean)
-                        .is_some_and(|alu| !int8_registers.contains(alu.dst)))
-            {
-                // Written by something else.
-                bad.extend(scan::names(first_operand(instruction.operands)).filter(|name| registers.contains(name)));
-                // Read where the 32 lanes may not be together, or by an instruction after which they
-                // may not all be at the next one.
-                if !whole[k] || instruction.flow != Flow::Next {
-                    bad.extend(read(instruction, &registers, &local_uniform));
+            local_uni_at.push(cur_lu.clone());
+            update_local_uniform(&mut cur_lu, instruction, uniform);
+        }
+
+        // Forward fixpoint: layout_in[k][r] = layout of register r entering instruction k.
+        // In PTX `.reg` registers have no live-in values at function entry (inputs enter via
+        // `ld.param` / `mov`, which set `Normal` or `Both`), so entry state is `Uninit`.
+        let mut layout_in: Vec<Vec<Layout>> = vec![vec![Layout::Uninit; m]; n];
+        let mut layout_out: Vec<Vec<Layout>> = vec![vec![Layout::Uninit; m]; n];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for k in 0..n {
+                let mut state = vec![Layout::Uninit; m];
+                for &p in &graph.predecessors[k] {
+                    if p < n {
+                        for r in 0..m {
+                            state[r] = join_layout(state[r], layout_out[p][r]);
+                        }
+                    }
+                }
+                if state != layout_in[k] {
+                    layout_in[k] = state.clone();
+                    changed = true;
+                }
+                let instruction = &graph.instructions[k];
+                let lu = &local_uni_at[k];
+                if paired.contains(&k) {
+                    if let Some(c) = &candidates[k] {
+                        for &dst in &c.d {
+                            if let Some(&idx) = number.get(dst) {
+                                state[idx] = Layout::Q;
+                            }
+                        }
+                    }
+                } else if let Some((dst, src)) = copy_into(instruction, &registers, uniform, lu) {
+                    if let Some(&d_idx) = number.get(dst) {
+                        state[d_idx] = match src {
+                            None => Layout::Both,
+                            Some(s) => number.get(s).map_or(Layout::Normal, |&s_idx| state[s_idx]),
+                        };
+                    }
+                } else if allow_trans_b
+                    && let Some(alu) = q_alu_op(instruction, whole[k], &registers, uniform, lu, clean)
+                    && !int8_registers.contains(alu.dst)
+                {
+                    if let Some(&d_idx) = number.get(alu.dst) {
+                        let mut acc = Layout::Both;
+                        let mut has_q_src = false;
+                        for &(s, perm) in &alu.sources {
+                            if !perm && let Some(&s_idx) = number.get(s) {
+                                if state[s_idx] == Layout::Q {
+                                    has_q_src = true;
+                                }
+                                acc = join_layout(acc, state[s_idx]);
+                            }
+                        }
+                        state[d_idx] = match acc {
+                            Layout::Conflict => Layout::Conflict,
+                            Layout::Q if has_q_src => Layout::Q,
+                            _ => Layout::Normal,
+                        };
+                    }
+                } else if writes_first_operand(instruction) {
+                    for name in scan::names(first_operand(instruction.operands)) {
+                        if let Some(&idx) = number.get(name) {
+                            state[idx] = if instruction.guarded {
+                                join_layout(state[idx], Layout::Normal)
+                            } else {
+                                Layout::Normal
+                            };
+                        }
+                    }
+                }
+                if state != layout_out[k] {
+                    layout_out[k] = state;
+                    changed = true;
                 }
             }
-            update_local_uniform(&mut local_uniform, instruction, uniform);
+        }
+
+        let mut bad: HashSet<&str> = registers.iter().copied().filter(|name| !clean(name)).collect();
+        let mut bad_pair = vec![false; found.len()];
+        for (pair, &(k, j)) in found.iter().enumerate() {
+            if !standing[pair] {
+                continue;
+            }
+            for idx_i in [k, j] {
+                if let Some(c) = &candidates[idx_i] {
+                    for &cr in &c.c_reads {
+                        let ok = if let Some(&r_idx) = number.get(cr) {
+                            matches!(layout_in[idx_i][r_idx], Layout::Uninit | Layout::Q | Layout::Both)
+                        } else {
+                            uniform.contains(cr) || local_uni_at[idx_i].contains(cr)
+                        };
+                        if !ok {
+                            bad_pair[pair] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (k, instruction) in graph.instructions.iter().enumerate() {
+            let lu = &local_uni_at[k];
+            if paired.contains(&k) || copy_into(instruction, &registers, uniform, lu).is_some() {
+                continue;
+            }
+            if allow_trans_b
+                && let Some(alu) = q_alu_op(instruction, whole[k], &registers, uniform, lu, clean)
+                && !int8_registers.contains(alu.dst)
+            {
+                let mut acc = Layout::Both;
+                for &(s, perm) in &alu.sources {
+                    if !perm && let Some(&s_idx) = number.get(s) {
+                        acc = join_layout(acc, layout_in[k][s_idx]);
+                    }
+                }
+                if acc == Layout::Conflict {
+                    bad.insert(alu.dst);
+                }
+                continue;
+            }
+            if !allow_trans_b && writes_first_operand(instruction) {
+                bad.extend(scan::names(first_operand(instruction.operands)).filter(|name| registers.contains(name)));
+            }
+            for r in read(instruction, &registers, lu) {
+                let st = layout_in[k][number[r]];
+                if st == Layout::Conflict
+                    || (matches!(st, Layout::Q | Layout::Uninit) && (!whole[k] || instruction.flow != Flow::Next))
+                {
+                    bad.insert(r);
+                }
+            }
         }
         let mut dropped = false;
         for (pair, ends) in found.iter().enumerate() {
-            if standing[pair] && destinations(ends).any(|name| bad.contains(name)) {
+            if standing[pair] && (bad_pair[pair] || destinations(ends).any(|name| bad.contains(name))) {
                 standing[pair] = false;
                 dropped = true;
             }
         }
         if !dropped {
-            break (registers, int8_registers, paired);
+            break (registers, int8_registers, paired, numbered, number, layout_in);
         }
     };
     if registers.is_empty() {
         return Pairs::default();
     }
-    // Which registers of S may be read after each instruction (liveness, on every way).
-    let mut numbered: Vec<&str> = registers.iter().copied().collect();
-    numbered.sort_unstable();
-    let number: HashMap<&str, usize> = numbered.iter().enumerate().map(|(at, name)| (*name, at)).collect();
+    // Which registers of S may be read in Q-layout after each instruction (liveness, on every way).
     let words = numbered.len().div_ceil(64);
     let set = |names: &mut dyn Iterator<Item = &str>| {
         let mut bits = vec![0u64; words];
@@ -996,11 +1272,7 @@ pub(super) fn plan<'a>(
             local_uniform.clear();
         }
         if paired.contains(&k) {
-            let mut used = candidates[k].iter().flat_map(|c| {
-                c.d.iter()
-                    .zip(c.reads_d)
-                    .filter_map(|(&name, reads)| reads.then_some(name))
-            });
+            let mut used = candidates[k].iter().flat_map(|c| c.c_reads.iter().copied());
             let mut defined = candidates[k].iter().flat_map(|c| c.d.iter().copied());
             uses.push(set(&mut used));
             defines.push(set(&mut defined));
@@ -1010,16 +1282,26 @@ pub(super) fn plan<'a>(
         } else if allow_trans_b
             && let Some(alu) = q_alu_op(instruction, whole[k], &registers, uniform, &local_uniform, clean)
             && !int8_registers.contains(alu.dst)
+            && alu.sources.iter().any(|&(s, perm)| {
+                !perm && number.get(s).is_some_and(|&idx| layout_in[k][idx] == Layout::Q)
+            })
         {
-            let mut used = alu
-                .sources
-                .iter()
-                .filter_map(|&(src, perm)| (!perm && registers.contains(src)).then_some(src));
+            let mut used = alu.sources.iter().filter_map(|&(src, perm)| {
+                (!perm && number.get(src).is_some_and(|&idx| layout_in[k][idx] == Layout::Q)).then_some(src)
+            });
             uses.push(set(&mut used));
             defines.push(set(&mut std::iter::once(alu.dst)));
         } else {
-            uses.push(set(&mut read(instruction, &registers, &local_uniform).into_iter()));
-            defines.push(vec![0; words]);
+            let mut q_reads = read(instruction, &registers, &local_uniform)
+                .into_iter()
+                .filter(|r| layout_in[k][number[r]] == Layout::Q);
+            uses.push(set(&mut q_reads));
+            if writes_first_operand(instruction) && !instruction.guarded {
+                let mut normal_defs = scan::names(first_operand(instruction.operands)).filter(|r| registers.contains(r));
+                defines.push(set(&mut normal_defs));
+            } else {
+                defines.push(vec![0u64; words]);
+            }
         }
         update_local_uniform(&mut local_uniform, instruction, uniform);
     }
@@ -1054,10 +1336,16 @@ pub(super) fn plan<'a>(
         } else if allow_trans_b
             && let Some(alu) = q_alu_op(instruction, whole[k], &registers, uniform, &local_uniform, clean)
             && !int8_registers.contains(alu.dst)
+            && alu.sources.iter().any(|&(s, perm)| {
+                !perm && number.get(s).is_some_and(|&idx| layout_in[k][idx] == Layout::Q)
+            })
         {
             pairs.q_alu.insert(instruction.item, alu);
         } else {
-            let reads = read(instruction, &registers, &local_uniform);
+            let reads: Vec<&str> = read(instruction, &registers, &local_uniform)
+                .into_iter()
+                .filter(|r| layout_in[k][number[r]] == Layout::Q)
+                .collect();
             if !reads.is_empty() {
                 // (A reader is an instruction after which control goes to the next one: see above.)
                 let later = &live_in[k + 1];

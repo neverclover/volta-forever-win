@@ -1,6 +1,6 @@
 # What scripts/build-bf16-kernels.ps1 made kernels.fatbin from. Checked by vf-fwdgen's unit tests.
 compiler Build cuda_12.9.r12.9/compiler.35813241_0
 flags -gencode arch=compute_70,code=sm_70 -Wno-deprecated-gpu-targets -O3 -fmad=false --compress-mode=none -std=c++17
-source kernels.cu b9e39c6d2a6b4c88b7abab31120f499412ac97bf2a61688fb73e6f902e9fa7ab
+source kernels.cu 26b20b1236049a7b16706cd40c2ed152020dbbafaac278b3d9b1b7fe5a80f736
 source abi.h 8ecd6ccf35b1e60f54d94d1ef4ab7ee285d45b39d27d081a0684d54d6f61fe93
-fatbin kernels.fatbin 31e869f7ae30e7fab92b03af5a9a519521b13787740a6cbc1e0dfc99ef6a0a66
+fatbin kernels.fatbin faa857460d728c4da98b6588f999890d71914bed14378dc5de44eda6eef19e5b
