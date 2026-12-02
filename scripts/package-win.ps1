@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-  Package dist\win\ into a GitHub Release zip archive with SHA256 checksum.
+  Package dist\win\ into a clean GitHub Release zip archive with SHA256 checksum.
 #>
 param(
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [string]$Tag = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +15,9 @@ if (-not (Test-Path (Join-Path $distWin "vf.exe"))) {
 }
 
 $cargoToml = Get-Content -Raw (Join-Path $root "Cargo.toml")
-if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+if ($Tag) {
+    $version = $Tag.TrimStart("v")
+} elseif ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $version = $Matches[1]
 } else {
     throw "Could not parse workspace version from Cargo.toml"
@@ -32,9 +35,34 @@ if (Test-Path $stageDir) {
 }
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-Copy-Item -Recurse -Force (Join-Path $distWin "*") $stageDir
+# Copy top-level runtime binaries (exclude backup *.prev* and stale root python copies)
+Get-ChildItem -File $distWin | Where-Object {
+    $_.Name -notlike "*.prev*" -and $_.Name -notlike "volta_forever_*.py"
+} | ForEach-Object {
+    Copy-Item -Force $_.FullName $stageDir
+}
+
+# Copy forward\ DLLs only (exclude .exp, .lib, .gen build artifacts)
+$fwdDst = Join-Path $stageDir "forward"
+New-Item -ItemType Directory -Force -Path $fwdDst | Out-Null
+Get-ChildItem -File (Join-Path $distWin "forward") -Filter "*.dll" | ForEach-Object {
+    Copy-Item -Force $_.FullName $fwdDst
+}
+
+# Copy python\ hooks (exclude __pycache__)
+$pySrc = Join-Path $distWin "python"
+if (Test-Path $pySrc) {
+    $pyDst = Join-Path $stageDir "python"
+    New-Item -ItemType Directory -Force -Path $pyDst | Out-Null
+    Get-ChildItem -File $pySrc -Filter "*.py" | ForEach-Object {
+        Copy-Item -Force $_.FullName $pyDst
+    }
+}
+
+# Copy docs and license files
 Copy-Item -Force (Join-Path $root "LICENSE") $stageDir
 Copy-Item -Force (Join-Path $root "NOTICE") $stageDir
+Copy-Item -Force (Join-Path $root "README.md") $stageDir
 Copy-Item -Force (Join-Path $root "WINDOWS.md") $stageDir
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "bin") | Out-Null
 

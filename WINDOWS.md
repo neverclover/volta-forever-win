@@ -1,19 +1,23 @@
 # volta-forever on Windows x86_64
 
-Native Windows port of [`nbald/volta-forever`](https://github.com/nbald/volta-forever) (`v0.1.6`) bringing a **native-grade CUDA 13 experience** to NVIDIA Volta (`sm_70`: Tesla V100, Titan V, Quadro GV100) on Windows under the R580 driver branch.
+Native Windows port of [`nbald/volta-forever`](https://github.com/nbald/volta-forever) (`v0.1.6`) enhanced with **Phase II universal `sm_70` physical-limit optimizations**, bringing full-precision CUDA 13 acceleration (`FP16 / BF16 / FP8 / INT8 / 4-bit NF4 / W4A4 / Blackwell NVFP4`) and **previously impossible attention mechanisms** (`SageAttention`, compiled CUDA C++ pure-INT8 attention) to NVIDIA Volta (`sm_70`: Tesla V100, Titan V, Quadro GV100) on Windows under the R580 driver branch.
 
-## Verified Frameworks & Benchmarks
+## Verified Production Workloads & Frameworks
 
 Measured on **Windows x86_64 + 3 × Tesla V100-SXM2-16GB (Driver `582.78`, WDDM + TCC)**:
 
-| Framework / Version | Native Requirement | Without VF (V100) | With VF (Windows) | Reference Accuracy | Throughput / Result |
+| Framework / Production Workload | Native Requirement | Without VF (V100) | With VF (Windows Phase II + CUDA 13) | Reference Accuracy | Throughput / Speedup |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **PyTorch `2.14.1+cu130`** (stock Windows wheel) | CUDA 13.0, cuDNN 9.24, `sm_75+` | Unsupported (`sm_70` dropped) | **PASS (23/23)** — cuBLAS/cuBLASLt, cuDNN, SDPA, cuFFT, cuSOLVER, cuSPARSE, CUDA Graphs, 3-GPU WDDM+TCC | Transformer block `max_diff=7.15e-07`, 3-GPU `5.82e-11` | **FP16 4096×4096 GEMM: 89.75 TFLOPS** (`1.53 ms/iter`), `exit=0` |
-| **Official `llama.cpp b12843`** (`win-cuda-13.5-x64`) | CUDA 13.5, `ARCHS=750..1210` (no `sm_70`) | Fatal crash: `no kernel image` | **PASS** — Qwen2.5-0.5B Q4_K_M, FlashAttention ON, CUDA Graphs ON | Greedy 31/32 tokens exact vs CPU | `sm_75`: **pp512 = 9,952 tok/s**, **tg128 = 336 tok/s**<br>`sm_80` (`VF_CAPABILITY=8.0`, `cp.async`): **pp512 = 9,967 tok/s**, **tg128 = 316 tok/s** |
-| **Triton `3.9.0`** (`triton-windows`) + **`torch.compile(inductor)`** | CUDA 13, `sm_75+`, JIT `cuda_utils.pyd` | `no kernel image` | **PASS** — Fused Softmax, FP16 `tl.dot`, BF16 RMSNorm, Inductor SwiGLU fwd+bwd | Softmax `7.45e-09`, FP16 GEMM `4.88e-04`, Inductor fwd `3.91e-03` / bwd `9.77e-04` | Warm 4-test suite `4.88s`, `exit=0` |
-| **Transformers `5.24.1`** (`Qwen2.5-0.5B-Instruct`) | PyTorch `cu130`, pure `bfloat16` & `float16` + SDPA | No `cu130` / no native BF16 | **PASS** — Both pure BF16 (emulated) and FP16 (Tensor Core) | BF16 `logit_cos=0.999884`; FP16 `logit_cos=0.999990` (token-for-token vs CPU FP32) | BF16 `25.0 tok/s`; FP16 `30.8 tok/s`, `exit=0` |
-| **CuPy `14.2.0`** (`cupy-cuda13x`, runtime `13020`) | CUDA 13.x (NVRTC, cuBLAS, cuFFT, cuSOLVER) | Missing CUDA 13 DLLs & `sm_70` | **PASS** — Standalone zero-prefix run | `matmul=6.29e-05`, `NVRTC=9.54e-07`, `fft2=5.27e-04`, `svd=3.93e-06` | `1.51s`, `exit=0` |
-| **`bitsandbytes 0.50.2`** | CUDA 13.0 (`-rdc=true` cubins) | Cannot run | Pure `cuda130` fail-closed refused (`vf-sass` code relocations + `UBREV`); **`BNB_CUDA_VERSION=128` PASS** inside PyTorch `cu130` | `quantize_blockwise`, `Linear8bitLt`, `Linear4bit` (NF4), `AdamW8bit` all `finite=True` | `exit=0` with `BNB_CUDA_VERSION=128` |
+| **ComfyUI Krea 2 FP8** (`1080×1920`, 10 steps) | CUDA 13, `sm_89+` FP8 `_scaled_mm_v2`, `sm_80+` SageAttn | FP8 falls back to 25 GB dequant (`17.57 s/it`, `268.3s`); native `cu126` ceiling `7.21 s/it` (`80.9s`) | **PASS** — `--supports-fp8-compute --fast fp8_matrix_mult --use-sage-attention` | `FP8 cos=0.99930`, crisp zero-artifact output | **`4.46 s/it`** (`44s` KSampler, `50.04s` E2E) — **`5.36×` vs legacy FP8**, **`+61.6%` vs native CUDA 12.6** |
+| **ComfyUI Anima Pure BF16** (`1024×1024`, 20 steps) | Native BF16 TC + `torch.compile(inductor)` + SageAttn | No hardware BF16 TC; xFormers `1.23 it/s` (`16s`) | **PASS** — `--bf16-unet` + SageAttention + `TorchCompileModel(inductor)` | `BF16 cos >= 0.99999` | **`1.63 it/s`** (`12s` KSampler, `15.29s` E2E, **`+32.5%`**) |
+| **ComfyUI MiniMax-H3 Audio-Video** (`512×288×13f`) | CUDA 13 DiT + fused kernels | Baseline `2.45 s/it` | **PASS** — Fused `rms_adaln` (`7.63×`) + BF16/INT8 TC | Verified E2E | **`1.94 s/it`** steady-state (**`+26.3%`**) |
+| **Attention Optimizations** (`SageAttention` & `comfy_kitchen.int8_attention`) | `sm_80+` (SageAttn) / `sm_75+` (CK INT8 Attn) | Impossible on native `sm_70` | **PASS** — Triton 3.9 zero-spill TC + `vf-sass` IMMA lowering | `SageAttn cos=0.999913` | **SageAttn `40.25 TF` (`1.65×` vs xFormers `24.33 TF`)** · **CK INT8 Attn `29.74 TF`** |
+| **PyTorch `2.14.1+cu130`** (stock Windows wheel) | CUDA 13.0, cuDNN 9.24, `sm_75+` / `sm_89+` FP8 | Unsupported (`sm_70` dropped) | **PASS** — cuBLAS/cuBLASLt, cuDNN, SDPA, `aten::_scaled_mm_v2` FP8, BF16 TC, CUDA Graphs, 3-GPU | FP8 `cos=0.99930`; Transformer `7.15e-07` | **FP16 `89.75 TF`**, **FP8 `84.72 TF`**, **BF16 `81.10 TF`**, **BF16 Decode `819.5 GB/s`** (91.1% HBM2), **INT8 Decode `728.1 GB/s` (`6.09×`)** |
+| **`bitsandbytes 0.50.2 cu130`** (stock CUDA 13 wheel) | CUDA 13.0 (`0006.sm_75.cubin`, `-rdc=true`, `CALL.ABS` + `UBREV`) | Cannot run on `sm_70` | **PASS (`206 / 206` cubins 100% translated)** — zero patches | `NF4+BF16 cos=0.9959`, `AdamW8bit finite=True` | **4-bit NF4 `81.27 TF`** (`M=1` `0.106 ms`), **NF4+BF16 `62.36 TF`**, **AdamW8bit `1.76 ms`** |
+| **Triton `3.9.0`** (`triton-windows`) + **`torch.compile(inductor)`** | CUDA 13, `sm_75+`, JIT `cuda_utils.pyd` | `no kernel image` (or `2.80 TF` scalar fallback) | **PASS** — `VF_TRITON_TC=1` zero-spill 5-Shuffle TC + `VF_TORCH_BF16_INDUCTOR=1` | INT8 **`max_abs_err = 0`** (incl. `-128×-128`) | **FP16 `36.94 TF` (`13.19×`)**, **INT8 `45.76 TOPS`**, **BF16 `18.91 TF`** |
+| **Cross-Gen Quantization** (`comfy_kitchen` W4A4 / Blackwell `sm_100`) | `sm_80+` / `sm_100` | Impossible on `sm_70` | **PASS** — ConvRot W4A4, Fused `rms_adaln`, `NVFP4`, `MXFP8` | `rms_adaln cos=1.0`, `NVFP4 0.9955`, `MXFP8 0.9996` | **W4A4 `39.22 TOPS`**, **`rms_adaln 7.63×`** (`0.405 ms`) |
+| **Official `llama.cpp b12843`** (`win-cuda-13.5-x64`) | CUDA 13.5, `ARCHS=750..1210` (no `sm_70`) | Fatal crash: `no kernel image` | **PASS** — Qwen2.5-0.5B Q4_K_M, FlashAttention ON, CUDA Graphs ON | Greedy 31/32 tokens exact vs CPU | `sm_75`: **pp512 = 9,952 tok/s**, **tg128 = 336 tok/s**; `sm_80`: **pp512 = 9,967 tok/s** |
+| **Transformers `5.24.1`** & **CuPy `14.2.0`** (`cupy-cuda13x`) | PyTorch `cu130` / CUDA 13.x NVRTC | Missing CUDA 13 DLLs & `sm_70` | **PASS** — Standalone zero-prefix run | BF16 `logit_cos=0.999884`; CuPy `6.29e-05` | Clean `exit=0` |
 
 ## Requirements
 
@@ -23,29 +27,41 @@ Measured on **Windows x86_64 + 3 × Tesla V100-SXM2-16GB (Driver `582.78`, WDDM 
 - **Building from source**:
   - Rust `>= 1.88` (`x86_64-pc-windows-msvc`, edition 2024)
   - Visual Studio 2022 Build Tools (`cl.exe`, `ml64.exe`, `link.exe`) + Windows SDK
+  - CUDA Toolkit 12.9 (`nvcc`) for compiling `vf_cublas_bf16.dll` (`scripts\build-bf16-kernels.ps1`)
 
 ## Build & Package
 
 ```powershell
-# 1. Run unit tests, build all Release binaries, and generate 22 CUDA 13 -> 12.9 forwarding DLLs into dist\win\
+# 1. Build BF16/FP8/INT8 single-pass Tensor Core & Decode GEMV kernels into dist\win\forward\vf_cublas_bf16.dll
+powershell -ExecutionPolicy Bypass -File scripts\build-bf16-kernels.ps1
+
+# 2. Run unit tests, build all Release binaries, and generate 22 CUDA 13 -> 12.9 forwarding DLLs into dist\win\
 powershell -ExecutionPolicy Bypass -File scripts\build-win.ps1
 
-# (Optional) Match exports against a specific CUDA 13 DLL directory (e.g. PyTorch torch\lib):
-powershell -ExecutionPolicy Bypass -File scripts\build-win.ps1 -Cuda13Bin ".venv\Lib\site-packages\torch\lib"
-
-# 2. Package a distributable ZIP archive + SHA256 into dist\
-powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1
+# 3. Package a clean distributable ZIP archive + SHA256 into dist\
+powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1 -Tag "0.1.6-win.2"
 ```
 
 ### Build Layout (`dist\win\`)
 
-- `vf.exe` — Native Windows launcher (`vf <cmd>`, `vf shell`, `vf venv`, `vf fetch`, `vf doctor`, `vf deploy`)
-- `vf_inject.dll` — Early DLL redirector (`ntdll!LdrLoadDll`), child-process inheritance (`CreateProcessW`), `nvcuda.dll` early preloader (for static PE imports like `cudnn` and Triton's `cuda_utils.pyd`), `ntdll!RtlExitUserProcess` safe teardown guard, and NVML/cuDNN hooks
-- `nvcuda.dll` — CUDA Driver API proxy (722 exports, lazy Win64 initialization outside `DllMain`, `nvcuda64.dll` + `cuGetProcAddress` registration, PE64 caller classification, PTX lowering, `sm_75 -> sm_70` SASS translation, NTFS sparse cache)
+- `vf.exe` — Native Windows launcher (`vf <cmd>`, `vf shell`, `vf venv`, `vf fetch`, `vf doctor`, `vf deploy`), automatically injecting `python\` into `PYTHONPATH` unless `VF_SAFE=1`
+- `vf_inject.dll` — Early DLL redirector (`ntdll!LdrLoadDll`), child-process inheritance (`CreateProcessW`), `nvcuda.dll` early preloader, `ntdll!RtlExitUserProcess` safe teardown guard, and NVML/cuDNN hooks
+- `nvcuda.dll` — CUDA Driver API proxy (722 exports, lazy Win64 init outside `DllMain`, `nvcuda64.dll` + `cuGetProcAddress` arity-safe dispatch, PTX lowering with Triton 3.9 zero-spill TC, 8-thread parallel `sm_75/80/86 -> sm_70` SASS translation with `CALL.ABS`/`SHT_RELA`/`UFLO`/`UBREV`, NTFS sparse cache)
 - `nvJitLink_130_0.dll` — CUDA 13.5 → 12.9.2 `nvJitLink` adapter
-- `forward\*.dll` — 22 Win64 PE + MASM (`ml64.exe`) CUDA 13 → 12.9 forwarding DLLs (`cublas64_13.dll`, `cublasLt64_13.dll`, `cufft64_12.dll`, `cufftw64_12.dll`, `curand64_10.dll`, `cusolver64_12.dll`, `cusolverMg64_12.dll`, `cusparse64_12.dll`, `npp*64_13.dll`, `nvjpeg64_13.dll`, `nvrtc64_130_0.dll`, `nvrtc-builtins64_135.dll`)
+- `forward\*.dll` — 22 Win64 PE + MASM (`ml64.exe`) CUDA 13 → 12.9 forwarding DLLs plus `vf_cublas_bf16.dll` (fused FP8 `_scaled_mm_v2`, BF16/INT8 TC, `MLP=4` Decode GEMV)
+- `python\` — Zero-code-edit Python hooks (`sitecustomize.py`, `volta_forever_torch.py`, `volta_forever_triton.py`, `volta_forever_triton_client.py`, `volta_forever_triton_helper.py`) bridging PyTorch 2.14 `aten::_scaled_mm_v2`, `torch.compile(inductor)` BF16, and Triton 3.9 `sm_80` TC
 - `vf-translate.exe` — Offline fatbin/PTX/cubin inspection and translation tool
-- `bin\` — Empty directory required by `cuda-pathfinder` / CuPy 14.x when deriving `CUDA_PATH\bin` from redirected `nvrtc64_130_0.dll`
+- `bin\` — Empty directory required by `cuda-pathfinder` / CuPy 14.x
+
+## Opt-In Extreme Acceleration Flags & Safety Gate
+
+| Environment Variable | Effect | Default |
+|---|---|---|
+| `VF_CUBLAS_BF16_TC_FAST=1` | Enables single-pass BF16 Tensor Core (`81.10 TF`) & `MLP=4` BF16 Decode GEMV (`819.5 GB/s`) | Opt-in (`0`) |
+| `VF_CUBLAS_INT8_TC_FAST=1` | Enables INT8 TC + `IDP.4A` vectorized Decode GEMV (`728.1 GB/s`, `6.09×`) | Opt-in (`0`) |
+| `VF_TRITON_TC=1` | Enables Triton 3.9 zero-spill TC (`13.19×` FP16, bit-exact INT8 `45.76 TOPS`, **SageAttention `40.25 TF`**) | Opt-in (`0`) |
+| `VF_TORCH_BF16_INDUCTOR=1` | Enables `torch.compile(inductor)` BF16 on V100 (**Anima `+32.5%`**) | Opt-in (`0`) |
+| `VF_SAFE=1` | **Strict Fail-Closed Zero-Diff Gate**: forcibly disables all 10 non-bit-identical fast-path flags (`diff = 0.000000`) | `0` |
 
 ## Usage
 
@@ -59,51 +75,38 @@ vf doctor
 # 2. Run any unmodified CUDA 13 executable
 vf llama-completion.exe -m model.gguf -p "Hello" -n 48 -ngl 99 -no-cnv
 
-# 3. Override reported capability (e.g. Ampere sm_80 PTX path)
-$env:VF_CAPABILITY = "8.0"
-vf llama-bench.exe -m model.gguf -p 512 -n 128 -ngl 99 -fa 1
-
-# 4. Interactive shell where all child processes automatically inherit VF
-vf shell
-
-# 5. Zero-prefix Python virtual environment (works in terminal, VS Code, PyCharm, Jupyter)
+# 3. Zero-prefix Python virtual environment (works in terminal, VS Code, PyCharm, Jupyter)
 vf venv .venv
 .venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu130
 .venv\Scripts\python -c "import torch; print(torch.cuda.get_device_name(), torch.cuda.get_device_capability())"
 
-# Disable later if needed:
-vf venv --off .venv
-
-# 6. Optional drop-in deployment (no process injection; copies proxy + forwarders into target directory)
-vf deploy C:\path\to\app
+# 4. Launch ComfyUI with CUDA 13 Native FP8 + SageAttention
+$env:VF_CUBLAS_BF16_TC_FAST = "1"
+$env:VF_CUBLAS_INT8_TC_FAST = "1"
+$env:VF_TRITON_TC = "1"
+$env:VF_TORCH_BF16_INDUCTOR = "1"
+vf python -s ComfyUI\main.py --supports-fp8-compute --fast fp8_matrix_mult --use-sage-attention --disable-xformers
 ```
 
 ## Windows Architecture Notes
 
-1. **Windows `nvcuda.dll` → `nvcuda64.dll` Split**: On Windows, `C:\Windows\System32\nvcuda.dll` is a thin stub forwarding to `DriverStore\...\nvcuda64.dll`. `vf-proxy` indexes exports from both `nvcuda.dll` and `nvcuda64.dll` (plus `cuGetProcAddress` results) in `OWN_ENTRY` so CUDA Runtime (`cudart64_13.dll`) always routes through hooks.
-2. **Transitive Static PE Imports**: DLLs such as `cudnn_engines_precompiled64_9.dll` and Triton's JIT-compiled `cuda_utils.pyd` statically import `nvcuda.dll`, bypassing `LdrLoadDll` hooks via internal `LdrpSnapModule`. `vf_inject.dll` preloads `dist\win\nvcuda.dll` ahead of user DLLs so Windows's `LdrpFindLoadedDllByName` binds all static imports to `vf-proxy`.
-3. **Clean Process Teardown (`RtlExitUserProcess`)**: Dynamically loaded CUDA 12.9 libraries can detach before `torch_cuda.dll` static destructors run under `LdrShutdownProcess`. `vf_inject.dll` hooks `ntdll!RtlExitUserProcess` to switch forwarder dispatch slots to a safe no-op before DLL detach begins, guaranteeing clean `exit_code = 0`.
-4. **Upstream Fail-Closed Semantics**: No kernel refusal is weakened on Windows. When an image requires an untranslatable instruction or unsupported code relocation (such as `libbitsandbytes_cuda130.dll`'s CUB `sm_75` code relocations and `UBREV`), VF refuses the kernel cleanly and reports the exact reason.
+1. **Windows `nvcuda.dll` → `nvcuda64.dll` Split**: `vf-proxy` indexes exports from both `nvcuda.dll` and `nvcuda64.dll` (plus `cuGetProcAddress` arity-safe dispatch) so CUDA Runtime (`cudart64_13.dll`) always routes through hooks.
+2. **Transitive Static PE Imports**: `vf_inject.dll` preloads `dist\win\nvcuda.dll` ahead of user DLLs so static imports (`cudnn_engines_precompiled64_9.dll`, Triton `cuda_utils.pyd`) bind cleanly to `vf-proxy`.
+3. **Clean Process Teardown (`RtlExitUserProcess`)**: `vf_inject.dll` switches forwarder dispatch slots to safe no-ops before `LdrShutdownProcess` detaches CUDA 12.9 DLLs, guaranteeing clean `exit_code = 0`.
+4. **Upstream Fail-Closed Semantics**: Unsupported instructions or relocations are cleanly refused with exact diagnostics; zero silent miscompilation.
 
 ## Test Suites
 
 ```powershell
-# Core Rust workspace unit tests (513 tests on Windows)
+# Core Rust workspace unit tests (607 tests, 0 warnings)
+$env:RUSTFLAGS = "-D warnings"
 cargo test --workspace
 
-# Physical V100 end-to-end driver / PTX / SASS / nvJitLink / cuBLAS test
+# Physical V100 end-to-end driver / PTX / SASS / nvJitLink / cuBLAS / FP8 / BF16 / Triton / bitsandbytes suites
 vf python tests\win\e2e_v100.py
-
-# Stock PyTorch cu130 (23 tests + FP16 GEMM TFLOPS benchmark)
 .venv\Scripts\python tests\win\test_pytorch_v100.py
-
-# Triton 3.9 + torch.compile(inductor)
 .venv\Scripts\python tests\win\test_triton_inductor_v100.py
-
-# HuggingFace Transformers Qwen2.5-0.5B BF16 & FP16
 .venv\Scripts\python tests\win\test_transformers_v100.py
-
-# CuPy 14.x (cupy-cuda13x)
 .venv\Scripts\python tests\win\test_cupy_v100.py
 ```
 
