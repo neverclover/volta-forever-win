@@ -1061,6 +1061,30 @@ impl<'a> Body<'a> {
         amount: Option<&str>,
         followed: bool,
     ) -> Result<(), Unsupported> {
+        let constant = amount.and_then(integer);
+        let is_zero_const = amount.is_some() && constant == Some(0);
+        let is_pred_ignore = amount.is_some_and(|ig| self.declarations.width(ig) == Some(1));
+        let is_choice_all_or_zero = amount.is_some_and(|am| {
+            self.plan
+                .choices
+                .get(am)
+                .is_some_and(|values| values.iter().all(|&value| value == 0 || value == size))
+        });
+        let is_batchable =
+            amount.is_none() || constant == Some(size) || is_pred_ignore || is_choice_all_or_zero;
+
+        if !is_batchable && !is_zero_const {
+            if let Some(am) = amount
+                && constant.is_none()
+                && self.declarations.width(am) != Some(32)
+            {
+                return Err(Unsupported(format!("cp.async: amount {am} not recognised")));
+            }
+        }
+        if !self.pending_cp_stores.is_empty() && (!is_batchable || self.pending_cp_kind != Some((size, cg))) {
+            self.flush_pending_cp_stores();
+        }
+
         let words: Vec<String> = (0..size / 4).map(|_| self.fresh()).collect();
         let (shape, list) = match words.len() {
             1 => (String::new(), words[0].clone()),
@@ -1074,12 +1098,15 @@ impl<'a> Body<'a> {
                 emit!(body, "mov.b32 {word}, 0;");
             }
         };
-        let constant = amount.and_then(integer);
         match amount {
             None => emit!(self, "{guard}{load}"),
             Some(_) if constant == Some(size) => emit!(self, "{guard}{load}"),
-            Some(_) if constant == Some(0) => zero(self),
-            Some(ignore) if self.declarations.width(ignore) == Some(1) => {
+            Some(_) if is_zero_const => {
+                zero(self);
+                emit!(self, "{guard}{store}");
+                return Ok(());
+            }
+            Some(ignore) if is_pred_ignore => {
                 zero(self);
                 if guard.is_empty() {
                     emit!(self, "@!{ignore} {load}");
@@ -1090,13 +1117,7 @@ impl<'a> Body<'a> {
                     emit!(self, "@%vf_n {load}");
                 }
             }
-            Some(amount)
-                if self
-                    .plan
-                    .choices
-                    .get(amount)
-                    .is_some_and(|values| values.iter().all(|&value| value == 0 || value == size)) =>
-            {
+            Some(amount) if is_choice_all_or_zero => {
                 // Nothing or all, whichever of the two it is: no part of the source to copy.
                 zero(self);
                 self.scratch_predicate = true;
@@ -1114,7 +1135,7 @@ impl<'a> Body<'a> {
                         register
                     }
                     None if self.declarations.width(amount) == Some(32) => amount.to_string(),
-                    None => return Err(Unsupported(format!("cp.async: amount {amount} not recognised"))),
+                    None => unreachable!("checked above"),
                 };
                 let done = format!("$vf_c{}", self.partial_copies);
                 self.partial_copies += 1;
@@ -1149,7 +1170,19 @@ impl<'a> Body<'a> {
                 return Ok(());
             }
         }
-        emit!(self, "{guard}{store}");
+        let guard_reg = scan::names(guard).next().map(str::to_owned);
+        self.pending_cp_kind = Some((size, cg));
+        self.pending_cp_stores.push(super::body::PendingCpStore {
+            guard: guard.to_string(),
+            guard_reg,
+            shape,
+            to_base: to.0.to_string(),
+            to_off: to.1,
+            list,
+        });
+        if self.pending_cp_stores.len() >= 4 {
+            self.flush_pending_cp_stores();
+        }
         Ok(())
     }
 

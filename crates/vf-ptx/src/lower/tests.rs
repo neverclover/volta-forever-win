@@ -4032,7 +4032,7 @@ fn lane_values(lowered: &str) -> HashMap<String, [u32; 32]> {
                 "shl.b32" => at(1) << at(2),
                 "add.u32" => at(1) + at(2),
                 "setp.ne.b32" => u32::from(at(1) != at(2)),
-                "selp.b32" => {
+                "selp.b32" | "selp.u32" | "selp.s32" => {
                     if at(3) != 0 {
                         at(1)
                     } else {
@@ -6206,6 +6206,12 @@ fn test_f32_to_f16_rn(v: f32) -> u16 {
 /// `add{.sat}.s32`, etc.).
 fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32]) -> HashMap<String, [u32; 32]> {
     let mut regs = init_regs;
+    let mut smem_buf: Vec<u32>;
+    let mut smem_mut: Option<&mut [u32]> = None;
+    if body.contains("st.shared.") {
+        smem_buf = smem.to_vec();
+        smem_mut = Some(smem_buf.as_mut_slice());
+    }
     let mut lines: Vec<&str> = Vec::new();
     let mut labels: HashMap<&str, usize> = HashMap::new();
     for raw in body.lines() {
@@ -6330,6 +6336,8 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
 
         if opcode.starts_with("mma.sync.aligned.m8n8k4.") {
             let col_row = opcode.contains(".col.row.");
+            let row_row = opcode.contains(".row.row.");
+            let f16_acc = opcode.ends_with(".f16.f16.f16.f16");
             let d_vec = scan::vector(ops[0]).unwrap();
             let a_vec = scan::vector(ops[1]).unwrap();
             let b_vec = scan::vector(ops[2]).unwrap();
@@ -6345,6 +6353,70 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
                 let p1 = unpack2(eval_u32(&regs, b_vec[1], l));
                 [p0[0], p0[1], p1[0], p1[1]]
             });
+            if f16_acc {
+                let c_h: [[f32; 8]; 32] = std::array::from_fn(|l| {
+                    let mut row = [0.0f32; 8];
+                    for j in 0..4 {
+                        let p = unpack2(eval_u32(&regs, c_vec[j], l));
+                        row[2 * j] = p[0];
+                        row[2 * j + 1] = p[1];
+                    }
+                    row
+                });
+                let mut out_w = [[0u32; 4]; 32];
+                for q in 0..4 {
+                    let mut aa = [[0.0f32; 4]; 8];
+                    let mut bb = [[0.0f32; 8]; 4];
+                    let mut cc = [[0.0f32; 8]; 8];
+                    for h in 0..2 {
+                        for k in 0..4 {
+                            let lane = 16 * h + 4 * q + k;
+                            if col_row {
+                                for i in 0..4 {
+                                    aa[i + 4 * h][k] = a_f[lane][i];
+                                    bb[k][i + 4 * h] = b_f[lane][i];
+                                }
+                            } else if row_row {
+                                for i in 0..4 {
+                                    aa[k + 4 * h][i] = a_f[lane][i];
+                                    bb[k][i + 4 * h] = b_f[lane][i];
+                                }
+                            } else {
+                                for i in 0..4 {
+                                    aa[k + 4 * h][i] = a_f[lane][i];
+                                    bb[i][k + 4 * h] = b_f[lane][i];
+                                }
+                            }
+                            cc[4 * h + k] = c_h[lane];
+                        }
+                    }
+                    let mut dd = [[0u16; 8]; 8];
+                    for r in 0..8 {
+                        for c in 0..8 {
+                            let mut sum = cc[r][c];
+                            for kk in 0..4 {
+                                sum += aa[r][kk] * bb[kk][c];
+                            }
+                            dd[r][c] = test_f32_to_f16_rn(sum);
+                        }
+                    }
+                    for h in 0..2 {
+                        for k in 0..4 {
+                            let lane = 16 * h + 4 * q + k;
+                            for j in 0..4 {
+                                out_w[lane][j] =
+                                    (dd[4 * h + k][2 * j] as u32) | ((dd[4 * h + k][2 * j + 1] as u32) << 16);
+                            }
+                        }
+                    }
+                }
+                for (j, &d_name) in d_vec.iter().enumerate() {
+                    let arr: [u32; 32] = std::array::from_fn(|l| out_w[l][j]);
+                    regs.insert(d_name.to_string(), arr);
+                }
+                pc += 1;
+                continue;
+            }
             let c_f: [[f32; 8]; 32] = std::array::from_fn(|l| {
                 std::array::from_fn(|i| f32::from_bits(eval_u32(&regs, c_vec[i], l)))
             });
@@ -6359,6 +6431,11 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
                         if col_row {
                             for i in 0..4 {
                                 aa[i + 4 * h][k] = a_f[lane][i];
+                                bb[k][i + 4 * h] = b_f[lane][i];
+                            }
+                        } else if row_row {
+                            for i in 0..4 {
+                                aa[k + 4 * h][i] = a_f[lane][i];
                                 bb[k][i + 4 * h] = b_f[lane][i];
                             }
                         } else {
@@ -6400,7 +6477,14 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
             continue;
         }
 
-        if opcode.starts_with("ld.shared.") || opcode.starts_with("ld.volatile.shared.") {
+        if opcode.starts_with("ld.shared.")
+            || opcode.starts_with("ld.volatile.shared.")
+            || opcode.starts_with("ld.global.")
+        {
+            let mem: &[u32] = match smem_mut.as_deref() {
+                Some(s) => s,
+                None => smem,
+            };
             let addr_op = ops[1].trim().strip_prefix('[').unwrap().strip_suffix(']').unwrap();
             let (base, off) = match addr_op.split_once('+') {
                 Some((b, o)) => (b.trim(), o.trim().parse::<u32>().unwrap()),
@@ -6415,7 +6499,23 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
                         assert_eq!(byte_addr % 16, 0, "unaligned v4 load at {byte_addr}");
                         let w = (byte_addr / 4) as usize;
                         for i in 0..4 {
-                            outs[i][l] = smem[w + i];
+                            outs[i][l] = mem[w + i];
+                        }
+                    }
+                }
+                for (i, &d) in dsts.iter().enumerate() {
+                    regs.insert(d.to_string(), outs[i]);
+                }
+            } else if opcode.ends_with(".v2.u32") {
+                let dsts = scan::vector(ops[0]).unwrap();
+                let mut outs: [[u32; 32]; 2] = std::array::from_fn(|i| *regs.get(dsts[i]).unwrap_or(&[0; 32]));
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let byte_addr = eval_u32(&regs, base, l) + off;
+                        assert_eq!(byte_addr % 8, 0, "unaligned v2 load at {byte_addr}");
+                        let w = (byte_addr / 4) as usize;
+                        for i in 0..2 {
+                            outs[i][l] = mem[w + i];
                         }
                     }
                 }
@@ -6429,7 +6529,19 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
                     if lane_active(&regs, l) {
                         let byte_addr = eval_u32(&regs, base, l) + off;
                         assert_eq!(byte_addr % 4, 0, "unaligned u32 load at {byte_addr}");
-                        out[l] = smem[(byte_addr / 4) as usize];
+                        out[l] = mem[(byte_addr / 4) as usize];
+                    }
+                }
+                regs.insert(dst.to_string(), out);
+            } else if opcode.ends_with(".u16") {
+                let dst = ops[0];
+                let mut out = *regs.get(dst).unwrap_or(&[0; 32]);
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let byte_addr = eval_u32(&regs, base, l) + off;
+                        assert_eq!(byte_addr % 2, 0, "unaligned u16 load at {byte_addr}");
+                        let word = mem[(byte_addr / 4) as usize];
+                        out[l] = (word >> ((byte_addr % 4) * 8)) & 0xffff;
                     }
                 }
                 regs.insert(dst.to_string(), out);
@@ -6439,13 +6551,59 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
                 for l in 0..32 {
                     if lane_active(&regs, l) {
                         let byte_addr = eval_u32(&regs, base, l) + off;
-                        let word = smem[(byte_addr / 4) as usize];
+                        let word = mem[(byte_addr / 4) as usize];
                         out[l] = (word >> ((byte_addr % 4) * 8)) & 0xff;
                     }
                 }
                 regs.insert(dst.to_string(), out);
             } else {
                 panic!("unsupported ld opcode in sim: `{stmt}`");
+            }
+            pc += 1;
+            continue;
+        }
+
+        if opcode.starts_with("st.shared.") {
+            let mem = smem_mut.as_deref_mut().expect("smem_mut initialized for st.shared");
+            let addr_op = ops[0].trim().strip_prefix('[').unwrap().strip_suffix(']').unwrap();
+            let (base, off) = match addr_op.split_once('+') {
+                Some((b, o)) => (b.trim(), o.trim().parse::<u32>().unwrap()),
+                None => (addr_op.trim(), 0),
+            };
+            if opcode.ends_with(".v4.u32") {
+                let srcs = scan::vector(ops[1]).unwrap();
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let byte_addr = eval_u32(&regs, base, l) + off;
+                        assert_eq!(byte_addr % 16, 0, "unaligned v4 store at {byte_addr}");
+                        let w = (byte_addr / 4) as usize;
+                        for i in 0..4 {
+                            mem[w + i] = eval_u32(&regs, srcs[i], l);
+                        }
+                    }
+                }
+            } else if opcode.ends_with(".v2.u32") {
+                let srcs = scan::vector(ops[1]).unwrap();
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let byte_addr = eval_u32(&regs, base, l) + off;
+                        assert_eq!(byte_addr % 8, 0, "unaligned v2 store at {byte_addr}");
+                        let w = (byte_addr / 4) as usize;
+                        for i in 0..2 {
+                            mem[w + i] = eval_u32(&regs, srcs[i], l);
+                        }
+                    }
+                }
+            } else if opcode.ends_with(".u32") {
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        let byte_addr = eval_u32(&regs, base, l) + off;
+                        assert_eq!(byte_addr % 4, 0, "unaligned u32 store at {byte_addr}");
+                        mem[(byte_addr / 4) as usize] = eval_u32(&regs, ops[1], l);
+                    }
+                }
+            } else {
+                panic!("unsupported st.shared opcode in sim: `{stmt}`");
             }
             pc += 1;
             continue;
@@ -6511,10 +6669,17 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
             sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
         };
         match opcode {
-            "mov.u32" | "mov.b32" | "mov.s32" | "mov.f32" | "mov.b16" | "mov.u16" => {
+            "mov.u32" | "mov.b32" | "mov.s32" | "mov.f32" | "mov.b16" | "mov.u16" | "mov.pred" => {
                 for l in 0..32 {
                     if lane_active(&regs, l) {
                         out[l] = eval_u32(&regs, ops[1], l);
+                    }
+                }
+            }
+            "not.pred" => {
+                for l in 0..32 {
+                    if lane_active(&regs, l) {
+                        out[l] = u32::from(eval_u32(&regs, ops[1], l) == 0);
                     }
                 }
             }
@@ -6781,7 +6946,7 @@ fn sim_warp_ptx(body: &str, init_regs: HashMap<String, [u32; 32]>, smem: &[u32])
                     out[l] = u32::from(eval_u32(&regs, ops[1], l) == eval_u32(&regs, ops[2], l));
                 }
             }
-            "selp.b32" => {
+            "selp.b32" | "selp.u32" | "selp.s32" => {
                 for l in 0..32 {
                     out[l] = if eval_u32(&regs, ops[3], l) != 0 {
                         eval_u32(&regs, ops[1], l)
@@ -8101,3 +8266,943 @@ fn ptxas_sm70_sass_and_spill_check_task3_compatibility() {
     eprintln!("[task3_compat_all] spills={spills}\n{stdout}{stderr}");
     assert_eq!(spills, 0, "task3_compat_all spilled:\n{stdout}{stderr}");
 }
+
+#[test]
+fn phase1_five_shuffle_gather_q_rows_and_cols_32_lane_bit_exact() {
+    // Two m16n8k16 FP16 products with register-resident A and B (no ldmatrix) + non-zero C,
+    // plus a second pair reusing the same A and a third pair reusing the same B to verify caching.
+    let body_src = "{\n\
+        \t.reg .b32 %a<8>, %bx<2>, %by<2>, %bu<2>, %bv<2>, %z, %dx<4>, %dy<4>, %du<4>, %dv<4>, %dw<4>, %dz<4>;\n\
+        \t.reg .b32 %ox<4>, %oy<4>, %ou<4>, %ov<4>, %ow<4>, %oz<4>;\n\
+        \tmov.b32 %z, 0;\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%dx0, %dx1, %dx2, %dx3}, {%a0, %a1, %a2, %a3}, {%bx0, %bx1}, {%dx0, %dx1, %dx2, %dx3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%dy0, %dy1, %dy2, %dy3}, {%a0, %a1, %a2, %a3}, {%by0, %by1}, {%dy0, %dy1, %dy2, %dy3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%du0, %du1, %du2, %du3}, {%a0, %a1, %a2, %a3}, {%bu0, %bu1}, {%z, %z, %z, %z};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%dv0, %dv1, %dv2, %dv3}, {%a0, %a1, %a2, %a3}, {%bv0, %bv1}, {%z, %z, %z, %z};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%dw0, %dw1, %dw2, %dw3}, {%a4, %a5, %a6, %a7}, {%bu0, %bu1}, {%z, %z, %z, %z};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%dz0, %dz1, %dz2, %dz3}, {%a4, %a5, %a6, %a7}, {%bv0, %bv1}, {%z, %z, %z, %z};\n\
+        \txor.b32 %ox0, %dx0, 0;\n\txor.b32 %ox1, %dx1, 0;\n\txor.b32 %ox2, %dx2, 0;\n\txor.b32 %ox3, %dx3, 0;\n\
+        \txor.b32 %oy0, %dy0, 0;\n\txor.b32 %oy1, %dy1, 0;\n\txor.b32 %oy2, %dy2, 0;\n\txor.b32 %oy3, %dy3, 0;\n\
+        \txor.b32 %ou0, %du0, 0;\n\txor.b32 %ou1, %du1, 0;\n\txor.b32 %ou2, %du2, 0;\n\txor.b32 %ou3, %du3, 0;\n\
+        \txor.b32 %ov0, %dv0, 0;\n\txor.b32 %ov1, %dv1, 0;\n\txor.b32 %ov2, %dv2, 0;\n\txor.b32 %ov3, %dv3, 0;\n\
+        \txor.b32 %ow0, %dw0, 0;\n\txor.b32 %ow1, %dw1, 0;\n\txor.b32 %ow2, %dw2, 0;\n\txor.b32 %ow3, %dw3, 0;\n\
+        \txor.b32 %oz0, %dz0, 0;\n\txor.b32 %oz1, %dz1, 0;\n\txor.b32 %oz2, %dz2, 0;\n\txor.b32 %oz3, %dz3, 0;\n\
+        \tret;\n}";
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: true,
+        ..Default::default()
+    };
+    let (paired_ptx, _, _) = body_reporting_shared(body_src, &[], &HashMap::new(), 64, opts, true).unwrap();
+    // All 6 m16n8k16 products paired -> 3 pairs * 4 = 12 Volta m8n8k4.row.col instructions!
+    assert_eq!(count(&paired_ptx, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 12);
+    assert_eq!(count(&paired_ptx, "mma.sync.aligned.m8n8k4.col.row"), 0);
+    assert!(undeclared(&paired_ptx).is_empty());
+
+    // Single pair from zero: verify exact 10 shuffles + 6 selps for A and 10 shuffles + 6 selps for B = 20 shuffles total.
+    let one_pair_zero = "{\n\
+        \t.reg .b32 %a<4>, %bx<2>, %by<2>, %z, %dx<4>, %dy<4>;\n\
+        \tmov.b32 %z, 0;\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%dx0, %dx1, %dx2, %dx3}, {%a0, %a1, %a2, %a3}, {%bx0, %bx1}, {%z, %z, %z, %z};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%dy0, %dy1, %dy2, %dy3}, {%a0, %a1, %a2, %a3}, {%by0, %by1}, {%z, %z, %z, %z};\n\
+        \tret;\n}";
+    let (one_ptx, _, _) = body_reporting_shared(one_pair_zero, &[], &HashMap::new(), 64, opts, true).unwrap();
+    assert_eq!(count(&one_ptx, "shfl.sync.bfly.b32"), 4, "{one_ptx}");
+    assert_eq!(count(&one_ptx, "shfl.sync.idx.b32"), 16, "{one_ptx}");
+    assert_eq!(count(&one_ptx, "selp.b32"), 12, "{one_ptx}");
+
+    // Compare 32-lane simulation of paired 5-shuffle gather vs unpaired reference across all 24 output regs!
+    let (unpaired_ptx, _, _) = body_reporting_shared(
+        body_src,
+        &[],
+        &HashMap::new(),
+        64,
+        Options::default(),
+        true,
+    )
+    .unwrap();
+
+    // Populate initial registers with exact dyadic FP16 values so rounding order cannot differ.
+    let pack_f16 = |x: f32, y: f32| (test_f32_to_f16_rn(x) as u32) | ((test_f32_to_f16_rn(y) as u32) << 16);
+    let mut init_unpaired: HashMap<String, [u32; 32]> = HashMap::new();
+    for (idx, r) in [
+        "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7", "%bx0", "%bx1", "%by0", "%by1", "%bu0", "%bu1",
+        "%bv0", "%bv1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        init_unpaired.insert(
+            (*r).to_string(),
+            std::array::from_fn(|l| {
+                let v0 = (((idx * 37 + l * 13 + 3) % 15) as f32 - 7.0) * 0.5;
+                let v1 = (((idx * 23 + l * 7 + 5) % 15) as f32 - 7.0) * 0.5;
+                pack_f16(v0, v1)
+            }),
+        );
+    }
+    for (i, r) in ["%dx0", "%dx1", "%dx2", "%dx3", "%dy0", "%dy1", "%dy2", "%dy3"]
+        .iter()
+        .enumerate()
+    {
+        init_unpaired.insert((*r).to_string(), [((i as f32) * 1.25 - 3.0).to_bits(); 32]);
+    }
+    let smem = vec![0u32; 64];
+    let got_paired = sim_warp_ptx(&paired_ptx, init_unpaired.clone(), &smem);
+    let got_unpaired = sim_warp_ptx(&unpaired_ptx, init_unpaired, &smem);
+    for prefix in ["%ox", "%oy", "%ou", "%ov", "%ow", "%oz"] {
+        for i in 0..4 {
+            let reg = format!("{prefix}{i}");
+            assert_eq!(got_paired[&reg], got_unpaired[&reg], "mismatch on {reg}");
+        }
+    }
+}
+
+#[test]
+fn phase1_pipelined_fp16_mov_carried_pairs_64_of_64_zero_spills() {
+    // Pipelined 128x128x32 FP16 GEMM (num_warps=8, .reqntid 256, 1, 1) with 64 m16n8k16 MMAs
+    // whose stage-0 A/B fragments are carried through `mov.b32 %ra, {%rs_lo, %rs_hi}` (register-resident!)
+    // and stage-1 A/B fragments come from `ldmatrix` (including `.trans` B), emitted in Triton's
+    // (ks -> m -> n) loop order so adjacent N-tiles share A!
+    let mut decl_acc = String::new();
+    let mut init_acc = String::new();
+    let mut mma_stage0 = String::new();
+    let mut mma_stage1 = String::new();
+    let mut store_acc = String::new();
+    for m in 0..2 {
+        for n in 0..8 {
+            let id = m * 8 + n;
+            decl_acc.push_str(&format!("    .reg .f32 %d{id}_<4>;\n"));
+            for i in 0..4 {
+                init_acc.push_str(&format!("    mov.f32 %d{id}_{i}, 0f00000000;\n"));
+            }
+            store_acc.push_str(&format!(
+                "    add.f32 %sum, %sum, %d{id}_0;\n    add.f32 %sum, %sum, %d{id}_3;\n"
+            ));
+        }
+    }
+    for ks in 0..2 {
+        for m in 0..2 {
+            for n in 0..8 {
+                let id = m * 8 + n;
+                let a_off = m * 8 + ks * 4;
+                let b_off = n * 4 + ks * 2;
+                mma_stage0.push_str(&format!(
+                    "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \
+                     {{%d{id}_0, %d{id}_1, %d{id}_2, %d{id}_3}}, \
+                     {{%ra{a0}, %ra{a1}, %ra{a2}, %ra{a3}}}, \
+                     {{%rb{b0}, %rb{b1}}}, \
+                     {{%d{id}_0, %d{id}_1, %d{id}_2, %d{id}_3}};\n",
+                    a0 = a_off,
+                    a1 = a_off + 1,
+                    a2 = a_off + 2,
+                    a3 = a_off + 3,
+                    b0 = b_off,
+                    b1 = b_off + 1,
+                ));
+                mma_stage1.push_str(&format!(
+                    "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \
+                     {{%d{id}_0, %d{id}_1, %d{id}_2, %d{id}_3}}, \
+                     {{%la{a0}, %la{a1}, %la{a2}, %la{a3}}}, \
+                     {{%lb{b0}, %lb{b1}}}, \
+                     {{%d{id}_0, %d{id}_1, %d{id}_2, %d{id}_3}};\n",
+                    a0 = a_off,
+                    a1 = a_off + 1,
+                    a2 = a_off + 2,
+                    a3 = a_off + 3,
+                    b0 = b_off,
+                    b1 = b_off + 1,
+                ));
+            }
+        }
+    }
+    let mut mov_pack = String::new();
+    for i in 0..16 {
+        mov_pack.push_str(&format!("    mov.b32 %ra{i}, {{%h0, %h1}};\n"));
+    }
+    for i in 0..32 {
+        mov_pack.push_str(&format!("    mov.b32 %rb{i}, {{%h2, %h3}};\n"));
+    }
+    let mut ld_stage1 = String::new();
+    for blk in 0..4 {
+        let base = blk * 4;
+        ld_stage1.push_str(&format!(
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%la{}, %la{}, %la{}, %la{}}}, [%saddr+{}];\n",
+            base,
+            base + 1,
+            base + 2,
+            base + 3,
+            blk * 512
+        ));
+    }
+    for blk in 0..8 {
+        let base = blk * 4;
+        ld_stage1.push_str(&format!(
+            "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%lb{}, %lb{}, %lb{}, %lb{}}}, [%saddr+{}];\n",
+            base,
+            base + 1,
+            base + 2,
+            base + 3,
+            2048 + blk * 512
+        ));
+    }
+
+    let module = format!(
+        ".version 8.5\n\
+         .target sm_80\n\
+         .address_size 64\n\
+         .visible .entry gemm_fp16_pipelined_128x128(\n\
+             .param .u64 p_out,\n\
+             .param .u32 p_iters\n\
+         )\n\
+         .reqntid 256, 1, 1\n\
+         {{\n\
+             .shared .align 16 .b8 smem[8192];\n\
+             .reg .u64 %out;\n\
+             .reg .u32 %iters, %k, %tidx, %saddr, %smbase;\n\
+             .reg .b16 %h<4>;\n\
+             .reg .b32 %ra<16>, %rb<32>, %la<16>, %lb<32>;\n\
+             .reg .f32 %sum;\n\
+             .reg .pred %p;\n\
+         {decl_acc}\
+             ld.param.u64 %out, [p_out];\n\
+             ld.param.u32 %iters, [p_iters];\n\
+             mov.u32 %tidx, %tid.x;\n\
+             shl.b32 %saddr, %tidx, 4;\n\
+             and.b32 %saddr, %saddr, 1008;\n\
+             mov.u32 %smbase, smem;\n\
+             add.u32 %saddr, %saddr, %smbase;\n\
+             ld.shared.u16 %h0, [%saddr];\n\
+             ld.shared.u16 %h1, [%saddr+2];\n\
+             ld.shared.u16 %h2, [%saddr+4];\n\
+             ld.shared.u16 %h3, [%saddr+6];\n\
+         {init_acc}\
+             mov.u32 %k, 0;\n\
+         $L_loop:\n\
+         {mov_pack}\
+         {ld_stage1}\
+         {mma_stage0}\
+         {mma_stage1}\
+             bar.sync 0;\n\
+             add.u32 %k, %k, 1;\n\
+             setp.lt.u32 %p, %k, %iters;\n\
+             @%p bra $L_loop;\n\
+             mov.f32 %sum, 0f00000000;\n\
+         {store_acc}\
+             st.global.f32 [%out], %sum;\n\
+             ret;\n\
+         }}\n"
+    );
+
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: true,
+        ..Default::default()
+    };
+    let (mut lowered, report) = crate::lower_to_volta_with(module.as_bytes(), opts);
+    assert!(report.trapped.is_empty(), "{:?}", report.trapped);
+    crate::retarget(&mut lowered, (8, 5), 70);
+    let lowered_s = String::from_utf8(lowered).unwrap();
+    // 64/64 m16n8k16 MMAs paired -> 32 pairs * 4 = 128 Volta m8n8k4 instructions (64 row.col + 64 row.row), 0 unpaired col.row!
+    assert_eq!(count(&lowered_s, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32"), 64);
+    assert_eq!(count(&lowered_s, "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32"), 64);
+    assert_eq!(count(&lowered_s, "mma.sync.aligned.m8n8k4.col.row"), 0);
+
+    let ptxas = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\ptxas.exe";
+    let cuobjdump = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\cuobjdump.exe";
+    if std::path::Path::new(ptxas).exists() {
+        let ptx_path = std::env::temp_dir().join("vf_phase1_fp16_pipe_128x128.ptx");
+        let cubin_path = std::env::temp_dir().join("vf_phase1_fp16_pipe_128x128.cubin");
+        std::fs::write(&ptx_path, &lowered_s).unwrap();
+        let out = std::process::Command::new(ptxas)
+            .args(["--gpu-name=sm_70", "-v"])
+            .arg(&ptx_path)
+            .arg("-o")
+            .arg(&cubin_path)
+            .output()
+            .unwrap();
+        let info = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "ptxas failed:\n{info}");
+        assert!(info.contains("0 bytes spill stores"), "expected 0 spills:\n{info}");
+        let sass_out = std::process::Command::new(cuobjdump)
+            .arg("-sass")
+            .arg(&cubin_path)
+            .output()
+            .unwrap();
+        let sass = String::from_utf8_lossy(&sass_out.stdout);
+        let spills = sass.matches("LDL").count() + sass.matches("STL").count();
+        let _ = std::fs::remove_file(&ptx_path);
+        let _ = std::fs::remove_file(&cubin_path);
+        eprintln!("[gemm_fp16_pipelined_128x128] {info}");
+        assert_eq!(spills, 0, "unexpected SASS spills:\n{info}");
+    }
+}
+
+#[test]
+fn phase1_fp16_half_acc_paired_k64_trans_b_32_lane_sim_and_ptxas() {
+    // SageAttention `_attn_fwd` pattern: register-resident A + transposed ldmatrix B (`row.row`),
+    // K-chain K=64 (4 m16n8k16 pairs = 8 m16n8k16.f16.f16.f16.f16), testing BOTH zero C and non-zero C!
+    let build_k64 = |zero_c: bool| -> String {
+        let (cx, cy) = if zero_c {
+            ("{%z, %z}", "{%z, %z}")
+        } else {
+            ("{%dx0, %dx1}", "{%dy0, %dy1}")
+        };
+        format!(
+            "{{\n\
+             \t.reg .b32 %saddr, %z, %a<16>, %bx<8>, %by<8>, %dx<2>, %dy<2>, %ox<2>, %oy<2>;\n\
+             \tmov.b32 %z, 0;\n\
+             \tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%bx0, %bx1, %bx2, %bx3}}, [%saddr];\n\
+             \tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%bx4, %bx5, %bx6, %bx7}}, [%saddr+512];\n\
+             \tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%by0, %by1, %by2, %by3}}, [%saddr+1024];\n\
+             \tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%by4, %by5, %by6, %by7}}, [%saddr+1536];\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dx0, %dx1}}, {{%a0, %a1, %a2, %a3}}, {{%bx0, %bx1}}, {cx};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dy0, %dy1}}, {{%a0, %a1, %a2, %a3}}, {{%by0, %by1}}, {cy};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dx0, %dx1}}, {{%a4, %a5, %a6, %a7}}, {{%bx2, %bx3}}, {{%dx0, %dx1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dy0, %dy1}}, {{%a4, %a5, %a6, %a7}}, {{%by2, %by3}}, {{%dy0, %dy1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dx0, %dx1}}, {{%a8, %a9, %a10, %a11}}, {{%bx4, %bx5}}, {{%dx0, %dx1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dy0, %dy1}}, {{%a8, %a9, %a10, %a11}}, {{%by4, %by5}}, {{%dy0, %dy1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dx0, %dx1}}, {{%a12, %a13, %a14, %a15}}, {{%bx6, %bx7}}, {{%dx0, %dx1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dy0, %dy1}}, {{%a12, %a13, %a14, %a15}}, {{%by6, %by7}}, {{%dy0, %dy1}};\n\
+             \txor.b32 %ox0, %dx0, 0;\n\txor.b32 %ox1, %dx1, 0;\n\txor.b32 %oy0, %dy0, 0;\n\txor.b32 %oy1, %dy1, 0;\n\
+             \tret;\n}}"
+        )
+    };
+
+    let opts_paired = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: true,
+        ..Default::default()
+    };
+    let opts_unpaired = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: false,
+        ..Default::default()
+    };
+
+    let pack_f16 = |x: f32, y: f32| (test_f32_to_f16_rn(x) as u32) | ((test_f32_to_f16_rn(y) as u32) << 16);
+    let mut smem = vec![0u32; 1024];
+    for (i, slot) in smem.iter_mut().enumerate() {
+        let v0 = (((i * 11 + 3) % 7) as f32 - 3.0) * 0.5;
+        let v1 = (((i * 17 + 5) % 7) as f32 - 3.0) * 0.5;
+        *slot = pack_f16(v0, v1);
+    }
+
+    for zero_c in [true, false] {
+        let src = build_k64(zero_c);
+        let (paired_ptx, _, _) = body_reporting_shared(&src, &[], &HashMap::new(), 64, opts_paired, true).unwrap();
+        let (unpaired_ptx, _, _) = body_reporting_shared(&src, &[], &HashMap::new(), 64, opts_unpaired, true).unwrap();
+        // 8 m16n8k16 -> 4 pairs -> 16 Volta m8n8k4.row.row.f16.f16.f16.f16 (vs 32 col.row unpaired!).
+        assert_eq!(
+            count(&paired_ptx, "mma.sync.aligned.m8n8k4.row.row.f16.f16.f16.f16"),
+            16,
+            "{paired_ptx}"
+        );
+        assert_eq!(count(&unpaired_ptx, "mma.sync.aligned.m8n8k4.col.row.f16.f16.f16.f16"), 32);
+        // K-chain keeps {v0..v3} open across all 4 pairs: only 2 bfly(..., 2) on exit (plus 2 on entry when !zero_c) + 8 bfly(..., 1) for 8 gather_q_rows!
+        let expected_bfly = if zero_c { 8 + 2 } else { 8 + 4 };
+        assert_eq!(count(&paired_ptx, "shfl.sync.bfly.b32"), expected_bfly, "{paired_ptx}");
+        assert!(undeclared(&paired_ptx).is_empty());
+
+        let mut init: HashMap<String, [u32; 32]> = HashMap::new();
+        init.insert(
+            "%saddr".to_string(),
+            std::array::from_fn(|l| (l as u32) * 16),
+        );
+        for i in 0..16 {
+            init.insert(
+                format!("%a{i}"),
+                std::array::from_fn(|l| {
+                    let v0 = (((i * 19 + l * 5 + 1) % 7) as f32 - 3.0) * 0.5;
+                    let v1 = (((i * 13 + l * 3 + 2) % 7) as f32 - 3.0) * 0.5;
+                    pack_f16(v0, v1)
+                }),
+            );
+        }
+        // Uniform non-zero C so Q-layout and Turing-layout entry values match directly.
+        init.insert("%dx0".to_string(), [pack_f16(1.5, -0.5); 32]);
+        init.insert("%dx1".to_string(), [pack_f16(0.25, 2.0); 32]);
+        init.insert("%dy0".to_string(), [pack_f16(-1.0, 0.75); 32]);
+        init.insert("%dy1".to_string(), [pack_f16(1.25, -1.5); 32]);
+
+        let got_p = sim_warp_ptx(&paired_ptx, init.clone(), &smem);
+        let got_u = sim_warp_ptx(&unpaired_ptx, init, &smem);
+        for reg in ["%ox0", "%ox1", "%oy0", "%oy1"] {
+            assert_eq!(got_p[reg], got_u[reg], "Fp16Half mismatch (zero_c={zero_c}) on {reg}");
+        }
+    }
+
+    // Verify ptxas --gpu-name=sm_70 -v compiles Fp16Half K=64 kernel cleanly with 0 spills!
+    let ptxas = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\ptxas.exe";
+    if std::path::Path::new(ptxas).exists() {
+        let entry = format!(
+            ".version 8.5\n.target sm_80\n.address_size 64\n\
+             .visible .entry attn_fwd_fp16_half(.param .u64 p_out)\n.reqntid 128, 1, 1\n{{\n\
+             \t.shared .align 16 .b8 smem[4096];\n\
+             \t.reg .u64 %out;\n\t.reg .u32 %tidx, %saddr, %smbase;\n\
+             \t.reg .b32 %z, %a<16>, %bx<8>, %by<8>, %dx<2>, %dy<2>, %res;\n\
+             \tld.param.u64 %out, [p_out];\n\
+             \tmov.b32 %z, 0;\n\
+             \tmov.u32 %tidx, %tid.x;\n\tshl.b32 %saddr, %tidx, 4;\n\tand.b32 %saddr, %saddr, 511;\n\tmov.u32 %smbase, smem;\n\tadd.u32 %saddr, %saddr, %smbase;\n\
+             \tmov.b32 %a0, 0x3c003c00;\n\tmov.b32 %a1, %tidx;\n\tmov.b32 %a2, %a0;\n\tmov.b32 %a3, %a1;\n\
+             \tmov.b32 %a4, %a0;\n\tmov.b32 %a5, %a1;\n\tmov.b32 %a6, %a0;\n\tmov.b32 %a7, %a1;\n\
+             \tmov.b32 %a8, %a0;\n\tmov.b32 %a9, %a1;\n\tmov.b32 %a10, %a0;\n\tmov.b32 %a11, %a1;\n\
+             \tmov.b32 %a12, %a0;\n\tmov.b32 %a13, %a1;\n\tmov.b32 %a14, %a0;\n\tmov.b32 %a15, %a1;\n\
+             \tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%bx0, %bx1, %bx2, %bx3}}, [%saddr];\n\
+             \tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%bx4, %bx5, %bx6, %bx7}}, [%saddr+512];\n\
+             \tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%by0, %by1, %by2, %by3}}, [%saddr+1024];\n\
+             \tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%by4, %by5, %by6, %by7}}, [%saddr+1536];\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dx0, %dx1}}, {{%a0, %a1, %a2, %a3}}, {{%bx0, %bx1}}, {{%z, %z}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dy0, %dy1}}, {{%a0, %a1, %a2, %a3}}, {{%by0, %by1}}, {{%z, %z}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dx0, %dx1}}, {{%a4, %a5, %a6, %a7}}, {{%bx2, %bx3}}, {{%dx0, %dx1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dy0, %dy1}}, {{%a4, %a5, %a6, %a7}}, {{%by2, %by3}}, {{%dy0, %dy1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dx0, %dx1}}, {{%a8, %a9, %a10, %a11}}, {{%bx4, %bx5}}, {{%dx0, %dx1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dy0, %dy1}}, {{%a8, %a9, %a10, %a11}}, {{%by4, %by5}}, {{%dy0, %dy1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dx0, %dx1}}, {{%a12, %a13, %a14, %a15}}, {{%bx6, %bx7}}, {{%dx0, %dx1}};\n\
+             \tmma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {{%dy0, %dy1}}, {{%a12, %a13, %a14, %a15}}, {{%by6, %by7}}, {{%dy0, %dy1}};\n\
+             \txor.b32 %res, %dx0, %dx1;\n\txor.b32 %res, %res, %dy0;\n\txor.b32 %res, %res, %dy1;\n\
+             \tst.global.u32 [%out], %res;\n\tret;\n}}\n"
+        );
+        let (mut low, rep) = crate::lower_to_volta_with(entry.as_bytes(), opts_paired);
+        assert!(rep.trapped.is_empty());
+        crate::retarget(&mut low, (8, 5), 70);
+        let ptx_path = std::env::temp_dir().join("vf_phase1_fp16_half.ptx");
+        let cubin_path = std::env::temp_dir().join("vf_phase1_fp16_half.cubin");
+        std::fs::write(&ptx_path, &low).unwrap();
+        let out = std::process::Command::new(ptxas)
+            .args(["--gpu-name=sm_70", "-v"])
+            .arg(&ptx_path)
+            .arg("-o")
+            .arg(&cubin_path)
+            .output()
+            .unwrap();
+        let info = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_file(&ptx_path);
+        let _ = std::fs::remove_file(&cubin_path);
+        assert!(out.status.success(), "ptxas failed:\n{info}");
+        assert!(info.contains("0 bytes spill stores"), "{info}");
+        eprintln!("[attn_fwd_fp16_half] {info}");
+    }
+}
+
+#[test]
+fn phase1_cp_async_chained_selp_choices_and_batched_loads() {
+    // 3-level transitive selp chain (including a zero-register arm) + 5 consecutive cp.async copies:
+    // - Zero byte loops ($vf_c / .u8)
+    // - First 4 ld.global.cg.v4.u32 emitted BEFORE the first st.shared.v4.u32, then 4 st.shared.v4.u32,
+    //   then 5th ld.global.cg.v4.u32 and 5th st.shared.v4.u32 at commit_group!
+    let src = "{\n\
+        \t.reg .b32 %sbase, %gbase, %z, %m<5>, %out<5>;\n\
+        \t.reg .pred %p<3>;\n\
+        \tmov.b32 %z, 0;\n\
+        \tselp.b32 %m0, 16, 0, %p0;\n\
+        \tselp.u32 %m1, %m0, %z, %p1;\n\
+        \tselp.s32 %m2, 0, %m1, %p2;\n\
+        \tselp.b32 %m3, %m2, %m1, %p0;\n\
+        \tselp.b32 %m4, %m3, 0, %p1;\n\
+        \tcp.async.cg.shared.global [%sbase+0], [%gbase+0], 16, %m0;\n\
+        \tcp.async.cg.shared.global [%sbase+512], [%gbase+512], 16, %m1;\n\
+        \tcp.async.cg.shared.global [%sbase+1024], [%gbase+1024], 16, %m2;\n\
+        \tcp.async.cg.shared.global [%sbase+1536], [%gbase+1536], 16, %m3;\n\
+        \tcp.async.cg.shared.global [%sbase+2048], [%gbase+2048], 16, %m4;\n\
+        \tcp.async.commit_group;\n\
+        \tcp.async.wait_group 0;\n\
+        \tld.shared.u32 %out0, [%sbase+0];\n\
+        \tld.shared.u32 %out1, [%sbase+512];\n\
+        \tld.shared.u32 %out2, [%sbase+1024];\n\
+        \tld.shared.u32 %out3, [%sbase+1536];\n\
+        \tld.shared.u32 %out4, [%sbase+2048];\n\
+        \tret;\n}";
+    let lowered = lower(src);
+    assert_eq!(count(&lowered, ".u8 "), 0, "unexpected byte loop:\n{lowered}");
+    assert_eq!(count(&lowered, "$vf_c"), 0, "unexpected partial copy label:\n{lowered}");
+    assert_eq!(count(&lowered, "ld.global.cg.v4.u32"), 5);
+    assert_eq!(count(&lowered, "st.shared.v4.u32"), 5);
+    assert!(undeclared(&lowered).is_empty());
+
+    // Verify ordering: 4 loads come before the 1st store, and 4 stores come before the 5th load!
+    let ld_positions: Vec<usize> = lowered.match_indices("ld.global.cg.v4.u32").map(|(i, _)| i).collect();
+    let st_positions: Vec<usize> = lowered.match_indices("st.shared.v4.u32").map(|(i, _)| i).collect();
+    assert!(
+        ld_positions[3] < st_positions[0],
+        "expected first 4 ld.global before first st.shared:\n{lowered}"
+    );
+    assert!(
+        st_positions[3] < ld_positions[4] && ld_positions[4] < st_positions[4],
+        "expected 4 st.shared before 5th ld.global:\n{lowered}"
+    );
+
+    // Simulate across all 32 lanes with per-lane varying predicates!
+    let mut mem = vec![0u32; 2048];
+    // Global region starts at byte 4096 (word 1024); shared region starts at byte 0 (word 0).
+    for (i, slot) in mem[1024..].iter_mut().enumerate() {
+        *slot = 0x1000_0000 + i as u32;
+    }
+    let mut init = HashMap::new();
+    init.insert("%sbase".to_string(), std::array::from_fn(|l| (l as u32) * 16));
+    init.insert("%gbase".to_string(), std::array::from_fn(|l| 4096 + (l as u32) * 16));
+    init.insert("%p0".to_string(), std::array::from_fn(|l| u32::from(l % 2 == 0)));
+    init.insert("%p1".to_string(), std::array::from_fn(|l| u32::from((l / 2) % 2 == 0)));
+    init.insert("%p2".to_string(), std::array::from_fn(|l| u32::from((l / 4) % 2 == 1)));
+    let res = sim_warp_ptx(&lowered, init, &mem);
+    for l in 0..32 {
+        let p0 = l % 2 == 0;
+        let p1 = (l / 2) % 2 == 0;
+        let p2 = (l / 4) % 2 == 1;
+        let m0 = if p0 { 16 } else { 0 };
+        let m1 = if p1 { m0 } else { 0 };
+        let m2 = if p2 { 0 } else { m1 };
+        let m3 = if p0 { m2 } else { m1 };
+        let m4 = if p1 { m3 } else { 0 };
+        for (copy_idx, m) in [m0, m1, m2, m3, m4].into_iter().enumerate() {
+            let reg = format!("%out{copy_idx}");
+            let expected = if m == 16 {
+                0x1000_0000 + (copy_idx * 128 + l * 4) as u32
+            } else {
+                0
+            };
+            assert_eq!(res[&reg][l], expected, "cp.async sim mismatch copy={copy_idx} lane={l}");
+        }
+    }
+}
+
+#[test]
+fn phase1_bf16_tile_guarded_cold_slow_path_and_fast_tc_32_lane_and_ptxas() {
+    // 1. Tile-guarded BF16 PTX TC with `ldmatrix.trans` B (`allow_trans_b = true`):
+    // 4 pairs (8 m16n8k16 BF16 MMAs: 2 M-tiles x 2 N-pairs) coalesced into ONE vote.sync guard
+    // and ONE out-of-line cold slow path emitted AFTER `ret;`!
+    let tile_src = "{\n\
+        \t.reg .b32 %saddr, %a<8>, %bx<4>, %by<4>, %d0_<4>, %d1_<4>, %d2_<4>, %d3_<4>, %o0_<4>, %o1_<4>, %o2_<4>, %o3_<4>;\n\
+        \tldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%saddr];\n\
+        \tldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4, %a5, %a6, %a7}, [%saddr+512];\n\
+        \tldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%bx0, %bx1}, [%saddr+1024];\n\
+        \tldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%by0, %by1}, [%saddr+1280];\n\
+        \tldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%bx2, %bx3}, [%saddr+1536];\n\
+        \tldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%by2, %by3}, [%saddr+1792];\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0_0, %d0_1, %d0_2, %d0_3}, {%a0, %a1, %a2, %a3}, {%bx0, %bx1}, {%d0_0, %d0_1, %d0_2, %d0_3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d1_0, %d1_1, %d1_2, %d1_3}, {%a0, %a1, %a2, %a3}, {%by0, %by1}, {%d1_0, %d1_1, %d1_2, %d1_3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d2_0, %d2_1, %d2_2, %d2_3}, {%a0, %a1, %a2, %a3}, {%bx2, %bx3}, {%d2_0, %d2_1, %d2_2, %d2_3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d3_0, %d3_1, %d3_2, %d3_3}, {%a0, %a1, %a2, %a3}, {%by2, %by3}, {%d3_0, %d3_1, %d3_2, %d3_3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0_0, %d0_1, %d0_2, %d0_3}, {%a4, %a5, %a6, %a7}, {%bx0, %bx1}, {%d0_0, %d0_1, %d0_2, %d0_3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d1_0, %d1_1, %d1_2, %d1_3}, {%a4, %a5, %a6, %a7}, {%by0, %by1}, {%d1_0, %d1_1, %d1_2, %d1_3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d2_0, %d2_1, %d2_2, %d2_3}, {%a4, %a5, %a6, %a7}, {%bx2, %bx3}, {%d2_0, %d2_1, %d2_2, %d2_3};\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d3_0, %d3_1, %d3_2, %d3_3}, {%a4, %a5, %a6, %a7}, {%by2, %by3}, {%d3_0, %d3_1, %d3_2, %d3_3};\n\
+        \txor.b32 %o0_0, %d0_0, 0;\n\txor.b32 %o0_1, %d0_1, 0;\n\txor.b32 %o0_2, %d0_2, 0;\n\txor.b32 %o0_3, %d0_3, 0;\n\
+        \txor.b32 %o1_0, %d1_0, 0;\n\txor.b32 %o1_1, %d1_1, 0;\n\txor.b32 %o1_2, %d1_2, 0;\n\txor.b32 %o1_3, %d1_3, 0;\n\
+        \txor.b32 %o2_0, %d2_0, 0;\n\txor.b32 %o2_1, %d2_1, 0;\n\txor.b32 %o2_2, %d2_2, 0;\n\txor.b32 %o2_3, %d2_3, 0;\n\
+        \txor.b32 %o3_0, %d3_0, 0;\n\txor.b32 %o3_1, %d3_1, 0;\n\txor.b32 %o3_2, %d3_2, 0;\n\txor.b32 %o3_3, %d3_3, 0;\n\
+        \tret;\n}";
+
+    let opts_tc = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: true,
+        bf16_ptx_tc: true,
+        ..Default::default()
+    };
+    let opts_scalar = Options {
+        aligned_rows: true,
+        ..Default::default()
+    };
+    let (tc_ptx, _, _) = body_reporting_shared(tile_src, &[], &HashMap::new(), 64, opts_tc, true).unwrap();
+    let (scalar_ptx, _, _) = body_reporting_shared(tile_src, &[], &HashMap::new(), 64, opts_scalar, true).unwrap();
+
+    // Coalesced into ONE vote.sync.any.pred, 16 row.row Volta Tensor Core MMAs, and slow path AFTER ret;!
+    assert_eq!(count(&tc_ptx, "vote.sync.any.pred"), 1, "{tc_ptx}");
+    assert_eq!(count(&tc_ptx, "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32"), 16);
+    let ret_pos = tc_ptx.find("\tret;").expect("ret in lowered ptx");
+    let slow_pos = tc_ptx.find("$vf_bfslow0:").expect("cold slow label");
+    let done_pos = tc_ptx.find("$vf_bfdone0:").expect("done label");
+    assert!(
+        done_pos < ret_pos && ret_pos < slow_pos,
+        "expected $vf_bfdone0 < ret; < $vf_bfslow0:\n{tc_ptx}"
+    );
+    assert!(undeclared(&tc_ptx).is_empty());
+
+    let pack_bf16 = |x: f32, y: f32| ((x.to_bits() >> 16) & 0xffff) | (y.to_bits() & 0xffff_0000);
+    let mut init = HashMap::new();
+    init.insert("%saddr".to_string(), std::array::from_fn(|l| (l as u32) * 16));
+    for grp in 0..4 {
+        for i in 0..4 {
+            init.insert(
+                format!("%d{grp}_{i}"),
+                [((grp as f32) * 0.5 - (i as f32) * 0.25).to_bits(); 32],
+            );
+        }
+    }
+
+    // 1a. Normal BF16 values -> executes hot Tensor Core fast path!
+    let mut smem_normal = vec![0u32; 1024];
+    for (i, w) in smem_normal.iter_mut().enumerate() {
+        let a = (((i * 7 + 1) % 9) as f32 - 4.0) * 0.5;
+        let b = (((i * 11 + 3) % 9) as f32 - 4.0) * 0.5;
+        *w = pack_bf16(a, b);
+    }
+    let got_fast = sim_warp_ptx(&tc_ptx, init.clone(), &smem_normal);
+    let got_ref = sim_warp_ptx(&scalar_ptx, init.clone(), &smem_normal);
+    for grp in 0..4 {
+        for i in 0..4 {
+            let reg = format!("%o{grp}_{i}");
+            assert_eq!(got_fast[&reg], got_ref[&reg], "normal BF16 mismatch on {reg}");
+        }
+    }
+
+    // 1b. Inject BF16 subnormal (0x0040 = 2^-127), BF16 overflow (0x4800 = 131072.0 > 65504), and BF16 NaN (0x7fc0)
+    // into transposed B shared memory -> triggers out-of-line $vf_bfslow0 QTransSlowCol slow path!
+    for &(word_idx, special) in &[
+        (256usize + 3, 0x0040_3f80u32), // subnormal in bx0
+        (320usize + 7, 0x4800_c000u32), // >65504 overflow in by0
+        (384usize + 2, 0x7fc0_3f80u32), // NaN in bx2
+    ] {
+        let mut smem_edge = smem_normal.clone();
+        smem_edge[word_idx] = special;
+        let got_slow = sim_warp_ptx(&tc_ptx, init.clone(), &smem_edge);
+        let got_edge_ref = sim_warp_ptx(&scalar_ptx, init.clone(), &smem_edge);
+        for grp in 0..4 {
+            for i in 0..4 {
+                let reg = format!("%o{grp}_{i}");
+                for l in 0..32 {
+                    let g = f32::from_bits(got_slow[&reg][l]);
+                    let e = f32::from_bits(got_edge_ref[&reg][l]);
+                    if e.is_nan() {
+                        assert!(g.is_nan(), "expected NaN on {reg} lane {l} for 0x{special:08x}");
+                    } else {
+                        assert_eq!(
+                            got_slow[&reg][l], got_edge_ref[&reg][l],
+                            "slow-path bit mismatch on {reg} lane {l} for 0x{special:08x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Test `Options::bf16_fast_tc`: zero vote.sync, zero slow path, clamps >65504, flushes subnormals, keeps NaN!
+    let opts_fast = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: true,
+        bf16_fast_tc: true,
+        ..Default::default()
+    };
+    let (fast_ptx, _, _) = body_reporting_shared(tile_src, &[], &HashMap::new(), 64, opts_fast, true).unwrap();
+    assert_eq!(count(&fast_ptx, "vote.sync"), 0);
+    assert_eq!(count(&fast_ptx, "$vf_bfslow"), 0);
+    assert_eq!(count(&fast_ptx, "fma.rn.f32"), 0);
+    assert_eq!(count(&fast_ptx, "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32"), 16);
+    assert!(undeclared(&fast_ptx).is_empty());
+
+    // Direct 32-lane verification of clamped/flushed BF16 -> FP16x2 edge cases on `bf16_fast_tc`!
+    let single_fast_src = "{\n\
+        \t.reg .b32 %z, %a<4>, %b<2>, %d<4>;\n\
+        \tmov.b32 %z, 0;\n\
+        \tmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%z, %z, %z, %z};\n\
+        \tret;\n}";
+    let (single_fast_ptx, _) = body(single_fast_src, 64, opts_fast).unwrap();
+    assert_eq!(count(&single_fast_ptx, "vote.sync"), 0);
+    let mut init_f = HashMap::new();
+    let mut a0_lanes = [0u32; 32];
+    a0_lanes[0] = 0x0000_3f80; // row 0, k=0 is 1.0, k=1 is 0.0
+    init_f.insert("%a0".to_string(), a0_lanes);
+    init_f.insert("%a1".to_string(), [0u32; 32]);
+    init_f.insert("%a2".to_string(), [0u32; 32]);
+    init_f.insert("%a3".to_string(), [0u32; 32]);
+    let mut b0_lanes = [0u32; 32];
+    b0_lanes[0] = 0x0000_4800; // col 0, k=0 = +131072 -> +65504
+    b0_lanes[4] = 0x0000_8040; // col 1, k=0 = -subnormal -> 0.0
+    b0_lanes[8] = 0x0000_c800; // col 2, k=0 = -131072 -> -65504
+    b0_lanes[12] = 0x0000_7fc0; // col 3, k=0 = NaN -> NaN
+    init_f.insert("%b0".to_string(), b0_lanes);
+    init_f.insert("%b1".to_string(), [0u32; 32]);
+    let res_f = sim_warp_ptx(&single_fast_ptx, init_f, &[0u32; 16]);
+    assert_eq!(f32::from_bits(res_f["%d0"][0]), 65504.0);
+    assert_eq!(f32::from_bits(res_f["%d1"][0]), 0.0);
+    assert_eq!(f32::from_bits(res_f["%d0"][1]), -65504.0);
+    assert!(f32::from_bits(res_f["%d1"][1]).is_nan());
+
+    // 3. ptxas --gpu-name=sm_70 -v check on 128x128x32 BF16 GEMM (num_warps=8, 16 pairs = 32 m16n8k16 BF16 MMAs)!
+    let ptxas = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\ptxas.exe";
+    if std::path::Path::new(ptxas).exists() {
+        let mut decl_d = String::new();
+        let mut init_d = String::new();
+        let mut mmas = String::new();
+        let mut red_d = String::new();
+        for m in 0..2 {
+            for n in 0..8 {
+                let id = m * 8 + n;
+                decl_d.push_str(&format!("    .reg .f32 %d{id}_<4>;\n"));
+                for i in 0..4 {
+                    init_d.push_str(&format!("    mov.f32 %d{id}_{i}, 0f00000000;\n"));
+                }
+                red_d.push_str(&format!("    add.f32 %sum, %sum, %d{id}_0;\n"));
+            }
+        }
+        for ks in 0..2 {
+            for m in 0..2 {
+                for n in 0..8 {
+                    let id = m * 8 + n;
+                    let a_off = m * 8 + ks * 4;
+                    let b_off = n * 4 + ks * 2;
+                    mmas.push_str(&format!(
+                        "    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 \
+                         {{%d{id}_0, %d{id}_1, %d{id}_2, %d{id}_3}}, \
+                         {{%a{a0}, %a{a1}, %a{a2}, %a{a3}}}, \
+                         {{%b{b0}, %b{b1}}}, \
+                         {{%d{id}_0, %d{id}_1, %d{id}_2, %d{id}_3}};\n",
+                        a0 = a_off,
+                        a1 = a_off + 1,
+                        a2 = a_off + 2,
+                        a3 = a_off + 3,
+                        b0 = b_off,
+                        b1 = b_off + 1,
+                    ));
+                }
+            }
+        }
+        let mut lds = String::new();
+        for blk in 0..4 {
+            let base = blk * 4;
+            lds.push_str(&format!(
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a{}, %a{}, %a{}, %a{}}}, [%saddr+{}];\n",
+                base,
+                base + 1,
+                base + 2,
+                base + 3,
+                blk * 512
+            ));
+        }
+        for blk in 0..8 {
+            let base = blk * 4;
+            lds.push_str(&format!(
+                "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%b{}, %b{}, %b{}, %b{}}}, [%saddr+{}];\n",
+                base,
+                base + 1,
+                base + 2,
+                base + 3,
+                2048 + blk * 512
+            ));
+        }
+        let bf16_gemm = format!(
+            ".version 8.5\n.target sm_80\n.address_size 64\n\
+             .visible .entry gemm_bf16_128x128(.param .u64 p_out, .param .u32 p_iters)\n.reqntid 256, 1, 1\n{{\n\
+             \t.shared .align 16 .b8 smem[8192];\n\
+             \t.reg .u64 %out;\n\t.reg .u32 %iters, %k, %tidx, %saddr, %smbase;\n\
+             \t.reg .b32 %a<16>, %b<32>;\n\t.reg .f32 %sum;\n\t.reg .pred %p;\n\
+             {decl_d}\
+             \tld.param.u64 %out, [p_out];\n\tld.param.u32 %iters, [p_iters];\n\
+             \tmov.u32 %tidx, %tid.x;\n\tshl.b32 %saddr, %tidx, 4;\n\tand.b32 %saddr, %saddr, 1008;\n\tmov.u32 %smbase, smem;\n\tadd.u32 %saddr, %saddr, %smbase;\n\
+             {init_d}\
+             \tmov.u32 %k, 0;\n$L_loop:\n{lds}{mmas}\
+             \tbar.sync 0;\n\tadd.u32 %k, %k, 1;\n\tsetp.lt.u32 %p, %k, %iters;\n\t@%p bra $L_loop;\n\
+             \tmov.f32 %sum, 0f00000000;\n{red_d}\
+             \tst.global.f32 [%out], %sum;\n\tret;\n}}\n"
+        );
+        for (tag, o) in [("bf16_ptx_tc", opts_tc), ("bf16_fast_tc", opts_fast)] {
+            let (mut low, rep) = crate::lower_to_volta_with(bf16_gemm.as_bytes(), o);
+            assert!(rep.trapped.is_empty());
+            crate::retarget(&mut low, (8, 5), 70);
+            let low_s = String::from_utf8(low).unwrap();
+            if tag == "bf16_ptx_tc" {
+                // 16 pairs (32 MMAs) coalesced into ONE tile guard!
+                assert_eq!(count(&low_s, "vote.sync.any.pred"), 1, "{low_s}");
+            }
+            let ptx_path = std::env::temp_dir().join(format!("vf_phase1_{tag}_128x128.ptx"));
+            let cubin_path = std::env::temp_dir().join(format!("vf_phase1_{tag}_128x128.cubin"));
+            std::fs::write(&ptx_path, &low_s).unwrap();
+            let out = std::process::Command::new(ptxas)
+                .args(["--gpu-name=sm_70", "-v"])
+                .arg(&ptx_path)
+                .arg("-o")
+                .arg(&cubin_path)
+                .output()
+                .unwrap();
+            let info = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let _ = std::fs::remove_file(&ptx_path);
+            let _ = std::fs::remove_file(&cubin_path);
+            assert!(out.status.success(), "{tag} ptxas failed:\n{info}");
+            assert!(info.contains("0 bytes spill stores"), "{tag} spilled:\n{info}");
+            let hot_part = low_s.split("$vf_bfslow").next().unwrap_or(&low_s);
+            eprintln!(
+                "[gemm_{tag}_128x128] hot_lines={} total_lines={} {info}",
+                hot_part.lines().count(),
+                low_s.lines().count()
+            );
+        }
+    }
+}
+
+#[test]
+fn phase1_int8_bounded_b_cache_dead_a_eviction_and_k1024_chain_exact() {
+    let opts = Options {
+        aligned_rows: true,
+        pairs: true,
+        pair_trans_b: true,
+        int8_tc: true,
+        ..Default::default()
+    };
+
+    // 1. Adversarial s8*s8 K=1024 (32 m16n8k32 steps) and K=1056 (33 steps) with A=-128, B=-128!
+    for (steps, init_c, expected_flushes) in [(32usize, 12345i32, 8usize), (33usize, 7i32, 16usize)] {
+        let mut mmas = String::new();
+        for _ in 0..steps {
+            mmas.push_str(
+                "\tmma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \
+                 {%dx0, %dx1, %dx2, %dx3}, {%a0, %a1, %a2, %a3}, {%bx0, %bx1}, {%dx0, %dx1, %dx2, %dx3};\n\
+                 \tmma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \
+                 {%dy0, %dy1, %dy2, %dy3}, {%a0, %a1, %a2, %a3}, {%by0, %by1}, {%dy0, %dy1, %dy2, %dy3};\n",
+            );
+        }
+        let src = format!(
+            "{{\n\t.reg .b32 %a<4>, %bx<2>, %by<2>, %dx<4>, %dy<4>, %ox<4>, %oy<4>;\n\
+             {mmas}\
+             \txor.b32 %ox0, %dx0, 0;\n\txor.b32 %ox1, %dx1, 0;\n\txor.b32 %ox2, %dx2, 0;\n\txor.b32 %ox3, %dx3, 0;\n\
+             \txor.b32 %oy0, %dy0, 0;\n\txor.b32 %oy1, %dy1, 0;\n\txor.b32 %oy2, %dy2, 0;\n\txor.b32 %oy3, %dy3, 0;\n\
+             \tret;\n}}"
+        );
+        let (ptx, _, _) = body_reporting_shared(&src, &[], &HashMap::new(), 64, opts, true).unwrap();
+        assert_eq!(
+            count(&ptx, "cvt.rni.s32.f32"),
+            expected_flushes,
+            "steps={steps}:\n{ptx}"
+        );
+        assert!(undeclared(&ptx).is_empty());
+
+        let mut init = HashMap::new();
+        for r in ["%a0", "%a1", "%a2", "%a3", "%bx0", "%bx1", "%by0", "%by1"] {
+            init.insert(r.to_string(), [0x8080_8080u32; 32]); // every byte = -128
+        }
+        for r in ["%dx0", "%dx1", "%dx2", "%dx3", "%dy0", "%dy1", "%dy2", "%dy3"] {
+            init.insert(r.to_string(), [init_c as u32; 32]);
+        }
+        let got = sim_warp_ptx(&ptx, init, &[0u32; 16]);
+        let expected = init_c + (steps as i32) * 32 * 16384;
+        for r in ["%ox0", "%ox1", "%ox2", "%ox3", "%oy0", "%oy1", "%oy2", "%oy3"] {
+            assert_eq!(
+                got[r],
+                [expected as u32; 32],
+                "s8*s8 K={} exact sum mismatch on {r}",
+                steps * 32
+            );
+        }
+    }
+
+    // 2. Adversarial u8*u8 K=256 (8 steps) and K=288 (9 steps) with A=255, B=255!
+    for (steps, init_c, expected_flushes) in [(8usize, 100i32, 8usize), (9usize, 100i32, 16usize)] {
+        let mut mmas = String::new();
+        for _ in 0..steps {
+            mmas.push_str(
+                "\tmma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 \
+                 {%dx0, %dx1, %dx2, %dx3}, {%a0, %a1, %a2, %a3}, {%bx0, %bx1}, {%dx0, %dx1, %dx2, %dx3};\n\
+                 \tmma.sync.aligned.m16n8k32.row.col.s32.u8.u8.s32 \
+                 {%dy0, %dy1, %dy2, %dy3}, {%a0, %a1, %a2, %a3}, {%by0, %by1}, {%dy0, %dy1, %dy2, %dy3};\n",
+            );
+        }
+        let src = format!(
+            "{{\n\t.reg .b32 %a<4>, %bx<2>, %by<2>, %dx<4>, %dy<4>, %ox<4>, %oy<4>;\n\
+             {mmas}\
+             \txor.b32 %ox0, %dx0, 0;\n\txor.b32 %ox1, %dx1, 0;\n\txor.b32 %ox2, %dx2, 0;\n\txor.b32 %ox3, %dx3, 0;\n\
+             \txor.b32 %oy0, %dy0, 0;\n\txor.b32 %oy1, %dy1, 0;\n\txor.b32 %oy2, %dy2, 0;\n\txor.b32 %oy3, %dy3, 0;\n\
+             \tret;\n}}"
+        );
+        let (ptx, _, _) = body_reporting_shared(&src, &[], &HashMap::new(), 64, opts, true).unwrap();
+        assert_eq!(count(&ptx, "cvt.rni.s32.f32"), expected_flushes);
+        let mut init = HashMap::new();
+        for r in ["%a0", "%a1", "%a2", "%a3", "%bx0", "%bx1", "%by0", "%by1"] {
+            init.insert(r.to_string(), [0xffff_ffffu32; 32]); // every byte = 255
+        }
+        for r in ["%dx0", "%dx1", "%dx2", "%dx3", "%dy0", "%dy1", "%dy2", "%dy3"] {
+            init.insert(r.to_string(), [init_c as u32; 32]);
+        }
+        let got = sim_warp_ptx(&ptx, init, &[0u32; 16]);
+        let expected = init_c + (steps as i32) * 32 * (255 * 255);
+        for r in ["%ox0", "%ox1", "%ox2", "%ox3", "%oy0", "%oy1", "%oy2", "%oy3"] {
+            assert_eq!(got[r], [expected as u32; 32]);
+        }
+    }
+
+    // 3. 2-slot QColsByte cache + dead-A eviction on 2 M-tiles x 6 B-pairs (12 reused col keys > 4)
+    // + ptxas --gpu-name=sm_70 -v zero-spill check on 128x128x64 INT8 GEMM (num_warps=8)!
+    let mut tile_decl = String::new();
+    let mut tile_init = String::new();
+    let mut tile_mmas = String::new();
+    let mut tile_red = String::new();
+    for m in 0..2 {
+        for n in 0..12 {
+            let id = m * 12 + n;
+            tile_decl.push_str(&format!("    .reg .s32 %d{id}_<4>;\n"));
+            for i in 0..4 {
+                tile_init.push_str(&format!("    mov.s32 %d{id}_{i}, 0;\n"));
+            }
+            tile_mmas.push_str(&format!(
+                "    mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 \
+                 {{%d{id}_0, %d{id}_1, %d{id}_2, %d{id}_3}}, \
+                 {{%a{a0}, %a{a1}}}, {{%b{n}}}, {{%d{id}_0, %d{id}_1, %d{id}_2, %d{id}_3}};\n",
+                a0 = m * 2,
+                a1 = m * 2 + 1,
+            ));
+            tile_red.push_str(&format!("    add.s32 %sum, %sum, %d{id}_0;\n"));
+        }
+    }
+    let i8_mod = format!(
+        ".version 8.5\n.target sm_80\n.address_size 64\n\
+         .visible .entry gemm_int8_cache_check(.param .u64 p_out)\n.reqntid 256, 1, 1\n{{\n\
+         \t.reg .u64 %out;\n\t.reg .u32 %tidx;\n\t.reg .b32 %a<4>, %b<12>;\n\t.reg .s32 %sum;\n\
+         {tile_decl}\
+         \tld.param.u64 %out, [p_out];\n\tmov.u32 %tidx, %tid.x;\n\
+         \tmov.b32 %a0, %tidx;\n\tmov.b32 %a1, %tidx;\n\tmov.b32 %a2, %tidx;\n\tmov.b32 %a3, %tidx;\n\
+         \tmov.b32 %b0, %tidx;\n\tmov.b32 %b1, %tidx;\n\tmov.b32 %b2, %tidx;\n\tmov.b32 %b3, %tidx;\n\
+         \tmov.b32 %b4, %tidx;\n\tmov.b32 %b5, %tidx;\n\tmov.b32 %b6, %tidx;\n\tmov.b32 %b7, %tidx;\n\
+         \tmov.b32 %b8, %tidx;\n\tmov.b32 %b9, %tidx;\n\tmov.b32 %b10, %tidx;\n\tmov.b32 %b11, %tidx;\n\
+         {tile_init}{tile_mmas}\
+         \tmov.s32 %sum, 0;\n{tile_red}\
+         \tst.global.s32 [%out], %sum;\n\tret;\n}}\n"
+    );
+    let (mut low_i8, rep_i8) = crate::lower_to_volta_with(i8_mod.as_bytes(), opts);
+    assert!(rep_i8.trapped.is_empty());
+    crate::retarget(&mut low_i8, (8, 5), 70);
+    let low_i8_s = String::from_utf8(low_i8).unwrap();
+    // Without 2-slot B cache (when reused_col_count=6 > 4 blocked all B caching), 2 A-rows + 12 B-pairs = 14 * 8 = 112 add.rn.f16x2;
+    // With 2-slot B cache, 2 B-pairs hit on M=1 -> 12 * 8 = 96 add.rn.f16x2!
+    assert_eq!(count(&low_i8_s, "add.rn.f16x2"), 96, "{low_i8_s}");
+
+    let ptxas = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9\bin\ptxas.exe";
+    if std::path::Path::new(ptxas).exists() {
+        let ptx_path = std::env::temp_dir().join("vf_phase1_int8_cache.ptx");
+        let cubin_path = std::env::temp_dir().join("vf_phase1_int8_cache.cubin");
+        std::fs::write(&ptx_path, &low_i8_s).unwrap();
+        let out = std::process::Command::new(ptxas)
+            .args(["--gpu-name=sm_70", "-v"])
+            .arg(&ptx_path)
+            .arg("-o")
+            .arg(&cubin_path)
+            .output()
+            .unwrap();
+        let info = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_file(&ptx_path);
+        let _ = std::fs::remove_file(&cubin_path);
+        assert!(out.status.success(), "int8 ptxas failed:\n{info}");
+        assert!(info.contains("0 bytes spill stores"), "int8 spilled:\n{info}");
+        eprintln!("[gemm_int8_cache_check] {info}");
+    }
+}
+

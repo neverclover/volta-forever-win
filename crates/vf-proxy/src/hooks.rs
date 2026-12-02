@@ -1217,15 +1217,15 @@ unsafe extern "C" fn library_load_data(
         return call(code);
     }
 
-    // Proxy cache: hash the original image before adapting it.  On a cache hit the adaptation
-    // and analysis are skipped entirely.  A copy of the original bytes is kept so that the
-    // fallback path (materialization, dependent entries) can adapt later.
-    let original_bytes = if lazy::enabled() && crate::cache::enabled() {
-        unsafe { images::image_bytes(code, None) }
+    // Proxy cache: borrow and hash the original image in place before adapting it (zero upfront
+    // heap copy). Only allocate an owned `Vec<u8>` on an actual `.manifest` hit; on a miss, seed
+    // the precomputed `CacheKey` into `images::adapt` so multi-MB fatbins are hashed only once.
+    let original_slice = if lazy::enabled() && crate::cache::enabled() {
+        unsafe { images::image_slice(code, None) }
     } else {
         None
     };
-    let cache_key = original_bytes.as_deref().map(crate::cache::key_for);
+    let cache_key = original_slice.map(crate::cache::key_for);
 
     if lazy::enabled()
         && let Some(ref ck) = cache_key
@@ -1238,7 +1238,7 @@ unsafe extern "C" fn library_load_data(
                 &manifest,
                 // Keep the original bytes: the program may free `code` after the load
                 // returns, and the fallback path needs them to adapt.
-                original_bytes.clone().unwrap(),
+                original_slice.unwrap().to_vec(),
                 crate::cache::CacheKey { key: ck.key },
                 jit_options,
                 jit_values,
@@ -1264,10 +1264,15 @@ unsafe extern "C" fn library_load_data(
         // fall through to adaptation.
     }
 
+    if let (Some(slice), Some(ck)) = (original_slice, &cache_key) {
+        images::seed_cache_key(slice, crate::cache::CacheKey { key: ck.key });
+    }
     // Adapt the image (returns None when adaptation is off, when the pointer is null, or when the
     // image already has code the driver can use).
     let t_adapt_start = std::time::Instant::now();
-    let Some(replacement) = (unsafe { images::adapt("cuLibraryLoadData", code, None) }) else {
+    let replacement = unsafe { images::adapt("cuLibraryLoadData", code, None) };
+    images::clear_seeded_cache_key();
+    let Some(replacement) = replacement else {
         let result = call(code);
         unsafe { images::loaded_as_is(result, library) };
         return result;

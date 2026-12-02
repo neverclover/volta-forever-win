@@ -141,15 +141,17 @@ impl<'a> Body<'a> {
                 regs.push(self.shuffle(a[0], Lane::QRow4(word)));
             }
         } else {
-            let upper = self.lane(Lane::Has(2));
-            for word in 0..4u32 {
-                let lane = Lane::QRow4(word);
-                let r0 = self.shuffle(a[0], lane);
-                let r1 = self.shuffle(a[1], lane);
-                let out = self.fresh();
-                emit!(self, "selp.b32 {out}, {r1}, {r0}, {upper};");
-                regs.push(out);
-            }
+            let odd = self.lane(Lane::Has(1));
+            let [cross, even_w, odd_w]: [String; 3] = self.fresh_n();
+            emit!(self, "selp.b32 {cross}, {}, {}, {odd};", a[0], a[1]);
+            let theirs = self.exchange(&cross, 1);
+            emit!(self, "selp.b32 {even_w}, {theirs}, {}, {odd};", a[0]);
+            emit!(self, "selp.b32 {odd_w}, {}, {theirs}, {odd};", a[1]);
+            let r0 = self.shuffle(&even_w, Lane::QRowPair(false));
+            let r1 = self.shuffle(&odd_w, Lane::QRowPair(false));
+            let r2 = self.shuffle(&even_w, Lane::QRowPair(true));
+            let r3 = self.shuffle(&odd_w, Lane::QRowPair(true));
+            regs.extend([r0, r1, r2, r3]);
         }
         self.remember(Form::RegQRows, a, &regs);
         self.split();
@@ -166,15 +168,17 @@ impl<'a> Body<'a> {
                 regs.push(self.shuffle(b[0], Lane::QCol4(word)));
             }
         } else {
-            let upper = self.lane(Lane::Has(16));
-            for word in 0..4u32 {
-                let lane = Lane::QCol4(word);
-                let bx = self.shuffle(b[0], lane);
-                let by = self.shuffle(b[1], lane);
-                let out = self.fresh();
-                emit!(self, "selp.b32 {out}, {by}, {bx}, {upper};");
-                regs.push(out);
-            }
+            let odd = self.lane(Lane::Has(1));
+            let [cross, even_w, odd_w]: [String; 3] = self.fresh_n();
+            emit!(self, "selp.b32 {cross}, {}, {}, {odd};", b[0], b[1]);
+            let theirs = self.exchange(&cross, 1);
+            emit!(self, "selp.b32 {even_w}, {theirs}, {}, {odd};", b[0]);
+            emit!(self, "selp.b32 {odd_w}, {}, {theirs}, {odd};", b[1]);
+            let c0 = self.shuffle(&even_w, Lane::QColPair(false));
+            let c1 = self.shuffle(&odd_w, Lane::QColPair(false));
+            let c2 = self.shuffle(&even_w, Lane::QColPair(true));
+            let c3 = self.shuffle(&odd_w, Lane::QColPair(true));
+            regs.extend([c0, c1, c2, c3]);
         }
         self.remember(Form::RegQCols, b, &regs);
         self.split();
@@ -316,10 +320,15 @@ impl<'a> Body<'a> {
                 let accumulators = x_regs.iter().chain(&y_regs).copied().collect::<Vec<&str>>().join(", ");
                 let initial = cx_regs.iter().chain(&cy_regs).copied().collect::<Vec<&str>>().join(", ");
                 let mut first = true;
-                for (a, b, _, _, trans) in operands {
-                    let rows = self.load_q_rows(&a);
-                    let cols = self.load_q_cols(&b, trans);
-                    let layout = if trans { "row.row" } else { "row.col" };
+                for (a, b, a_ld, b_ld, trans) in operands {
+                    let is_trans = b_ld && trans;
+                    let rows = if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) };
+                    let cols = if b_ld {
+                        self.load_q_cols(&b, is_trans)
+                    } else {
+                        self.gather_q_cols(&b)
+                    };
+                    let layout = if is_trans { "row.row" } else { "row.col" };
                     for half in 0..2 {
                         let c_in = if first { &initial } else { &accumulators };
                         first = false;
@@ -333,6 +342,9 @@ impl<'a> Body<'a> {
                         );
                     }
                 }
+            }
+            PairKind::Fp16Half => {
+                self.mma_pair_f16(&x_regs, &y_regs, &cx_regs, &cy_regs, &operands);
             }
             PairKind::Int8 {
                 a: a_elem,
@@ -354,11 +366,164 @@ impl<'a> Body<'a> {
                 self.mma_pair_byte(&x_regs, &y_regs, &cx_regs, &cy_regs, &operands, a_elem, b_elem, None);
             }
             PairKind::Bf16Tc => {
-                self.mma_pair_bf16(&x_regs, &y_regs, &cx_regs, &cy_regs, &operands, followed);
+                if self.options.bf16_fast_tc {
+                    self.mma_pair_bf16_fast(&x_regs, &y_regs, &cx_regs, &cy_regs, &operands);
+                } else {
+                    self.mma_pair_bf16_group(followed);
+                }
             }
         }
         for name in written {
             self.written(name);
+        }
+    }
+
+    /// Paired `.f16`-accumulator `mma.m16n8k16` / `m16n8k8` (`PairKind::Fp16Half`) in Q layout:
+    /// computes two products simultaneously on two Volta `mma.m8n8k4.{row.col,row.row}.f16.f16.f16.f16`
+    /// per `m16n8k8`, keeping `{v0, v1, v2, v3}` open across back-to-back K-steps in the block.
+    fn mma_pair_f16(
+        &mut self,
+        x_regs: &[&str],
+        y_regs: &[&str],
+        cx_regs: &[&str],
+        cy_regs: &[&str],
+        operands: &[([&str; 2], [&str; 2], bool, bool, bool)],
+    ) {
+        let key = [
+            x_regs[0].to_string(),
+            x_regs[1].to_string(),
+            y_regs[0].to_string(),
+            y_regs[1].to_string(),
+        ];
+        let mut zero_reg: Option<String> = None;
+        let (acc, mut first_from_zero) = if let Some(open) = self.kept_q_halves.get(&key).cloned() {
+            (open, false)
+        } else {
+            let acc: [String; 4] = self.fresh_n();
+            let all_zero = cx_regs
+                .iter()
+                .chain(cy_regs)
+                .all(|&c| c == "0f00000000");
+            if all_zero {
+                let z = self.fresh();
+                emit!(self, "mov.b32 {z}, 0;");
+                zero_reg = Some(z);
+                (acc, true)
+            } else {
+                let has2 = self.lane(Lane::Has(2));
+                for (base, c_half) in [(0usize, cx_regs), (2usize, cy_regs)] {
+                    if c_half[0] == "0f00000000" && c_half[1] == "0f00000000" {
+                        emit!(self, "mov.b32 {}, 0;", acc[base]);
+                        emit!(self, "mov.b32 {}, 0;", acc[base + 1]);
+                    } else {
+                        let materialize = |body: &mut Self, op: &str, z_slot: &mut Option<String>| -> String {
+                            if op == "0f00000000" {
+                                z_slot
+                                    .get_or_insert_with(|| {
+                                        let z = body.fresh();
+                                        emit!(body, "mov.b32 {z}, 0;");
+                                        z
+                                    })
+                                    .clone()
+                            } else {
+                                op.to_string()
+                            }
+                        };
+                        let c0 = materialize(self, c_half[0], &mut zero_reg);
+                        let c1 = materialize(self, c_half[1], &mut zero_reg);
+                        let give = self.fresh();
+                        emit!(self, "selp.b32 {give}, {c0}, {c1}, {has2};");
+                        let theirs = self.exchange(&give, 2);
+                        emit!(self, "selp.b32 {}, {theirs}, {c0}, {has2};", acc[base]);
+                        emit!(self, "selp.b32 {}, {c1}, {theirs}, {has2};", acc[base + 1]);
+                    }
+                }
+                (acc, false)
+            }
+        };
+
+        let acc_str = acc.join(", ");
+        let zero_str = zero_reg
+            .as_ref()
+            .map(|z| format!("{z}, {z}, {z}, {z}"))
+            .unwrap_or_default();
+        for &(a, b, a_ld, b_ld, trans) in operands {
+            let is_trans = b_ld && trans;
+            let rows = if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) };
+            let cols = if b_ld {
+                self.load_q_cols(&b, is_trans)
+            } else {
+                self.gather_q_cols(&b)
+            };
+            let layout = if is_trans { "row.row" } else { "row.col" };
+            for half in 0..2 {
+                let c_in = if first_from_zero {
+                    first_from_zero = false;
+                    &zero_str
+                } else {
+                    &acc_str
+                };
+                emit!(
+                    self,
+                    "mma.sync.aligned.m8n8k4.{layout}.f16.f16.f16.f16 {{{acc_str}}}, {{{}, {}}}, {{{}, {}}}, {{{c_in}}};",
+                    rows[2 * half],
+                    rows[2 * half + 1],
+                    cols[2 * half],
+                    cols[2 * half + 1]
+                );
+            }
+        }
+        self.kept_q_halves.insert(key, acc);
+    }
+
+    /// Flush an open paired `.f16` accumulator `{v0, v1, v2, v3}` back into Q-layout `{dx0, dx1, dy0, dy1}`.
+    pub(super) fn q_half_end_one(&mut self, key: [String; 4]) {
+        let Some(v) = self.kept_q_halves.remove(&key) else {
+            return;
+        };
+        let has2 = self.lane(Lane::Has(2));
+        for name in &key {
+            self.written(name);
+        }
+        for base in [0usize, 2usize] {
+            let give = self.fresh();
+            emit!(self, "selp.b32 {give}, {}, {}, {has2};", v[base], v[base + 1]);
+            let theirs = self.exchange(&give, 2);
+            emit!(self, "selp.b32 {}, {theirs}, {}, {has2};", key[base], v[base]);
+            emit!(self, "selp.b32 {}, {}, {theirs}, {has2};", key[base + 1], v[base + 1]);
+        }
+    }
+
+    pub(super) fn q_half_end_all(&mut self) {
+        let keys: Vec<[String; 4]> = self.kept_q_halves.keys().cloned().collect();
+        for key in keys {
+            self.q_half_end_one(key);
+        }
+    }
+
+    /// Flush an open paired `INT8` FP32 chain `{fx0..fx3, fy0..fy3}` into Q-layout `S32` `{dx0..3, dy0..3}`.
+    pub(super) fn int8_chain_end_one(&mut self, key: [String; 8]) {
+        let Some(chain) = self.active_int8_chains.remove(&key) else {
+            return;
+        };
+        let mut tmp: Option<String> = None;
+        for i in 0..8 {
+            let dst = &key[i];
+            self.written(dst);
+            if chain.base_zero[i] {
+                emit!(self, "cvt.rni.s32.f32 {dst}, {};", chain.acc[i]);
+            } else {
+                let t = tmp.get_or_insert_with(|| self.fresh()).clone();
+                emit!(self, "cvt.rni.s32.f32 {t}, {};", chain.acc[i]);
+                emit!(self, "add.s32 {dst}, {dst}, {t};");
+            }
+        }
+    }
+
+    pub(super) fn int8_chain_end_all(&mut self) {
+        let keys: Vec<[String; 8]> = self.active_int8_chains.keys().cloned().collect();
+        for key in keys {
+            self.int8_chain_end_one(key);
         }
     }
 
@@ -380,71 +545,141 @@ impl<'a> Body<'a> {
         b_elem: ByteElement,
         int8_sat: Option<bool>,
     ) {
-        let reused_col_count = self
-            .plan
-            .pairs
-            .q_cols_uses
-            .values()
-            .filter(|&&uses| uses >= 2)
-            .count();
-        let allow_b_cache = reused_col_count <= 4;
-
-        let transient_acc: Option<[String; 8]> = int8_sat.map(|_| self.fresh_n());
-        let accumulators = match &transient_acc {
-            Some(acc) => acc.join(", "),
-            None => x_regs.iter().chain(y_regs).copied().collect::<Vec<&str>>().join(", "),
-        };
-        let initial = match &transient_acc {
-            Some(_) => ["0f00000000"; 8].join(", "),
-            None => cx_regs.iter().chain(cy_regs).copied().collect::<Vec<&str>>().join(", "),
-        };
-
-        let mut first = true;
-        for &(a, b, a_ld, b_ld, _) in operands {
-            let cache_a = self.plan.pairs.q_rows_uses.get(&(a[0], a[1])).copied().unwrap_or(0) >= 2;
-            let cache_b = allow_b_cache
-                && self.plan.pairs.q_cols_uses.get(&(b[0], b[1])).copied().unwrap_or(0) >= 2;
-
-            let a_cached = if cache_a {
-                if let Some(found) = self.recall(Form::QRowsByte(a_elem), &a) {
-                    Some(found)
+        let can_chain_i8 = self.distinct_int8_pairs <= 12
+            && matches!(int8_sat, Some(satfinite) if !satfinite || self.options.fast_int8_sat);
+        let mut strict_sat_acc: Option<[String; 8]> = None;
+        let (accumulators, initial, mut first) = if can_chain_i8 {
+            let step_k = (operands.len() as u32) * 16;
+            let unit_scale = if a_elem == ByteElement::S8 && b_elem == ByteElement::S8 {
+                1u32
+            } else {
+                4u32
+            };
+            let step_units = step_k * unit_scale;
+            let d_key: [String; 8] = std::array::from_fn(|i| {
+                if i < 4 {
+                    x_regs[i].to_string()
                 } else {
-                    let words = if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) };
-                    let conv = self.byte_words_to_f16x2(a_elem, &words);
-                    self.remember(Form::QRowsByte(a_elem), &a, &conv);
-                    Some(conv)
+                    y_regs[i - 4].to_string()
                 }
+            });
+            if let Some(existing) = self.active_int8_chains.get(&d_key)
+                && existing.units_used + step_units > 1024
+            {
+                self.int8_chain_end_one(d_key.clone());
+            }
+            let max_open = if self.distinct_int8_pairs > 8 { 1 } else { 8 };
+            if !self.active_int8_chains.contains_key(&d_key) && self.active_int8_chains.len() >= max_open {
+                if let Some(victim) = self.active_int8_chains.keys().next().cloned() {
+                    self.int8_chain_end_one(victim);
+                }
+            }
+            if let Some(chain) = self.active_int8_chains.get_mut(&d_key) {
+                chain.units_used += step_units;
+                let acc_str = chain.acc.join(", ");
+                (acc_str.clone(), acc_str, false)
+            } else {
+                let acc: [String; 8] = self.fresh_n();
+                let mut base_zero = [false; 8];
+                for (i, &c_in) in cx_regs.iter().chain(cy_regs).enumerate() {
+                    base_zero[i] = c_in == "0f00000000";
+                }
+                let acc_str = acc.join(", ");
+                self.active_int8_chains.insert(
+                    d_key,
+                    super::body::ActiveInt8Chain {
+                        acc,
+                        base_zero,
+                        units_used: step_units,
+                    },
+                );
+                (acc_str, ["0f00000000"; 8].join(", "), true)
+            }
+        } else if int8_sat.is_some() {
+            let acc: [String; 8] = self.fresh_n();
+            let acc_str = acc.join(", ");
+            strict_sat_acc = Some(acc);
+            (acc_str, ["0f00000000"; 8].join(", "), true)
+        } else {
+            (
+                x_regs.iter().chain(y_regs).copied().collect::<Vec<&str>>().join(", "),
+                cx_regs.iter().chain(cy_regs).copied().collect::<Vec<&str>>().join(", "),
+                true,
+            )
+        };
+
+        let max_a_slots = if self.distinct_int8_pairs > 12 { 1 } else { 4 };
+        let max_b_slots = if self.distinct_int8_pairs > 12 { 0 } else { 2 };
+        let cur_idx = self.current_index;
+        for (f, &(a, b, a_ld, b_ld, _)) in operands.iter().enumerate() {
+            let later_a = self.plan.pairs.has_later_q_rows.contains(&(cur_idx, f));
+            let later_b = self.plan.pairs.has_later_q_cols.contains(&(cur_idx, f));
+            let key_a = (Form::QRowsByte(a_elem), vec![a[0].to_string(), a[1].to_string()]);
+            let key_b = (Form::QColsByte(b_elem), vec![b[0].to_string(), b[1].to_string()]);
+
+            let a_cached = if let Some(found) = self.recall(Form::QRowsByte(a_elem), &a) {
+                if !later_a {
+                    self.forget_key(&key_a);
+                }
+                Some(found)
+            } else if later_a && max_a_slots > 0 {
+                if self.q_rows_byte_slots.len() >= max_a_slots {
+                    let victim = self.q_rows_byte_slots[0].clone();
+                    self.forget_key(&victim);
+                }
+                let words = if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) };
+                if !a_ld {
+                    self.forget_key(&(Form::RegQRows, vec![a[0].to_string(), a[1].to_string()]));
+                }
+                let conv = self.byte_words_to_f16x2(a_elem, &words);
+                self.remember(Form::QRowsByte(a_elem), &a, &conv);
+                self.q_rows_byte_slots.push(key_a);
+                Some(conv)
             } else {
                 None
             };
-            let b_cached = if cache_b {
-                if let Some(found) = self.recall(Form::QColsByte(b_elem), &b) {
-                    Some(found)
-                } else {
-                    let words = if b_ld {
-                        self.load_q_cols(&b, false)
-                    } else {
-                        self.gather_q_cols(&b)
-                    };
-                    let conv = self.byte_words_to_f16x2(b_elem, &words);
-                    self.remember(Form::QColsByte(b_elem), &b, &conv);
-                    Some(conv)
+
+            let b_cached = if let Some(found) = self.recall(Form::QColsByte(b_elem), &b) {
+                if !later_b {
+                    self.forget_key(&key_b);
                 }
+                Some(found)
+            } else if later_b && self.q_cols_byte_slots.len() < max_b_slots {
+                let words = if b_ld {
+                    self.load_q_cols(&b, false)
+                } else {
+                    self.gather_q_cols(&b)
+                };
+                if !b_ld {
+                    self.forget_key(&(Form::RegQCols, vec![b[0].to_string(), b[1].to_string()]));
+                }
+                let conv = self.byte_words_to_f16x2(b_elem, &words);
+                self.remember(Form::QColsByte(b_elem), &b, &conv);
+                self.q_cols_byte_slots.push(key_b);
+                Some(conv)
             } else {
                 None
             };
 
             let a_raw = if a_cached.is_none() {
-                Some(if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) })
+                let w = if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) };
+                if !later_a && !a_ld {
+                    self.forget_key(&(Form::RegQRows, vec![a[0].to_string(), a[1].to_string()]));
+                }
+                Some(w)
             } else {
                 None
             };
             let b_raw = if b_cached.is_none() {
-                Some(if b_ld {
+                let w = if b_ld {
                     self.load_q_cols(&b, false)
                 } else {
                     self.gather_q_cols(&b)
-                })
+                };
+                if !later_b && !b_ld {
+                    self.forget_key(&(Form::RegQCols, vec![b[0].to_string(), b[1].to_string()]));
+                }
+                Some(w)
             } else {
                 None
             };
@@ -488,8 +723,8 @@ impl<'a> Body<'a> {
             }
         }
 
-        if let (Some(satfinite), Some(acc)) = (int8_sat, transient_acc) {
-            let add_op = if satfinite && !self.options.fast_int8_sat {
+        if let Some(acc) = strict_sat_acc {
+            let add_op = if int8_sat == Some(true) && !self.options.fast_int8_sat {
                 "add.sat.s32"
             } else {
                 "add.s32"
@@ -511,124 +746,460 @@ impl<'a> Body<'a> {
         }
     }
 
-    /// Paired BF16 `m16n8k16` / `m16n8k8` in Q layout: warp-vote guard over QRows/QCols words,
-    /// fast path on Volta FP16 Tensor Cores (`mma.m8n8k4.row.col`), and exact in-Q-layout scalar
-    /// `fma.rn.f32` fallback when any operand fails normal-FP16 representability.
-    fn mma_pair_bf16(
+    /// Paired BF16 fast Tensor Core path (`Options::bf16_fast_tc`) in Q layout: converts unique
+    /// BF16 `QRows` and `QCols` (`QTransCols`) words to clamped/flushed `f16x2` with bounded
+    /// caching and zero `vote.sync` / slow-path blocks.
+    fn mma_pair_bf16_fast(
         &mut self,
         x_regs: &[&str],
         y_regs: &[&str],
         cx_regs: &[&str],
         cy_regs: &[&str],
         operands: &[([&str; 2], [&str; 2], bool, bool, bool)],
-        followed: bool,
     ) {
-        let mut loaded_blocks: Vec<(Vec<String>, Vec<String>)> = Vec::with_capacity(operands.len());
-        let mut guard_words: Vec<String> = Vec::with_capacity(operands.len() * 8);
-        for &(a, b, a_ld, b_ld, _) in operands {
-            let a_words = if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) };
-            let b_words = if b_ld {
-                self.load_q_cols(&b, false)
+        let accumulators = x_regs.iter().chain(y_regs).copied().collect::<Vec<&str>>().join(", ");
+        let initial = cx_regs.iter().chain(cy_regs).copied().collect::<Vec<&str>>().join(", ");
+        let cur_idx = self.current_index;
+        let mut first = true;
+        for (f, &(a, b, a_ld, b_ld, trans)) in operands.iter().enumerate() {
+            let is_trans = b_ld && trans;
+            let later_a = self.plan.pairs.has_later_q_rows.contains(&(cur_idx, f));
+            let later_b = self.plan.pairs.has_later_q_cols.contains(&(cur_idx, f));
+            let key_a = (Form::QBf16Fast, vec![a[0].to_string(), a[1].to_string()]);
+            let key_b = (Form::QBf16Fast, vec![b[0].to_string(), b[1].to_string()]);
+            let a_f16 = if let Some(found) = self.recall(Form::QBf16Fast, &a) {
+                if !later_a {
+                    self.forget_key(&key_a);
+                    self.q_bf16_fast_count = self.q_bf16_fast_count.saturating_sub(1);
+                }
+                found
             } else {
-                self.gather_q_cols(&b)
+                let words = if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) };
+                if !later_a && a_ld && self.plan.is_deferred(Form::QRows, &a) {
+                    self.forget_key(&(Form::QRows, vec![a[0].to_string(), a[1].to_string()]));
+                }
+                let conv: [String; 4] = self.fresh_n();
+                for i in 0..4 {
+                    self.emit_bf16_to_f16x2_clamped(&conv[i], &words[i]);
+                }
+                if later_a && self.q_bf16_fast_count < 12 {
+                    self.q_bf16_fast_count += 1;
+                    self.remember(Form::QBf16Fast, &a, &conv);
+                }
+                conv.to_vec()
             };
-            for w in a_words.iter().chain(&b_words) {
-                if !guard_words.contains(w) {
-                    guard_words.push(w.clone());
+            let b_f16 = if let Some(found) = self.recall(Form::QBf16Fast, &b) {
+                if !later_b {
+                    self.forget_key(&key_b);
+                    self.q_bf16_fast_count = self.q_bf16_fast_count.saturating_sub(1);
+                }
+                found
+            } else {
+                let words = if b_ld {
+                    self.load_q_cols(&b, is_trans)
+                } else {
+                    self.gather_q_cols(&b)
+                };
+                let b_form = if is_trans { Form::QTransCols } else { Form::QCols };
+                if !later_b && b_ld && self.plan.is_deferred(b_form, &b) {
+                    self.forget_key(&(b_form, vec![b[0].to_string(), b[1].to_string()]));
+                }
+                let conv: [String; 4] = self.fresh_n();
+                for i in 0..4 {
+                    self.emit_bf16_to_f16x2_clamped(&conv[i], &words[i]);
+                }
+                if later_b && self.q_bf16_fast_count < 12 {
+                    self.q_bf16_fast_count += 1;
+                    self.remember(Form::QBf16Fast, &b, &conv);
+                }
+                conv.to_vec()
+            };
+            let layout = if is_trans { "row.row" } else { "row.col" };
+            for half in 0..2 {
+                let c_in = if first { &initial } else { &accumulators };
+                first = false;
+                emit!(
+                    self,
+                    "mma.sync.aligned.m8n8k4.{layout}.f32.f16.f16.f32 {{{accumulators}}}, {{{}, {}}}, {{{}, {}}}, {{{c_in}}};",
+                    a_f16[2 * half],
+                    a_f16[2 * half + 1],
+                    b_f16[2 * half],
+                    b_f16[2 * half + 1]
+                );
+            }
+        }
+    }
+
+    /// Coalesced tile-guarded BF16 `PairKind::Bf16Tc` group in Q layout:
+    /// - ONE deduplicated `emit_bf16_tc_guard` + ONE `vote.sync.any.pred` across up to 16 pairs
+    /// - Cached `f16x2` fast-path conversions (with dead-operand eviction) + `row.col`/`row.row`
+    /// - Zero `bra.uni` at end of fast path; exact scalar FMA fallback placed out-of-line in `cold_out`
+    fn mma_pair_bf16_group(&mut self, followed: bool) {
+        struct GroupItem<'b> {
+            x: Vec<&'b str>,
+            y: Vec<&'b str>,
+            cx: Vec<&'b str>,
+            cy: Vec<&'b str>,
+            ops: Vec<([&'b str; 2], [&'b str; 2], bool, bool, bool)>,
+        }
+        let group_indices = self
+            .plan
+            .pairs
+            .bf16_groups
+            .get(&self.current_index)
+            .cloned()
+            .unwrap_or_else(|| vec![self.current_index]);
+        let mut items: Vec<GroupItem<'a>> = Vec::with_capacity(group_indices.len());
+        let mut a_rem: std::collections::HashMap<[&'a str; 2], usize> = std::collections::HashMap::new();
+        let mut b_rem: std::collections::HashMap<([&'a str; 2], bool), usize> = std::collections::HashMap::new();
+        for &idx in &group_indices {
+            let Some(p) = self.plan.pairs.second.get(&idx) else {
+                continue;
+            };
+            let ops: Vec<([&'a str; 2], [&'a str; 2], bool, bool, bool)> = p
+                .a
+                .chunks(2)
+                .zip(p.bx.iter().zip(&p.by))
+                .zip(p.a_from_ld.iter().zip(&p.b_from_ld))
+                .zip(&p.transposed)
+                .map(|(((a, (&bx, &by)), (&a_ld, &b_ld)), &trans)| {
+                    let ak = [a[0], a[1]];
+                    let bk = [bx, by];
+                    let is_trans = b_ld && trans;
+                    *a_rem.entry(ak).or_insert(0) += 1;
+                    *b_rem.entry((bk, is_trans)).or_insert(0) += 1;
+                    (ak, bk, a_ld, b_ld, is_trans)
+                })
+                .collect();
+            items.push(GroupItem {
+                x: p.x.clone(),
+                y: p.y.clone(),
+                cx: p.cx.clone(),
+                cy: p.cy.clone(),
+                ops,
+            });
+        }
+
+        let saved_remembered = self.remembered.clone();
+        let saved_dependents = self.dependents.clone();
+
+        let mut a_words_map: std::collections::HashMap<[&'a str; 2], (Vec<String>, bool)> =
+            std::collections::HashMap::with_capacity(a_rem.len());
+        let mut b_words_map: std::collections::HashMap<([&'a str; 2], bool), (Vec<String>, bool)> =
+            std::collections::HashMap::with_capacity(b_rem.len());
+        let mut guard_words: Vec<String> = Vec::with_capacity((a_rem.len() + b_rem.len()) * 4);
+        for item in &items {
+            for &(a, b, a_ld, b_ld, is_trans) in &item.ops {
+                if !a_words_map.contains_key(&a) {
+                    let form = if a_ld { Form::QRows } else { Form::RegQRows };
+                    let pre_cached =
+                        (a_ld && !self.plan.is_deferred(Form::QRows, &a)) || self.recall(form, &a).is_some();
+                    let words = if a_ld { self.load_q_rows(&a) } else { self.gather_q_rows(&a) };
+                    for w in &words {
+                        if !guard_words.contains(w) {
+                            guard_words.push(w.clone());
+                        }
+                    }
+                    a_words_map.insert(a, (words, pre_cached));
+                }
+                if !b_words_map.contains_key(&(b, is_trans)) {
+                    let form = if !b_ld {
+                        Form::RegQCols
+                    } else if is_trans {
+                        Form::QTransCols
+                    } else {
+                        Form::QCols
+                    };
+                    let pre_cached =
+                        (b_ld && !self.plan.is_deferred(form, &b)) || self.recall(form, &b).is_some();
+                    let words = if b_ld {
+                        self.load_q_cols(&b, is_trans)
+                    } else {
+                        self.gather_q_cols(&b)
+                    };
+                    for w in &words {
+                        if !guard_words.contains(w) {
+                            guard_words.push(w.clone());
+                        }
+                    }
+                    b_words_map.insert((b, is_trans), (words, pre_cached));
                 }
             }
-            loaded_blocks.push((a_words, b_words));
         }
+        // Reset `remembered` so registers converted in-place on the hot fast path never leak out.
+        self.remembered = saved_remembered.clone();
+        self.dependents = saved_dependents.clone();
 
         let id = self.bf16_guards;
         self.bf16_guards += 1;
         let guard_refs: Vec<&str> = guard_words.iter().map(String::as_str).collect();
         self.emit_bf16_tc_guard(&guard_refs, id);
 
-        // Fast path: convert 2 words of A and 2 words of B per half-k directly into 4 temp f16x2
-        // registers and run Volta m8n8k4.row.col in-place on the Q-layout accumulators.
-        let accumulators = x_regs.iter().chain(y_regs).copied().collect::<Vec<&str>>().join(", ");
-        let initial = cx_regs.iter().chain(cy_regs).copied().collect::<Vec<&str>>().join(", ");
-        let [tmp, af0, af1, bf0, bf1]: [String; 5] = self.fresh_n();
-        let mut first = true;
-        for (a_words, b_words) in &loaded_blocks {
-            for half in 0..2 {
-                self.emit_bf16_to_f16x2(&af0, &tmp, &a_words[2 * half]);
-                self.emit_bf16_to_f16x2(&af1, &tmp, &a_words[2 * half + 1]);
-                self.emit_bf16_to_f16x2(&bf0, &tmp, &b_words[2 * half]);
-                self.emit_bf16_to_f16x2(&bf1, &tmp, &b_words[2 * half + 1]);
-                let c_in = if first { &initial } else { &accumulators };
-                first = false;
-                emit!(
-                    self,
-                    "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {{{accumulators}}}, {{{af0}, {af1}}}, {{{bf0}, {bf1}}}, {{{c_in}}};",
-                );
-            }
-        }
-        emit!(self, "bra.uni $vf_bfdone{id};");
-
-        // Slow path: exact scalar BF16 FMA directly in Q layout using `shfl.bfly(..., 2)` for
-        // the partner row of A and `Lane::QSlowCol` for the four columns of Bx/By.
-        let _ = write!(self.out, "\n$vf_bfslow{id}:");
-        self.shuffles = 0;
-        let has2 = self.lane(Lane::Has(2));
-        let col_lanes = [
-            Lane::QSlowCol(0),
-            Lane::QSlowCol(1),
-            Lane::QSlowCol(16),
-            Lane::QSlowCol(17),
-        ];
-        let mut slow_first = true;
-        let all_dst: Vec<&str> = x_regs.iter().chain(y_regs).copied().collect();
-        let all_init: Vec<&str> = cx_regs.iter().chain(cy_regs).copied().collect();
-        for (a_words, b_words) in &loaded_blocks {
-            for w in 0..4 {
-                let a_partner = self.exchange(&a_words[w], 2);
-                let [a_lo_w, a_hi_w]: [String; 2] = self.fresh_n();
-                emit!(self, "selp.b32 {a_lo_w}, {a_partner}, {}, {has2};", a_words[w]);
-                emit!(self, "selp.b32 {a_hi_w}, {}, {a_partner}, {has2};", a_words[w]);
-                let b_w: [String; 4] = std::array::from_fn(|c| self.shuffle(&b_words[w], col_lanes[c]));
-                let (a_lo_hi, a_lo_lo) = self.bf16x2_to_f32(&a_lo_w);
-                let (a_hi_hi, a_hi_lo) = self.bf16x2_to_f32(&a_hi_w);
-                let a_parts = [[a_lo_lo, a_hi_lo], [a_lo_hi, a_hi_hi]];
-                let mut b_lo = Vec::with_capacity(4);
-                let mut b_hi = Vec::with_capacity(4);
-                for bw in &b_w {
-                    let (hi, lo) = self.bf16x2_to_f32(bw);
-                    b_lo.push(lo);
-                    b_hi.push(hi);
-                }
-                let b_parts = [b_lo, b_hi];
-                for part in 0..2 {
-                    // Slot mapping: 0=(lo,bx0), 1=(lo,bx1), 2=(hi,bx0), 3=(hi,bx1),
-                    //               4=(lo,by0), 5=(lo,by1), 6=(hi,by0), 7=(hi,by1).
-                    const MAP: [(usize, usize); 8] = [
-                        (0, 0),
-                        (0, 1),
-                        (1, 0),
-                        (1, 1),
-                        (0, 2),
-                        (0, 3),
-                        (1, 2),
-                        (1, 3),
-                    ];
-                    for (slot, &(a_idx, b_idx)) in MAP.iter().enumerate() {
-                        let c_in = if slow_first { all_init[slot] } else { all_dst[slot] };
-                        emit!(
-                            self,
-                            "fma.rn.f32 {}, {}, {}, {c_in};",
-                            all_dst[slot],
-                            a_parts[part][a_idx],
-                            b_parts[part][b_idx],
-                        );
+        // Hot fast path: convert each unique 4-word block to `f16x2` IN PLACE on first use (0 extra
+        // registers when freshly loaded/gathered) so every unique word is converted once and dies
+        // immediately after its last MMA consumer in this group (0 live words into `$vf_bfslow`).
+        let tmp = self.fresh();
+        let mut a_f16_map: std::collections::HashMap<[&'a str; 2], [String; 4]> =
+            std::collections::HashMap::with_capacity(a_rem.len());
+        let mut b_f16_map: std::collections::HashMap<([&'a str; 2], bool), [String; 4]> =
+            std::collections::HashMap::with_capacity(b_rem.len());
+        for item in &items {
+            let accumulators = item.x.iter().chain(&item.y).copied().collect::<Vec<&str>>().join(", ");
+            let initial = item
+                .cx
+                .iter()
+                .chain(&item.cy)
+                .copied()
+                .collect::<Vec<&str>>()
+                .join(", ");
+            let mut first = true;
+            for &(a, b, _, _, is_trans) in &item.ops {
+                let rem_a = a_rem.get_mut(&a).unwrap();
+                *rem_a -= 1;
+                let keep_a = *rem_a > 0;
+                let a_f16 = if let Some(c) = a_f16_map.get(&a).cloned() {
+                    if !keep_a {
+                        a_f16_map.remove(&a);
                     }
-                    slow_first = false;
+                    c
+                } else {
+                    let (aw, pre_cached) = &a_words_map[&a];
+                    let conv: [String; 4] = if *pre_cached {
+                        let out: [String; 4] = self.fresh_n();
+                        for i in 0..4 {
+                            self.emit_bf16_to_f16x2(&out[i], &tmp, &aw[i]);
+                        }
+                        out
+                    } else {
+                        for i in 0..4 {
+                            self.emit_bf16_to_f16x2(&aw[i], &tmp, &aw[i]);
+                        }
+                        [aw[0].clone(), aw[1].clone(), aw[2].clone(), aw[3].clone()]
+                    };
+                    if keep_a {
+                        a_f16_map.insert(a, conv.clone());
+                    }
+                    conv
+                };
+
+                let rem_b = b_rem.get_mut(&(b, is_trans)).unwrap();
+                *rem_b -= 1;
+                let keep_b = *rem_b > 0;
+                let b_f16 = if let Some(c) = b_f16_map.get(&(b, is_trans)).cloned() {
+                    if !keep_b {
+                        b_f16_map.remove(&(b, is_trans));
+                    }
+                    c
+                } else {
+                    let (bw, pre_cached) = &b_words_map[&(b, is_trans)];
+                    let conv: [String; 4] = if *pre_cached {
+                        let out: [String; 4] = self.fresh_n();
+                        for i in 0..4 {
+                            self.emit_bf16_to_f16x2(&out[i], &tmp, &bw[i]);
+                        }
+                        out
+                    } else {
+                        for i in 0..4 {
+                            self.emit_bf16_to_f16x2(&bw[i], &tmp, &bw[i]);
+                        }
+                        [bw[0].clone(), bw[1].clone(), bw[2].clone(), bw[3].clone()]
+                    };
+                    if keep_b {
+                        b_f16_map.insert((b, is_trans), conv.clone());
+                    }
+                    conv
+                };
+
+                let layout = if is_trans { "row.row" } else { "row.col" };
+                for half in 0..2 {
+                    let c_in = if first { &initial } else { &accumulators };
+                    first = false;
+                    emit!(
+                        self,
+                        "mma.sync.aligned.m8n8k4.{layout}.f32.f16.f16.f32 {{{accumulators}}}, {{{}, {}}}, {{{}, {}}}, {{{c_in}}};",
+                        a_f16[2 * half],
+                        a_f16[2 * half + 1],
+                        b_f16[2 * half],
+                        b_f16[2 * half + 1],
+                    );
                 }
             }
-            self.split();
         }
+
+        // Out-of-line slow path emitted in `cold_out` right before function closing `}`:
+        // reloads operands per item on demand and reuses a fixed scratch pool so ZERO fast-path
+        // word registers are live across `@%vf_n bra.uni $vf_bfslow{id}`.
+        let has_non_trans = items.iter().any(|it| it.ops.iter().any(|op| !op.4));
+        let has_trans = items.iter().any(|it| it.ops.iter().any(|op| op.4));
+        self.with_cold(|body| {
+            let _ = write!(body.out, "\n$vf_bfslow{id}:");
+            let has2 = body.lane(Lane::Has(2));
+            let col_lanes = if has_non_trans {
+                Some([
+                    Lane::QSlowCol(0),
+                    Lane::QSlowCol(1),
+                    Lane::QSlowCol(16),
+                    Lane::QSlowCol(17),
+                ])
+            } else {
+                None
+            };
+            let b4 = if has_trans { Some(body.lane(Lane::Bit(4))) } else { None };
+            let [
+                a_partner,
+                a_lo_w,
+                a_hi_w,
+                a_lo_hi,
+                a_lo_lo,
+                a_hi_hi,
+                a_hi_lo,
+                idx_lo,
+                idx_hi,
+                sh0,
+                sh1,
+                sh2,
+                sh3,
+                bx_pair,
+                by_pair,
+                b0_hi,
+                b0_lo,
+                b1_hi,
+                b1_lo,
+                b2_hi,
+                b2_lo,
+                b3_hi,
+                b3_lo,
+            ]: [String; 23] = body.fresh_n();
+            const MAP: [(usize, usize); 8] = [
+                (0, 0),
+                (0, 1),
+                (1, 0),
+                (1, 1),
+                (0, 2),
+                (0, 3),
+                (1, 2),
+                (1, 3),
+            ];
+            for item in &items {
+                body.remembered = saved_remembered.clone();
+                body.dependents = saved_dependents.clone();
+                let mut item_ops_words: Vec<(Vec<String>, Vec<String>, bool)> =
+                    Vec::with_capacity(item.ops.len());
+                for &(a, b, a_ld, b_ld, is_trans) in &item.ops {
+                    let aw = if a_ld { body.load_q_rows(&a) } else { body.gather_q_rows(&a) };
+                    let bw = if b_ld {
+                        body.load_q_cols(&b, is_trans)
+                    } else {
+                        body.gather_q_cols(&b)
+                    };
+                    item_ops_words.push((aw, bw, is_trans));
+                }
+                let all_dst: Vec<&str> = item.x.iter().chain(&item.y).copied().collect();
+                let all_init: Vec<&str> = item.cx.iter().chain(&item.cy).copied().collect();
+                let mut slow_first = true;
+                for (a_words, b_words, is_trans) in &item_ops_words {
+                    for w in 0..4 {
+                        emit!(body, "shfl.sync.bfly.b32 {a_partner}, {}, 2, 31, -1;", a_words[w]);
+                        body.shuffles += 1;
+                        emit!(body, "selp.b32 {a_lo_w}, {a_partner}, {}, {has2};", a_words[w]);
+                        emit!(body, "selp.b32 {a_hi_w}, {}, {a_partner}, {has2};", a_words[w]);
+                        emit!(body, "and.b32 {a_lo_hi}, {a_lo_w}, 0xffff0000;");
+                        emit!(body, "shl.b32 {a_lo_lo}, {a_lo_w}, 16;");
+                        emit!(body, "and.b32 {a_hi_hi}, {a_hi_w}, 0xffff0000;");
+                        emit!(body, "shl.b32 {a_hi_lo}, {a_hi_w}, 16;");
+                        let a_parts = [[&a_lo_lo, &a_hi_lo], [&a_lo_hi, &a_hi_hi]];
+                        if !*is_trans {
+                            let cl = col_lanes.as_ref().unwrap();
+                            for (dst_sh, &ln) in [&sh0, &sh1, &sh2, &sh3].into_iter().zip(cl.iter()) {
+                                let l_reg = body.lane(ln);
+                                emit!(body, "shfl.sync.idx.b32 {dst_sh}, {}, {l_reg}, 31, -1;", b_words[w]);
+                                body.shuffles += 1;
+                            }
+                            for (src_sh, (hi_r, lo_r)) in [&sh0, &sh1, &sh2, &sh3].into_iter().zip([
+                                (&b0_hi, &b0_lo),
+                                (&b1_hi, &b1_lo),
+                                (&b2_hi, &b2_lo),
+                                (&b3_hi, &b3_lo),
+                            ]) {
+                                emit!(body, "and.b32 {hi_r}, {src_sh}, 0xffff0000;");
+                                emit!(body, "shl.b32 {lo_r}, {src_sh}, 16;");
+                            }
+                            let b_parts = [[&b0_lo, &b1_lo, &b2_lo, &b3_lo], [&b0_hi, &b1_hi, &b2_hi, &b3_hi]];
+                            for part in 0..2 {
+                                for (slot, &(a_idx, b_idx)) in MAP.iter().enumerate() {
+                                    let c_in = if slow_first { all_init[slot] } else { all_dst[slot] };
+                                    emit!(
+                                        body,
+                                        "fma.rn.f32 {}, {}, {}, {c_in};",
+                                        all_dst[slot],
+                                        a_parts[part][a_idx],
+                                        b_parts[part][b_idx],
+                                    );
+                                }
+                                slow_first = false;
+                            }
+                        } else {
+                            let b4_reg = b4.as_ref().unwrap();
+                            let half = w / 2;
+                            for part in 0..2 {
+                                let kk = (2 * (w % 2) + part) as u32;
+                                if kk == 0 {
+                                    emit!(body, "mov.b32 {idx_lo}, {b4_reg};");
+                                } else {
+                                    emit!(body, "or.b32 {idx_lo}, {b4_reg}, {kk};");
+                                }
+                                emit!(body, "or.b32 {idx_hi}, {b4_reg}, {};", 16 + kk);
+                                emit!(body, "shfl.sync.idx.b32 {sh0}, {}, {idx_lo}, 31, -1;", b_words[2 * half]);
+                                emit!(
+                                    body,
+                                    "shfl.sync.idx.b32 {sh1}, {}, {idx_lo}, 31, -1;",
+                                    b_words[2 * half + 1]
+                                );
+                                emit!(body, "shfl.sync.idx.b32 {sh2}, {}, {idx_hi}, 31, -1;", b_words[2 * half]);
+                                emit!(
+                                    body,
+                                    "shfl.sync.idx.b32 {sh3}, {}, {idx_hi}, 31, -1;",
+                                    b_words[2 * half + 1]
+                                );
+                                body.shuffles += 4;
+                                emit!(body, "selp.b32 {bx_pair}, {sh1}, {sh0}, {has2};");
+                                emit!(body, "selp.b32 {by_pair}, {sh3}, {sh2}, {has2};");
+                                emit!(body, "and.b32 {b0_hi}, {bx_pair}, 0xffff0000;");
+                                emit!(body, "shl.b32 {b0_lo}, {bx_pair}, 16;");
+                                emit!(body, "and.b32 {b1_hi}, {by_pair}, 0xffff0000;");
+                                emit!(body, "shl.b32 {b1_lo}, {by_pair}, 16;");
+                                let b_step = [&b0_lo, &b0_hi, &b1_lo, &b1_hi];
+                                for (slot, &(a_idx, b_idx)) in MAP.iter().enumerate() {
+                                    let c_in = if slow_first { all_init[slot] } else { all_dst[slot] };
+                                    emit!(
+                                        body,
+                                        "fma.rn.f32 {}, {}, {}, {c_in};",
+                                        all_dst[slot],
+                                        a_parts[part][a_idx],
+                                        b_step[b_idx],
+                                    );
+                                }
+                                slow_first = false;
+                            }
+                        }
+                    }
+                    body.split();
+                }
+            }
+            body.remembered = saved_remembered.clone();
+            body.dependents = saved_dependents.clone();
+            emit!(body, "bra.uni $vf_bfdone{id};");
+        });
+
+        self.remembered = saved_remembered;
+        self.dependents = saved_dependents;
         let _ = write!(self.out, "\n$vf_bfdone{id}:");
         self.shuffles = 0;
+        for item in &items {
+            for &name in item.x.iter().chain(&item.y) {
+                self.written(name);
+            }
+        }
         self.nothing(followed);
     }
 
@@ -889,8 +1460,12 @@ impl<'a> Body<'a> {
         self.split();
     }
 
-    /// End every open chain, and give back every f16 accumulator kept in Volta layout.
+    /// End every open chain, give back every f16 accumulator kept in Volta layout, and flush any
+    /// pending `cp.async` stores or paired INT8 / FP16-half chains.
     pub(super) fn chain_end_all(&mut self) {
+        self.flush_pending_cp_stores();
+        self.q_half_end_all();
+        self.int8_chain_end_all();
         let keys: Vec<[String; 4]> = self.active_chains.keys().cloned().collect();
         for key in keys {
             self.chain_end_one(key);

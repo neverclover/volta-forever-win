@@ -35,6 +35,8 @@ pub const VARIANTS: &[Variant] = &[
         intercepts: &[
             "cublasCreate_v2",
             "cublasDestroy_v2",
+            "cublasGemmBatchedEx",
+            "cublasGemmBatchedEx_64",
             "cublasGemmEx",
             "cublasGemmEx_64",
             "cublasGemmStridedBatchedEx",
@@ -49,6 +51,7 @@ pub const VARIANTS: &[Variant] = &[
             "cublasLtCreate",
             "cublasLtDestroy",
             "cublasLtMatmul",
+            "cublasLtMatmulAlgoCheck",
             "cublasLtMatmulAlgoGetHeuristic",
         ],
     },
@@ -344,6 +347,7 @@ const ENUMS: &[(&str, &str, bool)] = &[
     ("cublasLtMatmulDescAttributes_t", "cublasLt.h", true),
     ("cublasLtMatrixLayoutAttribute_t", "cublasLt.h", true),
     ("cublasLtMatmulAlgoConfigAttributes_t", "cublasLt.h", true),
+    ("cublasLtMatmulPreferenceAttributes_t", "cublasLt.h", false),
 ];
 
 /// Structures passed by pointer or whose space the runtime provides: their sizes.
@@ -353,6 +357,7 @@ const STRUCTS: &[(&str, &str)] = &[
     ("cublasLtMatmulDescOpaque_t", "cublasLt.h"),
     ("cublasLtMatrixLayoutOpaque_t", "cublasLt.h"),
     ("cublasLtMatmulAlgo_t", "cublasLt.h"),
+    ("cublasLtMatmulPreferenceOpaque_t", "cublasLt.h"),
 ];
 
 /// Macros: their values, read by a probe of the headers.
@@ -802,7 +807,12 @@ mod tests {
     /// The entries above and the other functions the cuBLAS variant intercepts.
     fn variant_entries() -> Vec<Entry> {
         let mut e = entries();
-        for name in ["cublasSetStream_v2", "cublasSetWorkspace_v2"] {
+        for name in [
+            "cublasGemmBatchedEx",
+            "cublasGemmBatchedEx_64",
+            "cublasSetStream_v2",
+            "cublasSetWorkspace_v2",
+        ] {
             e.push(Entry {
                 name: name.into(),
                 version: Some("libcublas.so.13".into()),

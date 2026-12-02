@@ -66,6 +66,10 @@ pub(super) enum Form {
     QRowsByte(ByteElement),
     /// Decoded FP16x2 Q-layout cols for byte-matrix pairs (8 f16x2 registers: k 0..15).
     QColsByte(ByteElement),
+    /// Clamped/flushed FP16x2 Q-layout words for fast BF16 Tensor Core pairs (4 f16x2 registers).
+    QBf16Fast,
+    /// Clamped/flushed FP16x2 register for unpaired fast BF16 Tensor Core products (1 f16x2 register).
+    Bf16Fast,
     /// The two bf16 elements of a register as f32 (2 registers).
     Bf16,
     /// A scalar BF16 register holding the exact negative zero bit pattern.

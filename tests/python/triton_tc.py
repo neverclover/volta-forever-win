@@ -729,15 +729,15 @@ class Decisions(Base):
             r = self.compile(dot(t))
             self.assertTarget(r, 80)
             self.assertIn("Triton kernel k: compiled for sm_80", r[4])
-            self.assertRegex(r[2], r"^ptxas-75-vf-tc4-f16\+bf16\+i8-[^|]+\|3\.99-sources-vf-tc4-f16\+bf16\+i8-")
+            self.assertRegex(r[2], r"^ptxas-75-vf-tc5-f16\+bf16\+i8-[^|]+\|3\.99-sources-vf-tc5-f16\+bf16\+i8-")
         for t in ("f32", "f64"):
             r = self.compile(dot(t))
             self.assertTarget(r, 75)
             self.assertIn("a tl.dot of %s by %s" % (t, t), r[4])
-            self.assertRegex(r[2], r"^ptxas-75-vf-tc4-")  # the mark is on every kernel told 7.5
+            self.assertRegex(r[2], r"^ptxas-75-vf-tc5-")  # the mark is on every kernel told 7.5
         r = self.compile(dot("f16"), env=dict(VF_TRITON_TC="bf16,i8"))
         self.assertTarget(r, 75)
-        self.assertRegex(r[2], r"^ptxas-75-vf-tc4-bf16\+i8-")
+        self.assertRegex(r[2], r"^ptxas-75-vf-tc5-bf16\+i8-")
         r = self.compile(dot("bf16"), env=dict(VF_TRITON_TC="bf16,i8,f32x"))
         self.assertTarget(r, 80)
         self.assertIn("f32x is not one of", r[4])
@@ -752,7 +752,7 @@ class Decisions(Base):
         # Told 8.0: as Triton makes it, and no mark.
         r = self.compile(dot("f16"), arch=80)
         self.assertTarget(r, 80)
-        self.assertRegex(r[2], r"^ptxas-80\|3\.99-sources-vf-tc4-")
+        self.assertRegex(r[2], r"^ptxas-80\|3\.99-sources-vf-tc5-")
         # Instrumentation, an IR given for a stage, the settings that read or replace what a stage
         # makes: Triton's own stages.
         self.assertTarget(self.compile(dot("f16"), instrumentation_mode="consan"), 75)
@@ -2611,6 +2611,103 @@ class Module(Base):
             else:
                 os.environ["VOLTA_FOREVER_HOME"] = saved
 
+    def test_compile80_auto_warps_sched4reg_and_spill_stepdown(self):
+        import dataclasses
+        import importlib.util
+        m = self.module()
+        self.assertEqual(m.RULES, "5")
+        self.assertIn("VF_BF16_FAST_TC", m.MARKED_SETTINGS)
+        self.assertIn("VF_TRITON_AUTO_WARPS", m.MARKED_SETTINGS)
+        skinny_bf16 = ("tt.func public @k() {\n  %c = tt.dot %x, %y, %acc : tensor<16x32xbf16> * tensor<32x128xbf16> -> "
+                       "tensor<16x128xf32>\n  tt.return\n}\n")
+        rows = TTGIR_B.format(order="1, 0")
+        saved_fast = os.environ.get("VF_BF16_FAST_TC")
+        os.environ["VF_BF16_FAST_TC"] = "1"
+        try:
+            self.assertIsNone(m.slower(skinny_bf16, rows))
+        finally:
+            if saved_fast is None:
+                os.environ.pop("VF_BF16_FAST_TC", None)
+            else:
+                os.environ["VF_BF16_FAST_TC"] = saved_fast
+
+        spec = importlib.util.spec_from_file_location("vft_helper_compile80",
+                                                      str(self.home / "python/volta_forever_triton_helper.py"))
+        h = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(h)
+
+        @dataclasses.dataclass(frozen=True)
+        class Opts:
+            num_warps: int = 4
+            num_stages: int = 3
+            arch: str = "sm75"
+            maxnreg: int = None
+            sched4reg: bool = False
+
+        seen_opts = []
+
+        class FakeBackend:
+            def make_ttgir(self, mod, md, opt, cap):
+                seen_opts.append(opt)
+                return mod
+
+            def make_llir(self, ttgir, md, opt, cap):
+                md["shared"] = 8192 * opt.num_stages
+                return str(ttgir)
+
+            def make_ptx(self, llir, md, opt, cap):
+                return ".version 8.5\n.target sm_80\n.address_size 64\n.visible .entry k() {\nret;\n}\n"
+
+            def make_cubin(self, ptx, md, opt, cap):
+                return Module.cubin(80, ptx)
+
+        h._parse = lambda text, ctx, suffix: text
+        ttir_128 = ("tt.func public @k() {\n  %c = tt.dot %x, %y, %acc : tensor<128x32xf16> * tensor<32x128xf16> -> "
+                    "tensor<128x128xf32>\n  tt.return\n}\n")
+        spill_fn = [lambda: 0]
+        h._layer_takes_with_spills = lambda cubin: (None, False, spill_fn[0]())
+
+        saved_auto = os.environ.pop("VF_TRITON_AUTO_WARPS", None)
+        saved_maxs = os.environ.pop("VF_TRITON_MAX_STAGES", None)
+        try:
+            seen_opts.clear()
+            res, why, _ = h.compile80(FakeBackend(), ttir_128, None, {"num_warps": 4}, Opts())
+            self.assertIsNone(why)
+            self.assertEqual((res["metadata"]["num_warps"], res["stages"]), (8, 2))
+            self.assertEqual((seen_opts[-1].num_warps, seen_opts[-1].sched4reg, seen_opts[-1].num_stages), (8, True, 2))
+
+            # Spill step-down from stages=2 -> stages=1, and warp bump 4 -> 8 on 64x128 spill.
+            calls = []
+            h._layer_takes_with_spills = lambda cubin: (
+                None, False, 16 if (seen_opts[-1].num_warps < 8 or seen_opts[-1].num_stages > 1) else 0
+            )
+            ttir_64x128 = ("tt.func public @k() {\n  %c = tt.dot %x, %y, %acc : tensor<64x32xf16> * tensor<32x128xf16> -> "
+                           "tensor<64x128xf32>\n  tt.return\n}\n")
+            seen_opts.clear()
+            res2, why2, _ = h.compile80(FakeBackend(), ttir_64x128, None, {"num_warps": 4}, Opts())
+            calls.extend((o.num_warps, o.num_stages) for o in seen_opts)
+            self.assertIsNone(why2)
+            self.assertEqual((res2["metadata"]["num_warps"], res2["stages"]), (8, 1))
+            self.assertIn((4, 3), calls)
+            self.assertIn((8, 1), calls)
+
+            # VF_TRITON_AUTO_WARPS=0 disables warp doubling.
+            os.environ["VF_TRITON_AUTO_WARPS"] = "0"
+            h._layer_takes_with_spills = lambda cubin: (None, False, 0)
+            seen_opts.clear()
+            res3, why3, _ = h.compile80(FakeBackend(), ttir_128, None, {"num_warps": 4}, Opts())
+            self.assertIsNone(why3)
+            self.assertEqual((res3["metadata"]["num_warps"], res3["stages"], seen_opts[-1].sched4reg), (4, 2, True))
+        finally:
+            if saved_auto is None:
+                os.environ.pop("VF_TRITON_AUTO_WARPS", None)
+            else:
+                os.environ["VF_TRITON_AUTO_WARPS"] = saved_auto
+            if saved_maxs is None:
+                os.environ.pop("VF_TRITON_MAX_STAGES", None)
+            else:
+                os.environ["VF_TRITON_MAX_STAGES"] = saved_maxs
+
 
 
 
@@ -2739,7 +2836,7 @@ class RealTriton(unittest.TestCase):
         k = self.made("mm-f16", "1", None, None, *block)
         self.assertEqual(k["target"], "sm_80")
         self.assertLessEqual(k["shared"], 98304)
-        self.assertEqual(k["num_stages"], 3)
+        self.assertIn(k["num_stages"], (1, 2, 3))
         self.assertIn("stages of the 4 asked, for its shared memory", (self.root / "vf.log").read_text())
 
     def test_slower_products(self):

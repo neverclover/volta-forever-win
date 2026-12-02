@@ -353,6 +353,15 @@ typedef cublasStatus_t (*pfn_cublasGemmStridedBatchedEx_64)(cublasHandle_t, cubl
                                                             cudaDataType, int64_t, long long int, const void *, void *,
                                                             cudaDataType, int64_t, long long int, int64_t,
                                                             cublasComputeType_t, cublasGemmAlgo_t);
+typedef cublasStatus_t (*pfn_cublasGemmBatchedEx)(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int,
+                                                  const void *, const void *const[], cudaDataType, int,
+                                                  const void *const[], cudaDataType, int, const void *, void *const[],
+                                                  cudaDataType, int, int, cublasComputeType_t, cublasGemmAlgo_t);
+typedef cublasStatus_t (*pfn_cublasGemmBatchedEx_64)(cublasHandle_t, cublasOperation_t, cublasOperation_t, int64_t,
+                                                     int64_t, int64_t, const void *, const void *const[], cudaDataType,
+                                                     int64_t, const void *const[], cudaDataType, int64_t, const void *,
+                                                     void *const[], cudaDataType, int64_t, int64_t,
+                                                     cublasComputeType_t, cublasGemmAlgo_t);
 typedef cublasStatus_t (*pfn_cublasLtCreate)(cublasLtHandle_t *);
 typedef cublasStatus_t (*pfn_cublasLtDestroy)(cublasLtHandle_t);
 typedef cublasStatus_t (*pfn_cublasLtMatmul)(cublasLtHandle_t, cublasLtMatmulDesc_t, const void *, const void *,
@@ -364,6 +373,14 @@ typedef cublasStatus_t (*pfn_cublasLtMatmulAlgoGetHeuristic)(cublasLtHandle_t, c
                                                              cublasLtMatrixLayout_t, cublasLtMatrixLayout_t,
                                                              cublasLtMatmulPreference_t, int,
                                                              cublasLtMatmulHeuristicResult_t[], int *);
+typedef cublasStatus_t (*pfn_cublasLtMatmulAlgoCheck)(cublasLtHandle_t, cublasLtMatmulDesc_t, cublasLtMatrixLayout_t,
+                                                      cublasLtMatrixLayout_t, cublasLtMatrixLayout_t,
+                                                      cublasLtMatrixLayout_t, const cublasLtMatmulAlgo_t *,
+                                                      cublasLtMatmulHeuristicResult_t *);
+typedef cublasStatus_t (*pfn_cublasLtMatmulPreferenceInit_internal)(cublasLtMatmulPreference_t, size_t);
+typedef cublasStatus_t (*pfn_cublasLtMatmulPreferenceSetAttribute)(cublasLtMatmulPreference_t,
+                                                                   cublasLtMatmulPreferenceAttributes_t, const void *,
+                                                                   size_t);
 typedef cublasStatus_t (*pfn_cublasLtMatmulAlgoConfigGetAttribute)(const cublasLtMatmulAlgo_t *,
                                                                    cublasLtMatmulAlgoConfigAttributes_t, void *, size_t,
                                                                    size_t *);
@@ -434,10 +451,15 @@ static struct {
     FN(cublasGemmEx_64) GemmEx64;
     FN(cublasGemmStridedBatchedEx) GemmSB;
     FN(cublasGemmStridedBatchedEx_64) GemmSB64;
+    FN(cublasGemmBatchedEx) GemmBatchedEx;
+    FN(cublasGemmBatchedEx_64) GemmBatchedEx64;
     FN(cublasLtCreate) LtCreate;
     FN(cublasLtDestroy) LtDestroy;
     FN(cublasLtMatmul) LtMatmul;
     FN(cublasLtMatmulAlgoGetHeuristic) LtAlgoGetHeuristic;
+    FN(cublasLtMatmulAlgoCheck) LtAlgoCheck;
+    FN(cublasLtMatmulPreferenceInit_internal) LtPrefInit;
+    FN(cublasLtMatmulPreferenceSetAttribute) LtPrefSet;
     FN(cublasLtMatmulAlgoConfigGetAttribute) LtAlgoConfigGet;
     FN(cublasLtMatmulAlgoInit) LtAlgoInit;
     FN(cublasLtMatmulDescInit_internal) LtDescInit;
@@ -570,6 +592,11 @@ static int bind_libraries(void)
              BIND(l, cb.LtLayoutDestroy, "cublasLtMatrixLayoutDestroy") &&
              BIND(l, cb.LtLayoutGet, "cublasLtMatrixLayoutGetAttribute") &&
              BIND(l, cb.LtLayoutSet, "cublasLtMatrixLayoutSetAttribute");
+    (void)BIND(b, cb.GemmBatchedEx, "cublasGemmBatchedEx");
+    (void)BIND(b, cb.GemmBatchedEx64, "cublasGemmBatchedEx_64");
+    (void)BIND(l, cb.LtAlgoCheck, "cublasLtMatmulAlgoCheck");
+    (void)BIND(l, cb.LtPrefInit, "cublasLtMatmulPreferenceInit_internal");
+    (void)BIND(l, cb.LtPrefSet, "cublasLtMatmulPreferenceSetAttribute");
     if (!ok) say("a function is missing from the CUDA 12.9 cuBLAS libraries");
     return ok;
 }
@@ -641,9 +668,14 @@ static const char *cu_error(CUresult r)
 
 /* ---- statistics (host only) ------------------------------------------------------------- */
 
-enum { API_GEMMEX, API_GEMMEX64, API_SB, API_SB64, API_LT, API_N };
-static const char *const api_name[API_N] = {"cublasGemmEx", "cublasGemmEx_64", "cublasGemmStridedBatchedEx",
-                                            "cublasGemmStridedBatchedEx_64", "cublasLtMatmul"};
+enum { API_GEMMEX, API_GEMMEX64, API_SB, API_SB64, API_LT, API_BATCHED, API_BATCHED64, API_N };
+static const char *const api_name[API_N] = {"cublasGemmEx",
+                                            "cublasGemmEx_64",
+                                            "cublasGemmStridedBatchedEx",
+                                            "cublasGemmStridedBatchedEx_64",
+                                            "cublasLtMatmul",
+                                            "cublasGemmBatchedEx",
+                                            "cublasGemmBatchedEx_64"};
 enum {
     R_TYPES,   /* not bf16 operands with fp32 accumulation */
     R_ALGO,    /* an explicit algorithm */
@@ -964,8 +996,22 @@ static void init(void)
 {
     const char *lv = getenv("VF_LOG_LEVEL");
     cfg.level = lv && *lv >= '0' && *lv <= '9' ? *lv - '0' : 1;
-    cfg.tc_fast = switch_value("VF_CUBLAS_BF16_TC_FAST", 0);
-    cfg.tc_min_k = cfg.tc_fast ? 256 : VF_TC_MIN_K;
+    /* VF_SAFE=1 keeps the conservative paths: the tensor-core path, whose results differ from 12.9's,
+     * serves nothing whatever VF_CUBLAS_BF16_TC says; the skinny path and INT8-TC (K_slice=1024), which
+     * give 12.9's exact bits, stay. Only the exact value 1 turns safe mode on; any other value leaves it off. */
+    const char *safe = getenv("VF_SAFE");
+    cfg.safe = safe && (!strcmp(safe, "1") || (CONTROL("safe-lenient") && *safe && strcmp(safe, "0") != 0)) &&
+               !CONTROL("safe-ignored");
+    if (safe && strcmp(safe, "1") != 0 && strcmp(safe, "0") != 0 && !cfg.safe)
+        say("VF_SAFE=%s is not 1: safe mode stays off", safe);
+    cfg.verify = switch_value("VF_CUBLAS_BF16_VERIFY", 0);
+#ifdef VF_BF16_TEST
+    const int dflt_fast = 0;
+#else
+    const int dflt_fast = (!cfg.safe && !cfg.verify) ? 1 : 0;
+#endif
+    cfg.tc_fast = cfg.safe ? 0 : switch_value("VF_CUBLAS_BF16_TC_FAST", dflt_fast);
+    cfg.tc_min_k = cfg.tc_fast ? 64 : VF_TC_MIN_K;
     cfg.tc_slice = cfg.tc_fast ? 0 : VF_S; /* 0 = single un-sliced GEMM in fast mode; 256 strict default */
     cfg.chunk_bytes = cfg.tc_fast ? (512u << 20) : VF_CHUNK_BYTES;
     {
@@ -991,17 +1037,17 @@ static void init(void)
 #endif
     cfg.tc = switch_value("VF_CUBLAS_BF16_TC", cfg.tc_fast);
     cfg.skinny = switch_value("VF_CUBLAS_BF16_SKINNY", cfg.tc);
-    cfg.int8_tc = switch_value("VF_CUBLAS_INT8_TC", 0);
+    cfg.int8_tc = switch_value("VF_CUBLAS_INT8_TC", dflt_fast);
     const int i8_fast = switch_value("VF_CUBLAS_INT8_TC_FAST", 0);
     if (i8_fast) cfg.int8_tc = 1;
-    cfg.i8_min_n = i8_fast ? 512 : 1024;
+    cfg.i8_min_n = 1;
     cfg.i8_slice = i8_fast ? 0 : 1024;
     cfg.i8_chunk_bytes = i8_fast ? (512u << 20) : (256u << 20);
     {
         const char *mn = getenv("VF_CUBLAS_INT8_MIN_N");
         if (mn && *mn) {
             int v = atoi(mn);
-            if (v >= 8 && v <= 4096) cfg.i8_min_n = v;
+            if (v >= 1 && v <= 4096) cfg.i8_min_n = v;
         }
         const char *sl = getenv("VF_CUBLAS_INT8_SLICE");
         if (sl && *sl) {
@@ -1014,27 +1060,19 @@ static void init(void)
             if (mb >= 32 && mb <= 1024) cfg.i8_chunk_bytes = (size_t)mb << 20;
         }
     }
-    cfg.fp8_tc = switch_value("VF_CUBLAS_FP8", 1);
+    cfg.fp8_tc = switch_value("VF_CUBLAS_FP8", !cfg.safe ? 1 : 0);
     cfg.fp16_acc = switch_value("VF_CUBLAS_FP16_ACC", 0);
     {
         const char *f8 = getenv("VF_CUBLAS_FUSED_8BIT");
         cfg.fused_8bit = (f8 && *f8) ? atoi(f8) : 1; /* 0: off, 1: auto, 2: force */
     }
-    cfg.verify = switch_value("VF_CUBLAS_BF16_VERIFY", 0);
-    /* VF_SAFE=1 keeps the conservative paths: the tensor-core path, whose results differ from 12.9's,
-     * serves nothing whatever VF_CUBLAS_BF16_TC says; the skinny path and INT8-TC (K_slice=1024), which
-     * give 12.9's exact bits, stay. Only the exact value 1 turns safe mode on; any other value leaves it off. */
-    const char *safe = getenv("VF_SAFE");
-    cfg.safe = safe && (!strcmp(safe, "1") || (CONTROL("safe-lenient") && *safe && strcmp(safe, "0") != 0)) &&
-               !CONTROL("safe-ignored");
-    if (safe && strcmp(safe, "1") != 0 && strcmp(safe, "0") != 0 && !cfg.safe)
-        say("VF_SAFE=%s is not 1: safe mode stays off", safe);
     if (cfg.safe && cfg.tc) {
         say("VF_SAFE=1: the tensor-core path serves nothing, whatever VF_CUBLAS_BF16_TC says");
         cfg.tc = 0;
         cfg.tc_safe = !CONTROL("safe-domain"); /* control: counted as outside the paths' domains, as before */
     }
     if (cfg.safe) {
+        cfg.tc_fast = 0;
         cfg.fp8_tc = 0;
         cfg.fp16_acc = 0;
         cfg.fused_8bit = 0;
@@ -1092,14 +1130,17 @@ static const int sk_ncp[SK_N] = {8, 8, 16, 16, 32, 32}, sk_rb[SK_N] = {16, 32, 8
 static const char *const sk_name[SK_N] = {"8_16", "8_32", "16_8", "16_16", "32_4", "32_8"};
 
 #define VF_GEMM16_CACHE 64
-#define VF_GEMM16_WS (4u << 20) /* 4 MiB split-K workspace for internal fp16 cuBLASLt GEMM */
+#define VF_GEMM16_WS_STRICT (4u << 20) /* 4 MiB split-K workspace for strict bf16 test plans */
+#define VF_GEMM16_WS (16u << 20)       /* 16 MiB split-K / heuristic workspace for fast/int8/fp8 */
 
 typedef struct {
     int used;
-    int oa, ob, mc, nc, bcount, comp16;
+    int oa, ob, mc, nc, bcount, comp16, use_heur, has_algo;
+    size_t ws_bytes;
     long long Ls, lda16, ldb16, sa, sb, sc;
     cublasLtMatmulDescOpaque_t desc;
     cublasLtMatrixLayoutOpaque_t la, lb, lc;
+    cublasLtMatmulAlgo_t algo;
 } Gemm16Ent;
 
 /* Persistent per-stream device workspace (used on TCC GPUs without mempool support and on Windows
@@ -1128,8 +1169,13 @@ typedef struct Ctx {
     CUmodule mod;
     CUfunction scale, scale_fast, scale_fast_batched, epilogue, epilogue_vec, epilogue_batched, fb_wide, fb_narrow, fb_tn, skinny[2][SK_N];
     CUfunction gemv[4], i8_conv, i8_conv_batched, i8_epi, i8_epi_vec, i8_epi_batched;
-    CUfunction fp8_conv, fp8_epi, fused_i8, fused_e4m3, fused_e5m2;
-    int fused_ok;
+    CUfunction fp8_conv, fp8_epi;
+    CUfunction exp_prepass;
+    CUfunction fused_i8, fused_e4m3, fused_e5m2, fused_e4m3_e5m2, fused_e5m2_e4m3, fused_bf16_tn;
+    CUfunction fused_128_gen[3], fused_64[3], fused_fp8_blk;
+    CUfunction skinny_tc_32[3], skinny_tc_64[3];
+    CUfunction univ_gemv_tn[3][3], univ_gemv_nn[3][3], splitk_reduce;
+    int fused_ok, univ_ok;
     CUmemoryPool pool;
     StreamWs *sws;      /* persistent per-stream workspace list (added under g_setup_mu) */
     cublasLtHandle_t lt; /* the internal fp16 GEMM's, never the caller's */
@@ -1174,7 +1220,20 @@ static int load_function(Ctx *x, CUfunction *f, const char *name, int threads, i
     return 1;
 }
 
-/* The module and its functions, with the context current (the call's); kernels set to 1 or -1. */
+static int load_opt_function(Ctx *x, CUfunction *f, const char *name, int threads, int dynamic_smem, int max_smem)
+{
+    CUresult r = cu.ModuleGetFunction(f, x->mod, name);
+    if (r == CUDA_SUCCESS) r = cu.FuncLoad(*f);
+    if (r != CUDA_SUCCESS) return 0;
+    int max_threads = 0, static_smem = 0;
+    if (cu.FuncGetAttribute(&max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, *f) != CUDA_SUCCESS ||
+        cu.FuncGetAttribute(&static_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, *f) != CUDA_SUCCESS ||
+        max_threads < threads || static_smem + dynamic_smem > max_smem || CONTROL("bad-launch-config"))
+        return 0;
+    if (dynamic_smem > 0 && cu.FuncSetAttribute)
+        (void)cu.FuncSetAttribute(*f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dynamic_smem);
+    return 1;
+}
 static void setup_kernels(Ctx *x)
 {
     CUdevice d;
@@ -1242,13 +1301,38 @@ static void setup_kernels(Ctx *x)
         (cfg.verify && (!load_function(x, &x->copy, "vf_bf16_copy", 256, 0, max_smem) ||
                         !load_function(x, &x->compare, "vf_bf16_compare", 256, 0, max_smem))))
         goto fail;
-    x->fused_ok = load_function(x, &x->fused_i8, "vf_fused_i8_gemm_tn", 256, VF_FUSED_8BIT_SMEM, max_smem) &&
-                  load_function(x, &x->fused_e4m3, "vf_fused_e4m3_gemm_tn", 256, VF_FUSED_8BIT_SMEM, max_smem) &&
-                  load_function(x, &x->fused_e5m2, "vf_fused_e5m2_gemm_tn", 256, VF_FUSED_8BIT_SMEM, max_smem);
-    if (x->fused_ok && cu.FuncSetAttribute) {
-        (void)cu.FuncSetAttribute(x->fused_i8, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, VF_FUSED_8BIT_SMEM);
-        (void)cu.FuncSetAttribute(x->fused_e4m3, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, VF_FUSED_8BIT_SMEM);
-        (void)cu.FuncSetAttribute(x->fused_e5m2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, VF_FUSED_8BIT_SMEM);
+    x->fused_ok = load_opt_function(x, &x->fused_i8, "vf_fused_i8_gemm_tn", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_e4m3, "vf_fused_e4m3_gemm_tn", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_e5m2, "vf_fused_e5m2_gemm_tn", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_e4m3_e5m2, "vf_fused_e4m3_e5m2_gemm_tn", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_e5m2_e4m3, "vf_fused_e5m2_e4m3_gemm_tn", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_bf16_tn, "vf_fused_bf16_gemm_tn", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_128_gen[0], "vf_fused_i8_gemm_128_gen", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_128_gen[1], "vf_fused_fp8_gemm_128_gen", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_128_gen[2], "vf_fused_bf16_gemm_128_gen", 256, VF_FUSED_128_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_64[0], "vf_fused_i8_gemm_64", 128, VF_FUSED_64_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_64[1], "vf_fused_fp8_gemm_64", 128, VF_FUSED_64_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_64[2], "vf_fused_bf16_gemm_64", 128, VF_FUSED_64_SMEM, max_smem) &&
+                  load_opt_function(x, &x->fused_fp8_blk, "vf_fused_fp8_blk_gemm", 256, VF_FUSED_BLK_SMEM, max_smem) &&
+                  load_opt_function(x, &x->exp_prepass, "vf_bf16_exp_prepass", 256, 0, max_smem);
+    x->univ_ok = x->fused_ok &&
+                 load_opt_function(x, &x->splitk_reduce, "vf_univ_splitk_reduce", 256, 0, max_smem);
+    if (x->univ_ok) {
+        static const char *const mk_tag[3] = {"i8", "fp8", "bf16"};
+        static const int nb_val[3] = {1, 4, 8};
+        for (int mk = 0; mk < 3 && x->univ_ok; ++mk) {
+            char kname[64];
+            snprintf(kname, sizeof kname, "vf_skinny_tc_%s_32", mk_tag[mk]);
+            x->univ_ok = x->univ_ok && load_opt_function(x, &x->skinny_tc_32[mk], kname, 128, VF_SKINNY_TC_32_SMEM, max_smem);
+            snprintf(kname, sizeof kname, "vf_skinny_tc_%s_64", mk_tag[mk]);
+            x->univ_ok = x->univ_ok && load_opt_function(x, &x->skinny_tc_64[mk], kname, 128, VF_SKINNY_TC_64_SMEM, max_smem);
+            for (int nb = 0; nb < 3 && x->univ_ok; ++nb) {
+                snprintf(kname, sizeof kname, "vf_univ_gemv_%s_%d_tn", mk_tag[mk], nb_val[nb]);
+                x->univ_ok = x->univ_ok && load_opt_function(x, &x->univ_gemv_tn[mk][nb], kname, 256, 0, max_smem);
+                snprintf(kname, sizeof kname, "vf_univ_gemv_%s_%d_nn", mk_tag[mk], nb_val[nb]);
+                x->univ_ok = x->univ_ok && load_opt_function(x, &x->univ_gemv_nn[mk][nb], kname, 128, 0, max_smem);
+            }
+        }
     }
     for (int i = 0; i < SK_N; ++i)
         for (int fast = 0; fast < 2; ++fast) {
@@ -1638,17 +1722,12 @@ static int sequential_kernel_129(const Shape *s)
 static int choose_path(const Shape *s, int *reason)
 {
     int not_sequential = 0;
-    if (cfg.tc && cfg.tc_fast && !cfg.verify && s->ta == 1 && s->tb == 0 && s->aligned && (s->k % 8 == 0) &&
-        s->n >= 1 && s->n <= 4 && s->k >= 64) {
+    if (cfg.tc && cfg.tc_fast && !cfg.verify && s->k >= VF_MIN_K && (s->n <= 128 || s->m <= 128)) {
         return PATH_GEMV;
     }
     if (cfg.skinny && skinny_bounds(s)) {
         if ((cfg.tc_fast && !cfg.verify) || (cfg.measured_build && sequential_kernel_129(s))) return PATH_SKINNY;
         not_sequential = cfg.measured_build ? 1 : 2;
-    }
-    if (cfg.tc && cfg.tc_fast && !cfg.verify && s->ta == 1 && s->tb == 0 && s->aligned && (s->k % 8 == 0) &&
-        s->n >= 5 && s->n <= 16 && s->k >= 64) {
-        return PATH_GEMV;
     }
     /* The tensor-core path (n >= 2, checked before): a large product, or a wide one, in the TN layout, not tall
      * and narrow, with k from VF_TC_MIN_K to VF_TC_MAX_K. The layout and the tall shape are decided before the
@@ -1661,7 +1740,8 @@ static int choose_path(const Shape *s, int *reason)
      * GPU). */
     const long long m = s->m, n = s->n, k = s->k;
     if ((cfg.tc || cfg.tc_safe) && (m * k >= VF_TC_GATE_MK || n >= VF_TC_GATE_N || (cfg.tc_fast && n >= 16))) {
-        if (k > VF_TC_MAX_K && !CONTROL("tc-k")) {
+        const long long max_k = cfg.tc_fast ? 131072LL : (long long)VF_TC_MAX_K;
+        if (k > max_k && !CONTROL("tc-k")) {
             *reason = R_K;
             return PATH_NONE;
         }
@@ -2293,9 +2373,10 @@ static cublasStatus_t run_gemv(const Call *c, int *reason)
 typedef struct {
     int ns;           /* k-slices */
     long long Ls, kp; /* slice length, padded k (ns * Ls) */
-    int a_contig, b_contig, inplace_cp;
+    int a_contig, b_contig, smem_trans, inplace_cp;
     int MS, NS, mch, nch; /* chunks of MS rows of op(A) x NS columns of op(B), and their counts */
     long long r16A, r16B;
+    size_t ws_bytes;
     size_t off_cnt, off_eB, off_listB, off_B16, off_eA, off_listA, off_A16, off_Cp, off_ltws, total;
 } Plan;
 
@@ -2317,10 +2398,10 @@ static size_t plan_layout(Plan *p, long long MS, long long NS, long long LA, lon
     TAKE(off_cnt, 16);
     TAKE(off_eB, 4LL * LB);
     TAKE(off_listB, 4LL * LB);
-    TAKE(off_B16, 2LL * p->kp * (p->b_contig ? NS : p->r16B));
+    TAKE(off_B16, 2LL * p->kp * ((p->b_contig || p->smem_trans) ? NS : p->r16B));
     TAKE(off_eA, 4LL * LA);
     TAKE(off_listA, 4LL * LA);
-    TAKE(off_A16, 2LL * p->kp * (p->a_contig ? MS : p->r16A));
+    TAKE(off_A16, 2LL * p->kp * ((p->a_contig || p->smem_trans) ? MS : p->r16A));
     TAKE(off_Cp, 4LL * p->ns * MS * NS);
 #undef TAKE
     p->off_ltws = off;
@@ -2334,17 +2415,20 @@ static int make_plan(const Call *c, Plan *p)
     const long long k = c->k, m = c->m, n = c->n;
     const size_t cap = cfg.chunk_bytes ? cfg.chunk_bytes : VF_CHUNK_BYTES;
     const long long slice = cfg.tc_slice; /* 0 -> single un-sliced GEMM */
+    p->a_contig = c->opA == 1; /* op(A) = A^T: rows of op(A) are columns of A, contiguous along k */
+    p->b_contig = c->opB == 0; /* op(B) = B: columns contiguous along k */
+    const int want_trans = cfg.tc_fast && (!p->a_contig || !p->b_contig);
     if (slice <= 0 || k <= slice) {
         p->ns = 1;
-        p->kp = rup(k, 8);
+        p->kp = rup(k, want_trans ? 32 : 8);
         p->Ls = p->kp;
     } else {
         p->ns = (int)((k + slice - 1) / slice);
         p->Ls = slice;
         p->kp = p->ns * slice;
     }
-    p->a_contig = c->opA == 1; /* op(A) = A^T: rows of op(A) are columns of A, contiguous along k */
-    p->b_contig = c->opB == 0; /* op(B) = B: columns contiguous along k */
+    p->smem_trans = want_trans && (p->kp % 32 == 0);
+    p->ws_bytes = cfg.tc_fast ? VF_GEMM16_WS : VF_GEMM16_WS_STRICT;
     /* Column chunks of at most 65535 * 8 columns: the epilogue's grid has one row of blocks per 8. */
     const long long max_ns = 65535LL * VF_EPI_COLS;
     long long best = -1, bMS = 0, bNS = 0;
@@ -2385,28 +2469,31 @@ static int make_plan(const Call *c, Plan *p)
     if (plan_layout(p, bMS, bNS, bMS, bNS) > cap) return -1;
     plan_layout(p, bMS, bNS, m, n);
     p->off_ltws = p->total;
-    p->total += VF_GEMM16_WS; /* 256-byte aligned 4 MiB workspace for internal cuBLASLt split-K */
+    p->total += p->ws_bytes;
     p->mch = (int)((m + bMS - 1) / bMS);
     p->nch = (int)((n + bNS - 1) / bNS);
     return 0;
 }
 
-/* fp16 x fp16 -> fp32 partials of one chunk, one per k-slice (a strided batch over the slices), on
- * this runtime's cuBLASLt handle of the context: descriptors cached per context, 4 MiB split-K
+/* fp16 x fp16 -> fp32/fp16 partials of one chunk, one per k-slice (or batch), on this runtime's
+ * cuBLASLt handle of the context: descriptors & heuristic algo cached per context, 16 MiB split-K
  * workspace from the call's stream workspace, host scalars. */
 static cublasStatus_t gemm16_ex(const Call *c, const Plan *p, CUdeviceptr A16, CUdeviceptr B16, CUdeviceptr Cp,
                                 CUdeviceptr ltws, int mc, int nc, int bcount, long long sa_override,
-                                long long sb_override, long long sc_override, int comp16)
+                                long long sb_override, long long sc_override, int comp16, int use_heur)
 {
     static const float f_one = 1.0f, f_zero = 0.0f;
     static const uint16_t h_one = 0x3C00u, h_zero = 0x0000u;
-    const int oa = p->a_contig ? CUBLAS_OP_T : CUBLAS_OP_N;
-    const long long lda16 = p->a_contig ? p->kp : p->r16A;
-    const long long sa = bcount > 1 && sa_override >= 0 ? sa_override : (p->a_contig ? p->Ls : p->Ls * p->r16A);
-    const int ob = p->b_contig ? CUBLAS_OP_N : CUBLAS_OP_T;
-    const long long ldb16 = p->b_contig ? p->kp : p->r16B;
-    const long long sb = bcount > 1 && sb_override >= 0 ? sb_override : (p->b_contig ? p->Ls : p->Ls * p->r16B);
+    const int a_ctg = p->a_contig || p->smem_trans;
+    const int b_ctg = p->b_contig || p->smem_trans;
+    const int oa = a_ctg ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const long long lda16 = a_ctg ? p->kp : p->r16A;
+    const long long sa = bcount > 1 && sa_override >= 0 ? sa_override : (a_ctg ? p->Ls : p->Ls * p->r16A);
+    const int ob = b_ctg ? CUBLAS_OP_N : CUBLAS_OP_T;
+    const long long ldb16 = b_ctg ? p->kp : p->r16B;
+    const long long sb = bcount > 1 && sb_override >= 0 ? sb_override : (b_ctg ? p->Ls : p->Ls * p->r16B);
     const long long sc = bcount > 1 && sc_override >= 0 ? sc_override : (long long)mc * nc;
+    const size_t ws_bytes = ltws ? (p->ws_bytes ? p->ws_bytes : VF_GEMM16_WS) : 0;
 #ifdef VF_BF16_TEST
     cublasPointerMode_t caller_mode = CUBLAS_POINTER_MODE_DEVICE;
     if (!comp16 && c->api != API_LT &&
@@ -2421,17 +2508,22 @@ static cublasStatus_t gemm16_ex(const Call *c, const Plan *p, CUdeviceptr A16, C
     Ctx *x = c->x;
     cublasLtMatmulDescOpaque_t desc;
     cublasLtMatrixLayoutOpaque_t la, lb, lc;
+    cublasLtMatmulAlgo_t algo;
+    int has_algo = 0;
     int hit = 0;
     pthread_mutex_lock(&x->g16_mu);
     for (int i = 0; i < VF_GEMM16_CACHE; ++i) {
         const Gemm16Ent *e = &x->g16[i];
         if (e->used && e->oa == oa && e->ob == ob && e->mc == mc && e->nc == nc && e->bcount == bcount &&
-            e->comp16 == comp16 && e->Ls == p->Ls && e->lda16 == lda16 && e->ldb16 == ldb16 &&
+            e->comp16 == comp16 && e->use_heur == use_heur && e->ws_bytes == ws_bytes &&
+            e->Ls == p->Ls && e->lda16 == lda16 && e->ldb16 == ldb16 &&
             (bcount <= 1 || (e->sa == sa && e->sb == sb && e->sc == sc))) {
             desc = e->desc;
             la = e->la;
             lb = e->lb;
             lc = e->lc;
+            has_algo = e->has_algo;
+            if (has_algo) algo = e->algo;
             hit = 1;
             break;
         }
@@ -2464,26 +2556,58 @@ static cublasStatus_t gemm16_ex(const Call *c, const Plan *p, CUdeviceptr A16, C
             if (!st) st = cb.LtLayoutSet(&lc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &s_c, sizeof s_c);
         }
         if (st) return st;
+        memset(&algo, 0, sizeof algo);
+        if (use_heur && cb.LtPrefInit && cb.LtPrefSet && cb.LtAlgoGetHeuristic) {
+            cublasLtMatmulPreferenceOpaque_t pref;
+            memset(&pref, 0, sizeof pref);
+            if (cb.LtPrefInit(&pref, sizeof pref) == CUBLAS_STATUS_SUCCESS &&
+                cb.LtPrefSet(&pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof ws_bytes) ==
+                    CUBLAS_STATUS_SUCCESS) {
+                cublasLtMatmulHeuristicResult_t heur[4];
+                int ret_cnt = 0;
+                memset(heur, 0, sizeof heur);
+                if (cb.LtAlgoGetHeuristic(x->lt, &desc, &la, &lb, &lc, &lc, &pref, 4, heur, &ret_cnt) ==
+                        CUBLAS_STATUS_SUCCESS &&
+                    ret_cnt > 0) {
+                    for (int hi = 0; hi < ret_cnt && hi < 4; ++hi) {
+                        if (heur[hi].state == CUBLAS_STATUS_SUCCESS && heur[hi].workspaceSize <= ws_bytes) {
+                            algo = heur[hi].algo;
+                            has_algo = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         pthread_mutex_lock(&x->g16_mu);
         Gemm16Ent *slot = &x->g16[x->g16_next++ % VF_GEMM16_CACHE];
         slot->used = 1;
         slot->oa = oa; slot->ob = ob; slot->mc = mc; slot->nc = nc; slot->bcount = bcount; slot->comp16 = comp16;
+        slot->use_heur = use_heur; slot->has_algo = has_algo; slot->ws_bytes = ws_bytes;
         slot->Ls = p->Ls; slot->lda16 = lda16; slot->ldb16 = ldb16;
         slot->sa = sa; slot->sb = sb; slot->sc = sc;
         slot->desc = desc; slot->la = la; slot->lb = lb; slot->lc = lc;
+        slot->algo = algo;
         pthread_mutex_unlock(&x->g16_mu);
     }
     const void *p_one = comp16 ? (const void *)&h_one : (const void *)&f_one;
     const void *p_zero = comp16 ? (const void *)&h_zero : (const void *)&f_zero;
-    return cb.LtMatmul(x->lt, &desc, p_one, (const void *)(uintptr_t)A16, &la, (const void *)(uintptr_t)B16, &lb,
-                       p_zero, (const void *)(uintptr_t)Cp, &lc, (void *)(uintptr_t)Cp, &lc, NULL,
-                       ltws ? (void *)(uintptr_t)ltws : NULL, ltws ? VF_GEMM16_WS : 0, (cudaStream_t)c->stream);
+    cublasStatus_t st = cb.LtMatmul(x->lt, &desc, p_one, (const void *)(uintptr_t)A16, &la,
+                                    (const void *)(uintptr_t)B16, &lb, p_zero, (const void *)(uintptr_t)Cp, &lc,
+                                    (void *)(uintptr_t)Cp, &lc, has_algo ? &algo : NULL,
+                                    ltws ? (void *)(uintptr_t)ltws : NULL, ws_bytes, (cudaStream_t)c->stream);
+    if (st != CUBLAS_STATUS_SUCCESS && has_algo) {
+        st = cb.LtMatmul(x->lt, &desc, p_one, (const void *)(uintptr_t)A16, &la, (const void *)(uintptr_t)B16, &lb,
+                         p_zero, (const void *)(uintptr_t)Cp, &lc, (void *)(uintptr_t)Cp, &lc, NULL,
+                         ltws ? (void *)(uintptr_t)ltws : NULL, ws_bytes, (cudaStream_t)c->stream);
+    }
+    return st;
 }
 
 static cublasStatus_t gemm16(const Call *c, const Plan *p, CUdeviceptr A16, CUdeviceptr B16, CUdeviceptr Cp,
-                             CUdeviceptr ltws, int mc, int nc)
+                             CUdeviceptr ltws, int mc, int nc, int use_heur)
 {
-    return gemm16_ex(c, p, A16, B16, Cp, ltws, mc, nc, p->ns, -1, -1, -1, 0);
+    return gemm16_ex(c, p, A16, B16, Cp, ltws, mc, nc, p->ns, -1, -1, -1, 0, use_heur);
 }
 
 static StreamWs *sws_find(StreamWs *v, CUstream s, int per_thread, pthread_t self)
@@ -2673,10 +2797,410 @@ static int read_stats(unsigned long long out[3], int *made)
     return ok;
 }
 
+static CUresult alloc_ws_any(Ctx *x, CUstream stream, size_t total, int capturing, CUgraph graph,
+                             CUdeviceptr *base_out, StreamWs **held_sw_out, int *graph_owned_out)
+{
+    *base_out = 0;
+    *held_sw_out = NULL;
+    *graph_owned_out = 0;
+    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+    const int relaxed = !capturing && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
+    CUresult r = CUDA_ERROR_OUT_OF_MEMORY;
+    if (capturing) {
+        r = graph_ws_alloc(x, graph, total, base_out);
+        if (r == CUDA_SUCCESS && *base_out) *graph_owned_out = 1;
+    } else if (x->has_pool) {
+        r = cu.MemAllocFromPoolAsync(base_out, total, x->pool, stream);
+    } else {
+        StreamWs *sw = sws_get(x, stream);
+        if (sw) {
+            pthread_mutex_lock(&sw->mu);
+            r = sws_ensure(sw, total, stream, base_out);
+            if (r == CUDA_SUCCESS && *base_out)
+                *held_sw_out = sw;
+            else
+                pthread_mutex_unlock(&sw->mu);
+        }
+    }
+    if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode);
+    return r;
+}
+
+static CUresult launch_bf16_exp_prepass(Ctx *x, CUstream stream, VfFusedArgs *fa, CUdeviceptr eA_ptr, CUdeviceptr eB_ptr)
+{
+    VfBf16ExpArgs ea;
+    memset(&ea, 0, sizeof ea);
+    const int batch = fa->batch > 0 ? fa->batch : 1;
+    ea.seg[0].src = (const unsigned short *)fa->A;
+    ea.seg[0].src_ptrs = fa->A_ptrs;
+    ea.seg[0].vstride = fa->a_contig ? fa->lda : 1;
+    ea.seg[0].lstride = fa->a_contig ? 1 : fa->lda;
+    ea.seg[0].stride_src = fa->strideA;
+    ea.seg[0].e = (int *)(uintptr_t)eA_ptr;
+    ea.seg[0].stride_e = fa->m;
+    ea.seg[0].R = fa->m;
+    ea.seg[0].contig = fa->a_contig;
+    ea.seg[0].vec = fa->a_contig && !fa->A_ptrs && ((uintptr_t)fa->A % 16 == 0) && (fa->lda % 8 == 0) &&
+                    (batch == 1 || fa->strideA % 8 == 0);
+    ea.seg[0].nblocks = fa->a_contig ? (fa->m + 7) / 8 : (fa->m + 63) / 64;
+
+    ea.seg[1].src = (const unsigned short *)fa->B;
+    ea.seg[1].src_ptrs = fa->B_ptrs;
+    ea.seg[1].vstride = fa->b_contig ? fa->ldb : 1;
+    ea.seg[1].lstride = fa->b_contig ? 1 : fa->ldb;
+    ea.seg[1].stride_src = fa->strideB;
+    ea.seg[1].e = (int *)(uintptr_t)eB_ptr;
+    ea.seg[1].stride_e = fa->n;
+    ea.seg[1].R = fa->n;
+    ea.seg[1].contig = fa->b_contig;
+    ea.seg[1].vec = fa->b_contig && !fa->B_ptrs && ((uintptr_t)fa->B % 16 == 0) && (fa->ldb % 8 == 0) &&
+                    (batch == 1 || fa->strideB % 8 == 0);
+    ea.seg[1].nblocks = fa->b_contig ? (fa->n + 7) / 8 : (fa->n + 63) / 64;
+
+    ea.k = fa->k;
+    ea.batch = batch;
+    fa->eA = (const int *)(uintptr_t)eA_ptr;
+    fa->eB = (const int *)(uintptr_t)eB_ptr;
+    fa->stride_eA = fa->m;
+    fa->stride_eB = fa->n;
+    return launch3(x, x->exp_prepass, (unsigned)(ea.seg[0].nblocks + ea.seg[1].nblocks), (unsigned)batch, 1, 256, 0,
+                   stream, &ea);
+}
+
+/* Unified Universal Decode (Tier 1 GEMV n<=8, Tier 2 Skinny-TC 9<=n<=128, m<=128 swap),
+ * Blockwise FP8 (VEC128_32F & BLK128x128_32F), and Fused 64x64 / 128x128 Engine.
+ * allow_fused_tile: 0 = decode/blk only, 1 = auto heuristic, 2 = force/OOM rescue.
+ * Returns CUBLAS_STATUS_SUCCESS when served, CUBLAS_STATUS_EXECUTION_FAILED if failed after write, or FWD. */
+static cublasStatus_t try_univ_engine(Ctx *x, CUstream stream, const VfFusedArgs *in_fa, int allow_decode,
+                                      int allow_fused_tile, int i8_strict_slice)
+{
+    if (!ready(x, 0) || !x->fused_ok) return FWD;
+    VfFusedArgs fa = *in_fa;
+    if (fa.batch <= 0) fa.batch = 1;
+    if (fa.m < 1 || fa.n < 1 || fa.k < 1 || fa.batch > 65535) return FWD;
+
+    /* Skinny-M swap: D(m, n) = op(A)(m, k) @ op(B)(k, n) -> D^T(n, m) = op(B)^T(n, k) @ op(A)^T(k, m) with d_trans=1 */
+    if (allow_decode && x->univ_ok && fa.m <= 128 && fa.n > 128 && !fa.d_trans) {
+        const void *tmp_p = fa.A; fa.A = fa.B; fa.B = tmp_p;
+        const void *const *tmp_pp = fa.A_ptrs; fa.A_ptrs = fa.B_ptrs; fa.B_ptrs = tmp_pp;
+        const long long tmp_ld = fa.lda; fa.lda = fa.ldb; fa.ldb = tmp_ld;
+        const long long tmp_st = fa.strideA; fa.strideA = fa.strideB; fa.strideB = tmp_st;
+        const int tmp_ctg = fa.a_contig; fa.a_contig = fa.b_contig; fa.b_contig = tmp_ctg;
+        const int tmp_mn = fa.m; fa.m = fa.n; fa.n = tmp_mn;
+        const float *tmp_sc = fa.scale_a; fa.scale_a = fa.scale_b; fa.scale_b = tmp_sc;
+        const int tmp_sm = fa.a_scale_mode; fa.a_scale_mode = fa.b_scale_mode; fa.b_scale_mode = tmp_sm;
+        if (fa.mode == 3) fa.mode = 4;
+        else if (fa.mode == 4) fa.mode = 3;
+        fa.bias_col = !fa.bias_col;
+        fa.d_trans = 1;
+    }
+
+    const int mode_kind = fa.mode == 0 ? 0 : (fa.mode == 5 ? 2 : 1);
+    const int is_blk_fp8 = (mode_kind == 1) && (fa.a_scale_mode >= 3 || fa.b_scale_mode >= 3);
+
+    /* Tier 1: Universal Decode GEMV (n <= 8, TN & NN, INT8/FP8/BF16, Split-K 1..16, SMEM-cached B). */
+    if (allow_decode && x->univ_ok && fa.n <= 8 && fa.k >= 16) {
+        const int tn = fa.a_contig != 0;
+        const int nb = fa.n <= 1 ? 0 : (fa.n <= 4 ? 1 : 2);
+        const int m_blks = tn ? ((fa.m + 7) / 8) : ((fa.m + 511) / 512);
+        const int sk_unit = tn ? 512 : 256;
+        int sk = 1;
+        while (sk < 16 && fa.k >= (sk * 2) * sk_unit &&
+               (long long)m_blks * fa.batch * sk < (long long)x->sms * 4 &&
+               fa.batch * sk * 2 <= 65535) {
+            sk *= 2;
+        }
+        fa.split_k = sk;
+        CUdeviceptr base = 0;
+        StreamWs *held_sw = NULL;
+        int graph_owned = 0, capturing = 0;
+        if (sk > 1) {
+            unsigned long long cid = 0;
+            CUgraph graph = NULL;
+            capturing = capture_of(stream, &cid, &graph);
+            if (capturing < 0 || !ready(x, 1)) {
+                sk = 1;
+                fa.split_k = 1;
+            } else {
+                const size_t pbytes = (size_t)rup(4LL * fa.m * fa.n * fa.batch * sk, 256);
+                if (alloc_ws_any(x, stream, pbytes, capturing, graph, &base, &held_sw, &graph_owned) != CUDA_SUCCESS ||
+                    !base) {
+                    sk = 1;
+                    fa.split_k = 1;
+                } else {
+                    fa.partial_d = (void *)(uintptr_t)base;
+                }
+            }
+        }
+        int written = 0;
+        CUresult r = CUDA_SUCCESS;
+        if (fa.amax_d) {
+            r = cu.MemsetD32Async((CUdeviceptr)(uintptr_t)fa.amax_d, 0, 1, stream);
+            if (r != CUDA_SUCCESS) {
+                if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+                return FWD;
+            }
+            written = 1;
+        }
+        CUfunction fn = tn ? x->univ_gemv_tn[mode_kind][nb] : x->univ_gemv_nn[mode_kind][nb];
+        r = launch3(x, fn, (unsigned)m_blks, 1, (unsigned)(fa.batch * sk), tn ? 256u : 128u, 0, stream, &fa);
+        if (r == CUDA_SUCCESS && sk > 1) {
+            written = 1;
+            r = launch3(x, x->splitk_reduce, (unsigned)((fa.m + 255) / 256), (unsigned)((fa.n + 7) / 8),
+                        (unsigned)fa.batch, 256, 0, stream, &fa);
+        }
+        if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+        if (r == CUDA_SUCCESS) return CUBLAS_STATUS_SUCCESS;
+        return written ? CUBLAS_STATUS_EXECUTION_FAILED : FWD;
+    }
+
+    /* Blockwise FP8 (VEC128_32F / BLK128x128_32F): 128x64x32 all-layout + Split-K HMMA.884 GEMM. */
+    if (is_blk_fp8) {
+        const int gx = (fa.m + 127) / 128, gy = (fa.n + 63) / 64;
+        int sk = 1;
+        while (sk < 16 && fa.k >= (sk * 2) * 128 &&
+               (long long)gx * gy * fa.batch * sk < (long long)x->sms * 2 &&
+               fa.batch * sk * 2 <= 65535) {
+            sk *= 2;
+        }
+        fa.split_k = sk;
+        CUdeviceptr base = 0;
+        StreamWs *held_sw = NULL;
+        int graph_owned = 0, capturing = 0;
+        if (sk > 1) {
+            unsigned long long cid = 0;
+            CUgraph graph = NULL;
+            capturing = capture_of(stream, &cid, &graph);
+            if (capturing < 0 || !ready(x, 1)) {
+                sk = 1;
+                fa.split_k = 1;
+            } else {
+                const size_t pbytes = (size_t)rup(4LL * fa.m * fa.n * fa.batch * sk, 256);
+                if (alloc_ws_any(x, stream, pbytes, capturing, graph, &base, &held_sw, &graph_owned) != CUDA_SUCCESS ||
+                    !base) {
+                    sk = 1;
+                    fa.split_k = 1;
+                } else {
+                    fa.partial_d = (void *)(uintptr_t)base;
+                }
+            }
+        }
+        int written = 0;
+        CUresult r = CUDA_SUCCESS;
+        if (fa.amax_d) {
+            r = cu.MemsetD32Async((CUdeviceptr)(uintptr_t)fa.amax_d, 0, 1, stream);
+            if (r != CUDA_SUCCESS) {
+                if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+                return FWD;
+            }
+            written = 1;
+        }
+        r = launch3(x, x->fused_fp8_blk, (unsigned)gx, (unsigned)gy, (unsigned)(fa.batch * sk), 256,
+                    VF_FUSED_BLK_SMEM, stream, &fa);
+        if (r == CUDA_SUCCESS && sk > 1) {
+            written = 1;
+            r = launch3(x, x->splitk_reduce, (unsigned)((fa.m + 255) / 256), (unsigned)((fa.n + 7) / 8),
+                        (unsigned)fa.batch, 256, 0, stream, &fa);
+        }
+        if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+        if (r == CUDA_SUCCESS) return CUBLAS_STATUS_SUCCESS;
+        return written ? CUBLAS_STATUS_EXECUTION_FAILED : FWD;
+    }
+
+    /* Tier 2: Split-K Skinny HMMA.884 (9 <= n <= 128 for 8-bit, 9 <= n <= 32 for BF16; BM=128, BN=32/64, BK=32). */
+    if (allow_decode && x->univ_ok && fa.n >= 9 && fa.n <= (mode_kind == 2 && fa.A_ptrs == NULL ? 32 : 128) && fa.k >= 32) {
+        const int use_32 = (fa.n <= 32);
+        const int bn_tile = use_32 ? 32 : 64;
+        const int gx = (fa.m + 127) / 128, gy = (fa.n + bn_tile - 1) / bn_tile;
+        int min_sk = 1;
+        if (mode_kind == 0 && i8_strict_slice > 0 && fa.k > i8_strict_slice) {
+            while (min_sk <= 16) {
+                const int kblks = (fa.k + 127) / 128;
+                const int per_sk = ((kblks + min_sk - 1) / min_sk) * 128;
+                if (per_sk <= i8_strict_slice) break;
+                min_sk *= 2;
+            }
+            if (min_sk > 16 || fa.batch * min_sk > 65535) return FWD;
+        }
+        int sk = min_sk;
+        while (sk < 16 && fa.k >= (sk * 2) * 128 &&
+               (long long)gx * gy * fa.batch * sk < (long long)x->sms * (use_32 ? 3 : 2) &&
+               fa.batch * sk * 2 <= 65535) {
+            sk *= 2;
+        }
+        fa.split_k = sk;
+        const size_t off_eA = 0;
+        const size_t sz_eA = (mode_kind == 2) ? (size_t)rup(4LL * fa.m * fa.batch, 256) : 0;
+        const size_t off_eB = sz_eA;
+        const size_t sz_eB = (mode_kind == 2) ? (size_t)rup(4LL * fa.n * fa.batch, 256) : 0;
+        const size_t off_part = sz_eA + sz_eB;
+        const size_t sz_part = (sk > 1) ? (size_t)rup(4LL * fa.m * fa.n * fa.batch * sk, 256) : 0;
+        const size_t need_ws = off_part + sz_part;
+
+        CUdeviceptr base = 0;
+        StreamWs *held_sw = NULL;
+        int graph_owned = 0, capturing = 0;
+        if (need_ws > 0) {
+            unsigned long long cid = 0;
+            CUgraph graph = NULL;
+            capturing = capture_of(stream, &cid, &graph);
+            if (capturing < 0 || !ready(x, 1)) return FWD;
+            if (alloc_ws_any(x, stream, need_ws, capturing, graph, &base, &held_sw, &graph_owned) != CUDA_SUCCESS ||
+                !base) {
+                return FWD;
+            }
+            if (sk > 1) fa.partial_d = (void *)(uintptr_t)(base + off_part);
+        }
+        int written = 0;
+        CUresult r = CUDA_SUCCESS;
+        if (mode_kind == 2) {
+            r = launch_bf16_exp_prepass(x, stream, &fa, base + off_eA, base + off_eB);
+            if (r != CUDA_SUCCESS) {
+                if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+                return FWD;
+            }
+        }
+        if (fa.amax_d) {
+            r = cu.MemsetD32Async((CUdeviceptr)(uintptr_t)fa.amax_d, 0, 1, stream);
+            if (r != CUDA_SUCCESS) {
+                if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+                return FWD;
+            }
+            written = 1;
+        }
+        CUfunction fn = use_32 ? x->skinny_tc_32[mode_kind] : x->skinny_tc_64[mode_kind];
+        unsigned smem = use_32 ? VF_SKINNY_TC_32_SMEM : VF_SKINNY_TC_64_SMEM;
+        r = launch3(x, fn, (unsigned)gx, (unsigned)gy, (unsigned)(fa.batch * sk), 128, smem, stream, &fa);
+        if (r == CUDA_SUCCESS && sk > 1) {
+            written = 1;
+            r = launch3(x, x->splitk_reduce, (unsigned)((fa.m + 255) / 256), (unsigned)((fa.n + 7) / 8),
+                        (unsigned)fa.batch, 256, 0, stream, &fa);
+        }
+        if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+        if (r == CUDA_SUCCESS) return CUBLAS_STATUS_SUCCESS;
+        return written ? CUBLAS_STATUS_EXECUTION_FAILED : FWD;
+    }
+
+    /* Fused 64x64x32 (4 CTAs/SM) & 128x128x32 (2 CTAs/SM) Zero-Bank-Conflict GEMM/BMM Engine. */
+    if (allow_fused_tile > 0 && (cfg.fused_8bit > 0 || allow_fused_tile >= 2)) {
+        if (mode_kind == 0 && i8_strict_slice > 0 && fa.k > i8_strict_slice && allow_fused_tile < 2) return FWD;
+        const long long mn = (long long)fa.m * fa.n;
+        int want = (allow_fused_tile >= 2) || (cfg.fused_8bit >= 2);
+        if (!want && cfg.fused_8bit == 1) {
+            if (fa.A_ptrs != NULL && mn <= 2048LL * 2048LL && fa.k <= 4096) {
+                want = 1;
+            } else if (fa.batch > 1 && mode_kind == 2 && (fa.m < 256 || fa.n < 256 || fa.k < 256)) {
+                want = 1;
+            } else if (fa.batch > 1 && mode_kind != 2 && mn <= 2048LL * 2048LL && fa.k <= 4096) {
+                want = 1;
+            } else if (mode_kind != 2 && !cfg.fp16_acc &&
+                       ((fa.k <= 2048 && mn <= 4096LL * 4096LL) || (fa.m <= 256 || fa.n <= 256))) {
+                want = 1;
+            }
+        }
+        if (!want) return FWD;
+
+        CUdeviceptr base = 0;
+        StreamWs *held_sw = NULL;
+        int graph_owned = 0, capturing = 0;
+        if (mode_kind == 2) {
+            unsigned long long cid = 0;
+            CUgraph graph = NULL;
+            capturing = capture_of(stream, &cid, &graph);
+            if (capturing < 0 || !ready(x, 1)) return FWD;
+            const size_t sz_eA = (size_t)rup(4LL * fa.m * fa.batch, 256);
+            const size_t sz_eB = (size_t)rup(4LL * fa.n * fa.batch, 256);
+            if (alloc_ws_any(x, stream, sz_eA + sz_eB, capturing, graph, &base, &held_sw, &graph_owned) != CUDA_SUCCESS ||
+                !base) {
+                return FWD;
+            }
+            if (launch_bf16_exp_prepass(x, stream, &fa, base, base + sz_eA) != CUDA_SUCCESS) {
+                free_workspace(base, stream, capturing, held_sw, graph_owned);
+                return FWD;
+            }
+        }
+        int written = 0;
+        CUresult r = CUDA_SUCCESS;
+        if (fa.amax_d) {
+            r = cu.MemsetD32Async((CUdeviceptr)(uintptr_t)fa.amax_d, 0, 1, stream);
+            if (r != CUDA_SUCCESS) {
+                if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+                return FWD;
+            }
+            written = 1;
+        }
+        fa.split_k = 1;
+        const long long ctas_128 = ((long long)(fa.m + 127) / 128) * ((long long)(fa.n + 127) / 128) * fa.batch;
+        if (ctas_128 < (long long)x->sms * 2 || (fa.m <= 768 && fa.n <= 768)) {
+            r = launch3(x, x->fused_64[mode_kind], (unsigned)((fa.m + 63) / 64), (unsigned)((fa.n + 63) / 64),
+                        (unsigned)fa.batch, 128, VF_FUSED_64_SMEM, stream, &fa);
+        } else {
+            CUfunction fn = x->fused_128_gen[mode_kind];
+            if (fa.a_contig && fa.b_contig && !fa.d_trans) {
+                if (fa.mode == 0) fn = x->fused_i8;
+                else if (fa.mode == 1) fn = x->fused_e4m3;
+                else if (fa.mode == 2) fn = x->fused_e5m2;
+                else if (fa.mode == 3) fn = x->fused_e4m3_e5m2;
+                else if (fa.mode == 4) fn = x->fused_e5m2_e4m3;
+                else fn = x->fused_bf16_tn;
+            }
+            r = launch3(x, fn, (unsigned)((fa.m + 127) / 128), (unsigned)((fa.n + 127) / 128), (unsigned)fa.batch,
+                        256, VF_FUSED_128_SMEM, stream, &fa);
+        }
+        if (base) free_workspace(base, stream, capturing, held_sw, graph_owned);
+        if (r == CUDA_SUCCESS) return CUBLAS_STATUS_SUCCESS;
+        return written ? CUBLAS_STATUS_EXECUTION_FAILED : FWD;
+    }
+
+    return FWD;
+}
+
+static void fill_bf16_fused_args(const Call *c, int batch, long long strideA, long long strideB, long long strideC,
+                                 long long strideD, long long bias_stride, const void *const *A_ptrs,
+                                 const void *const *B_ptrs, const void *const *C_ptrs, void *const *D_ptrs,
+                                 int act, VfFusedArgs *fa)
+{
+    memset(fa, 0, sizeof *fa);
+    fa->A = c->A; fa->B = c->B;
+    fa->A_ptrs = A_ptrs; fa->B_ptrs = B_ptrs;
+    fa->lda = c->lda; fa->ldb = c->ldb;
+    fa->strideA = strideA; fa->strideB = strideB;
+    fa->C = c->o.C; fa->C_ptrs = C_ptrs;
+    fa->ldc = c->o.ldc; fa->strideC = strideC;
+    fa->D = c->o.D; fa->D_ptrs = D_ptrs;
+    fa->ldd = c->o.ldd; fa->strideD = strideD;
+    fa->bias = c->o.bias; fa->bias_stride = bias_stride;
+    fa->alpha_p = c->o.alpha_p; fa->beta_p = c->o.beta_p;
+    fa->alpha_f = c->o.alpha; fa->beta_f = c->o.beta;
+    fa->m = c->m; fa->n = c->n; fa->k = c->k;
+    fa->batch = batch;
+    fa->a_contig = c->opA == 1;
+    fa->b_contig = c->opB == 0;
+    fa->mode = 5; /* BF16 */
+    fa->out_dtype = c->o.dtype ? 2 : 0; /* 0=f32, 2=bf16 */
+    fa->c_dtype = c->o.dtype ? 2 : 0;
+    fa->btype = c->o.btype;
+    fa->bias_col = c->o.bias_col;
+    fa->beta_mode = c->o.beta_mode;
+    fa->act = act;
+}
+
 static cublasStatus_t run_tc(const Call *c, int *reason)
 {
+    if (cfg.tc_fast && !cfg.verify && cfg.fused_8bit >= 2) {
+        VfFusedArgs fa;
+        fill_bf16_fused_args(c, 1, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, 0, &fa);
+        const cublasStatus_t sf = try_univ_engine(c->x, c->stream, &fa, 1, 2, 0);
+        if (sf != FWD) return sf;
+    }
     Plan p;
     if (make_plan(c, &p)) {
+        if (cfg.tc_fast && !cfg.verify) {
+            VfFusedArgs fa;
+            fill_bf16_fused_args(c, 1, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, 0, &fa);
+            const cublasStatus_t sf = try_univ_engine(c->x, c->stream, &fa, 1, 2, 0);
+            if (sf != FWD) return sf;
+        }
         *reason = R_PLAN;
         return FWD;
     }
@@ -2764,8 +3288,8 @@ static cublasStatus_t run_tc(const Call *c, int *reason)
                 s0->vstride = p.a_contig ? c->lda : 1;
                 s0->lstride = p.a_contig ? 1 : c->lda;
                 s0->dst = (unsigned short *)(uintptr_t)A16;
-                s0->dvstride = p.a_contig ? p.kp : 1;
-                s0->dlstride = p.a_contig ? 1 : p.r16A;
+                s0->dvstride = (p.a_contig || p.smem_trans) ? p.kp : 1;
+                s0->dlstride = (p.a_contig || p.smem_trans) ? 1 : p.r16A;
                 s0->e = (int *)(uintptr_t)eA + i0;
                 s0->list = (int *)(uintptr_t)listA;
                 s0->count = jc == 0 ? (int *)(uintptr_t)cnt : NULL;
@@ -2781,8 +3305,8 @@ static cublasStatus_t run_tc(const Call *c, int *reason)
                 s1->vstride = p.b_contig ? c->ldb : 1;
                 s1->lstride = p.b_contig ? 1 : c->ldb;
                 s1->dst = (unsigned short *)(uintptr_t)B16;
-                s1->dvstride = p.b_contig ? p.kp : 1;
-                s1->dlstride = p.b_contig ? 1 : p.r16B;
+                s1->dvstride = (p.b_contig || p.smem_trans) ? p.kp : 1;
+                s1->dlstride = (p.b_contig || p.smem_trans) ? 1 : p.r16B;
                 s1->e = (int *)(uintptr_t)eB + j0;
                 s1->list = (int *)(uintptr_t)listB;
                 s1->count = (int *)(uintptr_t)(cnt + 4);
@@ -2802,7 +3326,8 @@ static cublasStatus_t run_tc(const Call *c, int *reason)
             /* 2. fp16 x fp16 -> fp32 partials, one per k-slice (bf16 scaling places max at 2^15, so fp32 acc is required) */
             const cublasStatus_t st = INJECT("gemm16")
                                           ? CUBLAS_STATUS_EXECUTION_FAILED
-                                          : gemm16_ex(c, &p, A16, B16, Cp, ltws, mc, nc, p.ns, -1, -1, -1, 0);
+                                          : gemm16_ex(c, &p, A16, B16, Cp, ltws, mc, nc, p.ns, -1, -1, -1, 0,
+                                                      cfg.tc_fast);
             if (st != CUBLAS_STATUS_SUCCESS) {
                 SAY(2, "the internal fp16 GEMM returned %d", (int)st);
                 r = CUDA_ERROR_LAUNCH_FAILED;
@@ -2812,7 +3337,7 @@ static cublasStatus_t run_tc(const Call *c, int *reason)
             VfOut o = c->o;
             o.C = o.C ? (const char *)o.C + es * ((size_t)i0 + (size_t)j0 * (size_t)o.ldc) : NULL;
             o.D = (char *)o.D + es * ((size_t)i0 + (size_t)j0 * (size_t)o.ldd);
-            if (o.btype >= 0) o.bias = (const char *)o.bias + (o.btype == 1 ? 2 : 4) * (size_t)i0;
+            if (o.btype >= 0) o.bias = (const char *)o.bias + (o.btype == 0 ? 4 : 2) * (size_t)(o.bias_col ? j0 : i0);
             VfEpiArgs ea;
             memset(&ea, 0, sizeof ea);
             ea.cp = (const float *)(uintptr_t)Cp;
@@ -2903,14 +3428,40 @@ fail:
     return CUBLAS_STATUS_EXECUTION_FAILED;
 }
 
-/* Batched BF16-TC fast path (batch > 1): chunks batches into groups fitting chunk_bytes,
- * running 3 launches per batch chunk (batched scale -> single batched cublasLtMatmul -> batched epilogue). */
-static cublasStatus_t run_tc_batched(const Call *c, int batch, long long strideA, long long strideB, long long strideC,
-                                     long long strideD, int *reason)
+/* Batched BF16-TC fast path (batch >= 1, strided or pointer-array): tries Universal Decode / Fused BMM
+ * first, then chunks batches into groups fitting chunk_bytes (SMEM-transposed TN + autotuned gemm16_ex + vec4 epi). */
+static cublasStatus_t run_tc_batched_ex(const Call *c, int batch, long long strideA, long long strideB,
+                                        long long strideC, long long strideD, long long bias_stride,
+                                        const void *const *A_ptrs, const void *const *B_ptrs,
+                                        const void *const *C_ptrs, void *const *D_ptrs, int act, int *reason)
 {
-    if (!cfg.tc || !cfg.tc_fast || cfg.verify || batch <= 1 || batch > 65535) return FWD;
-    if (c->k > VF_TC_MAX_K || c->k < 64) return FWD;
+    if (!cfg.tc || !cfg.tc_fast || cfg.verify || batch < 1 || batch > 65535) return FWD;
+    if (c->k > 131072 || c->k < 16) return FWD;
     Ctx *x = c->x;
+
+    VfFusedArgs fa;
+    fill_bf16_fused_args(c, batch, strideA, strideB, strideC, strideD, bias_stride, A_ptrs, B_ptrs, C_ptrs, D_ptrs, act,
+                         &fa);
+    {
+        const cublasStatus_t su = try_univ_engine(x, c->stream, &fa, 1, 1, 0);
+        if (su == CUBLAS_STATUS_SUCCESS) {
+            atomic_fetch_add(&st_tc[c->api], 1);
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        if (su != FWD) {
+            atomic_fetch_add(&st_failed[c->api], 1);
+            return su;
+        }
+    }
+    if (act != 0) {
+        const cublasStatus_t su = try_univ_engine(x, c->stream, &fa, 1, 2, 0);
+        if (su == CUBLAS_STATUS_SUCCESS) {
+            atomic_fetch_add(&st_tc[c->api], 1);
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        return su;
+    }
+
     unsigned long long capture = 0;
     CUgraph graph = NULL;
     const int capturing = capture_of(c->stream, &capture, &graph);
@@ -2918,25 +3469,37 @@ static cublasStatus_t run_tc_batched(const Call *c, int batch, long long strideA
     if (!ready(x, 1)) return FWD;
 
     const long long m = c->m, n = c->n, k = c->k;
-    const long long kp = rup(k, 8);
     const int a_contig = c->opA == 1, b_contig = c->opB == 0;
+    const int smem_trans = (!a_contig || !b_contig);
+    const long long kp = rup(k, smem_trans ? 32 : 8);
     const long long r16A = rup(m, 8), r16B = rup(n, 8);
-    const long long elemsA16 = kp * (a_contig ? m : r16A);
-    const long long elemsB16 = kp * (b_contig ? n : r16B);
+    const long long elemsA16 = kp * m;
+    const long long elemsB16 = kp * n;
     const int use_comp16 = 0; /* bf16 scaling places max at 2^15; fp32 acc avoids fp16 overflow */
     const long long cp_es = 4;
     const size_t per_b = (size_t)rup(4LL * m, 256) + (size_t)rup(4LL * n, 256) + (size_t)rup(2LL * elemsA16, 256) +
                          (size_t)rup(2LL * elemsB16, 256) + (size_t)rup(cp_es * m * n, 256);
     const size_t cap = cfg.chunk_bytes ? cfg.chunk_bytes : (256u << 20);
     if (per_b + VF_GEMM16_WS > cap) {
-        /* Fallback: loop single-batch run_tc for very large individual matrices. */
+        if (A_ptrs || B_ptrs || C_ptrs || D_ptrs) {
+            const cublasStatus_t su = try_univ_engine(x, c->stream, &fa, 1, 2, 0);
+            if (su == CUBLAS_STATUS_SUCCESS) {
+                atomic_fetch_add(&st_tc[c->api], 1);
+                return CUBLAS_STATUS_SUCCESS;
+            }
+            return su;
+        }
+        /* Fallback: loop single-batch run_tc for very large individual strided matrices. */
         const size_t es = c->o.dtype ? 2 : 4;
+        const size_t bes = c->o.btype == 0 ? 4 : 2;
         for (int b = 0; b < batch; ++b) {
             Call cb1 = *c;
             cb1.A = c->A + (long long)b * strideA;
             cb1.B = c->B + (long long)b * strideB;
             cb1.o.C = c->o.C ? (const char *)c->o.C + (long long)b * strideC * (long long)es : NULL;
             cb1.o.D = (char *)c->o.D + (long long)b * strideD * (long long)es;
+            if (c->o.btype >= 0 && c->o.bias && bias_stride)
+                cb1.o.bias = (const char *)c->o.bias + (long long)b * bias_stride * (long long)bes;
             cublasStatus_t st = run_tc(&cb1, reason);
             if (st != CUBLAS_STATUS_SUCCESS) return st;
         }
@@ -2960,34 +3523,24 @@ static cublasStatus_t run_tc_batched(const Call *c, int batch, long long strideA
     CUdeviceptr base = 0;
     StreamWs *held_sw = NULL;
     int graph_owned = 0;
-    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
-    const int relaxed = !capturing && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
-    CUresult r = CUDA_ERROR_OUT_OF_MEMORY;
-    if (capturing) {
-        r = graph_ws_alloc(x, graph, total, &base);
-        if (r == CUDA_SUCCESS && base) graph_owned = 1;
-    } else if (x->has_pool) {
-        r = cu.MemAllocFromPoolAsync(&base, total, x->pool, c->stream);
-    } else {
-        StreamWs *sw = sws_get(x, c->stream);
-        if (sw) {
-            pthread_mutex_lock(&sw->mu);
-            r = sws_ensure(sw, total, c->stream, &base);
-            if (r == CUDA_SUCCESS && base) held_sw = sw;
-            else pthread_mutex_unlock(&sw->mu);
-        }
-    }
-    if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode);
+    CUresult r = alloc_ws_any(x, c->stream, total, capturing, graph, &base, &held_sw, &graph_owned);
     if (r != CUDA_SUCCESS || !base) {
+        const cublasStatus_t su = try_univ_engine(x, c->stream, &fa, 1, 2, 0);
+        if (su == CUBLAS_STATUS_SUCCESS) {
+            atomic_fetch_add(&st_tc[c->api], 1);
+            return CUBLAS_STATUS_SUCCESS;
+        }
         *reason = R_ALLOC;
         return FWD;
     }
 
     Plan p;
     memset(&p, 0, sizeof p);
-    p.ns = 1; p.Ls = kp; p.kp = kp; p.a_contig = a_contig; p.b_contig = b_contig;
-    p.r16A = r16A; p.r16B = r16B;
+    p.ns = 1; p.Ls = kp; p.kp = kp;
+    p.a_contig = a_contig; p.b_contig = b_contig; p.smem_trans = smem_trans;
+    p.r16A = r16A; p.r16B = r16B; p.ws_bytes = VF_GEMM16_WS;
     const size_t es = c->o.dtype ? 2 : 4;
+    const size_t bes = c->o.btype == 0 ? 4 : 2;
     int written = 0;
 
     for (int b0 = 0; b0 < batch; b0 += bchunk) {
@@ -2995,29 +3548,31 @@ static cublasStatus_t run_tc_batched(const Call *c, int batch, long long strideA
         VfScaleBatchArgs sba;
         memset(&sba, 0, sizeof sba);
         VfSeg *s0 = &sba.base.seg[0], *s1 = &sba.base.seg[1];
-        s0->src = c->A + (long long)b0 * strideA;
+        s0->src = A_ptrs ? NULL : (c->A + (long long)b0 * strideA);
         s0->vstride = a_contig ? c->lda : 1;
         s0->lstride = a_contig ? 1 : c->lda;
         s0->dst = (unsigned short *)(uintptr_t)(base + off_A16);
-        s0->dvstride = a_contig ? kp : 1;
-        s0->dlstride = a_contig ? 1 : r16A;
+        s0->dvstride = kp;
+        s0->dlstride = 1;
         s0->e = (int *)(uintptr_t)(base + off_eA);
         s0->R = (int)m; s0->contig = a_contig;
-        s0->vec = a_contig && ((uintptr_t)s0->src % 16 == 0) && (c->lda % 8 == 0) && (strideA % 8 == 0);
+        s0->vec = a_contig && !A_ptrs && ((uintptr_t)s0->src % 16 == 0) && (c->lda % 8 == 0) && (strideA % 8 == 0);
         s0->nblocks = a_contig ? (int)((m + 7) / 8) : (int)((m + 63) / 64);
 
-        s1->src = c->B + (long long)b0 * strideB;
+        s1->src = B_ptrs ? NULL : (c->B + (long long)b0 * strideB);
         s1->vstride = b_contig ? c->ldb : 1;
         s1->lstride = b_contig ? 1 : c->ldb;
         s1->dst = (unsigned short *)(uintptr_t)(base + off_B16);
-        s1->dvstride = b_contig ? kp : 1;
-        s1->dlstride = b_contig ? 1 : r16B;
+        s1->dvstride = kp;
+        s1->dlstride = 1;
         s1->e = (int *)(uintptr_t)(base + off_eB);
         s1->R = (int)n; s1->contig = b_contig;
-        s1->vec = b_contig && ((uintptr_t)s1->src % 16 == 0) && (c->ldb % 8 == 0) && (strideB % 8 == 0);
+        s1->vec = b_contig && !B_ptrs && ((uintptr_t)s1->src % 16 == 0) && (c->ldb % 8 == 0) && (strideB % 8 == 0);
         s1->nblocks = b_contig ? (int)((n + 7) / 8) : (int)((n + 63) / 64);
 
         sba.base.k = (int)k; sba.base.kp = (int)kp;
+        sba.src_ptrs[0] = A_ptrs ? (A_ptrs + b0) : NULL;
+        sba.src_ptrs[1] = B_ptrs ? (B_ptrs + b0) : NULL;
         sba.stride_src[0] = strideA; sba.stride_src[1] = strideB;
         sba.stride_dst[0] = elemsA16; sba.stride_dst[1] = elemsB16;
         sba.stride_e[0] = m; sba.stride_e[1] = n;
@@ -3026,7 +3581,7 @@ static cublasStatus_t run_tc_batched(const Call *c, int batch, long long strideA
         if (r != CUDA_SUCCESS) goto fail_b;
 
         const cublasStatus_t st = gemm16_ex(c, &p, base + off_A16, base + off_B16, base + off_Cp, base + off_ltws,
-                                            (int)m, (int)n, nb, elemsA16, elemsB16, m * n, use_comp16);
+                                            (int)m, (int)n, nb, elemsA16, elemsB16, m * n, use_comp16, 1);
         if (st != CUBLAS_STATUS_SUCCESS) { r = CUDA_ERROR_LAUNCH_FAILED; goto fail_b; }
 
         VfEpiBatchArgs eb;
@@ -3037,14 +3592,22 @@ static cublasStatus_t run_tc_batched(const Call *c, int batch, long long strideA
         eb.base.eB = (const int *)(uintptr_t)(base + off_eB);
         eb.base.ns = 1; eb.base.mc = (int)m; eb.base.n = (int)n;
         eb.base.o = c->o;
-        eb.base.o.C = c->o.C ? (const char *)c->o.C + (long long)b0 * strideC * (long long)es : NULL;
-        eb.base.o.D = (char *)c->o.D + (long long)b0 * strideD * (long long)es;
+        eb.base.o.C = (!C_ptrs && c->o.C) ? (const char *)c->o.C + (long long)b0 * strideC * (long long)es : NULL;
+        eb.base.o.D = D_ptrs ? NULL : (char *)c->o.D + (long long)b0 * strideD * (long long)es;
+        if (c->o.btype >= 0 && c->o.bias && bias_stride)
+            eb.base.o.bias = (const char *)c->o.bias + (long long)b0 * bias_stride * (long long)bes;
+        eb.C_ptrs = C_ptrs ? (C_ptrs + b0) : NULL;
+        eb.D_ptrs = D_ptrs ? (D_ptrs + b0) : NULL;
         eb.stride_cp = m * n;
         eb.stride_eA = m; eb.stride_eB = n;
         eb.stride_C = strideC; eb.stride_D = strideD;
+        eb.bias_stride = bias_stride;
         eb.batch = nb; eb.fp16_cp = use_comp16;
-        r = launch3(x, x->epilogue_batched, (unsigned)((m + VF_EPI_ROWS - 1) / VF_EPI_ROWS),
-                    (unsigned)((n + VF_EPI_COLS - 1) / VF_EPI_COLS), (unsigned)nb, VF_EPI_ROWS, 0, c->stream, &eb);
+        eb.vec4 = !use_comp16 && !D_ptrs && (m % 4 == 0) && (c->o.ldd % 4 == 0) &&
+                  (nb == 1 || strideD % 4 == 0) && (((uintptr_t)eb.base.o.D & (c->o.dtype ? 7u : 15u)) == 0);
+        const unsigned gx = eb.vec4 ? (unsigned)((m + 511) / 512) : (unsigned)((m + VF_EPI_ROWS - 1) / VF_EPI_ROWS);
+        r = launch3(x, x->epilogue_batched, gx, (unsigned)((n + VF_EPI_COLS - 1) / VF_EPI_COLS), (unsigned)nb,
+                    VF_EPI_ROWS, 0, c->stream, &eb);
         if (r != CUDA_SUCCESS) goto fail_b;
         written = 1;
     }
@@ -3056,6 +3619,12 @@ fail_b:
     if (!written) { *reason = R_LAUNCH; return FWD; }
     atomic_fetch_add(&st_failed[c->api], 1);
     return CUBLAS_STATUS_EXECUTION_FAILED;
+}
+
+static cublasStatus_t run_tc_batched(const Call *c, int batch, long long strideA, long long strideB, long long strideC,
+                                     long long strideD, int *reason)
+{
+    return run_tc_batched_ex(c, batch, strideA, strideB, strideC, strideD, 0, NULL, NULL, NULL, NULL, 0, reason);
 }
 
 /* ---- checks shared by both APIs --------------------------------------------------------- */
@@ -3090,6 +3659,23 @@ static int context_check(const void *handle, CUstream stream, int api, Ctx **out
 
 static cublasStatus_t serve(Call *c, int path, int *reason)
 {
+    if (path == PATH_GEMV && cfg.tc_fast && !cfg.verify) {
+        VfFusedArgs fa;
+        fill_bf16_fused_args(c, 1, 0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, 0, &fa);
+        const cublasStatus_t su = try_univ_engine(c->x, c->stream, &fa, 1, 1, 0);
+        if (su == CUBLAS_STATUS_SUCCESS) {
+            atomic_fetch_add(&st_skinny[c->api], 1);
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        if (su != FWD) {
+            atomic_fetch_add(&st_failed[c->api], 1);
+            return su;
+        }
+        if (c->opA != 1 || c->opB != 0 || c->n > 16 || (c->k % 8 != 0) || !aligned16(c->A) || !aligned16(c->B) ||
+            (c->lda % 8 != 0) || (c->ldb % 8 != 0)) {
+            path = PATH_TC;
+        }
+    }
     const cublasStatus_t s = path == PATH_GEMV   ? run_gemv(c, reason)
                              : path == PATH_SKINNY ? run_skinny(c, reason)
                                                    : run_tc(c, reason);
@@ -3115,14 +3701,55 @@ typedef struct {
     void *D;
     long long ldd;
     const void *bias;
+    long long bias_stride;
     const void *alpha_p, *beta_p;
     float alpha_f, beta_f;
     int alpha_i, beta_i;
     int out_dtype;  /* 0: i32, 1: f32, 2: f16, 3: bf16 */
+    int c_dtype;    /* 0: i32, 1: f32, 2: f16, 3: bf16 */
     int scale_i32;  /* 1: CUDA_R_32I, 0: CUDA_R_32F */
     int beta_mode;  /* 0: host 0, 1: host nonzero, 2: device */
     int btype;      /* -1: none, 0: f32, 1: bf16, 2: f16 */
+    int bias_col;   /* 0: bias[i], 1: bias[j] */
+    int act;        /* 0: none, 1: relu, 2: gelu */
 } I8Call;
+
+static int is_f32_fast_compute(int32_t c)
+{
+    return c == CUBLAS_COMPUTE_32F || c == CUBLAS_COMPUTE_32F_PEDANTIC || c == CUBLAS_COMPUTE_32F_FAST_16F ||
+           c == CUBLAS_COMPUTE_32F_FAST_16BF || c == CUBLAS_COMPUTE_32F_FAST_TF32;
+}
+
+static void fill_i8_fused_args(const I8Call *ic, int batch, long long strideA, long long strideB, long long strideC,
+                               long long strideD, const void *const *A_ptrs, const void *const *B_ptrs,
+                               const void *const *C_ptrs, void *const *D_ptrs, VfFusedArgs *fa)
+{
+    memset(fa, 0, sizeof *fa);
+    fa->A = ic->A; fa->B = ic->B;
+    fa->A_ptrs = A_ptrs; fa->B_ptrs = B_ptrs;
+    fa->lda = ic->lda; fa->ldb = ic->ldb;
+    fa->strideA = strideA; fa->strideB = strideB;
+    fa->C = ic->C; fa->C_ptrs = C_ptrs;
+    fa->ldc = ic->ldc; fa->strideC = strideC;
+    fa->D = ic->D; fa->D_ptrs = D_ptrs;
+    fa->ldd = ic->ldd; fa->strideD = strideD;
+    fa->bias = ic->bias; fa->bias_stride = ic->bias_stride;
+    fa->alpha_p = ic->alpha_p; fa->beta_p = ic->beta_p;
+    fa->alpha_f = ic->alpha_f; fa->beta_f = ic->beta_f;
+    fa->alpha_i = ic->alpha_i; fa->beta_i = ic->beta_i;
+    fa->m = ic->m; fa->n = ic->n; fa->k = ic->k;
+    fa->batch = batch;
+    fa->a_contig = ic->a_contig;
+    fa->b_contig = ic->b_contig;
+    fa->mode = 0;
+    fa->out_dtype = ic->out_dtype;
+    fa->c_dtype = ic->c_dtype;
+    fa->scale_i32 = ic->scale_i32;
+    fa->btype = ic->btype;
+    fa->bias_col = ic->bias_col;
+    fa->beta_mode = ic->beta_mode;
+    fa->act = ic->act;
+}
 
 static size_t i8_plan_layout(Plan *p, long long MS, long long NS, long long full_m)
 {
@@ -3136,8 +3763,8 @@ static size_t i8_plan_layout(Plan *p, long long MS, long long NS, long long full
         p->field = off;                   \
         off += (size_t)rup((bytes), 256); \
     } while (0)
-    TAKE(off_B16, 2LL * p->kp * (p->b_contig ? NS : p->r16B));
-    TAKE(off_A16, 2LL * p->kp * (p->a_contig ? MS : p->r16A));
+    TAKE(off_B16, 2LL * p->kp * ((p->b_contig || p->smem_trans) ? NS : p->r16B));
+    TAKE(off_A16, 2LL * p->kp * ((p->a_contig || p->smem_trans) ? MS : p->r16A));
     if (p->inplace_cp && MS == full_m) {
         p->off_Cp = 0;
     } else {
@@ -3155,21 +3782,25 @@ static int make_i8_plan(const I8Call *c, Plan *p)
     const long long k = c->k, m = c->m, n = c->n;
     const size_t cap = cfg.i8_chunk_bytes ? cfg.i8_chunk_bytes : (256u << 20);
     const long long slice = cfg.i8_slice;
+    p->a_contig = c->a_contig;
+    p->b_contig = c->b_contig;
+    const int want_trans = (!p->a_contig || !p->b_contig);
     if (slice <= 0 || k <= slice) {
         p->ns = 1;
-        p->kp = rup(k, 8);
+        p->kp = rup(k, want_trans ? 32 : 8);
         p->Ls = p->kp;
     } else {
         p->ns = (int)((k + slice - 1) / slice);
         p->Ls = slice;
         p->kp = p->ns * slice;
     }
-    p->a_contig = c->a_contig;
-    p->b_contig = c->b_contig;
+    p->smem_trans = want_trans && (p->kp % 32 == 0);
+    p->ws_bytes = VF_GEMM16_WS;
     /* When ns == 1 and writing pure int32 output (beta == 0, no bias, ldd == m, 16B aligned, non-aliasing),
      * write gemm16's FP32 output directly into D and convert float4 -> int4 in-place: saves 100% of Cp workspace! */
-    p->inplace_cp = p->ns == 1 && c->out_dtype == 0 && c->beta_mode == 0 && c->btype < 0 && c->ldd == m &&
-                    ((uintptr_t)c->D % 16 == 0) && c->D != (const void *)c->A && c->D != (const void *)c->B;
+    p->inplace_cp = p->ns == 1 && c->out_dtype == 0 && c->beta_mode == 0 && c->btype < 0 && c->act == 0 &&
+                    c->ldd == m && ((uintptr_t)c->D % 16 == 0) && c->D != (const void *)c->A &&
+                    c->D != (const void *)c->B;
     const long long max_ns = 65535LL * VF_EPI_COLS;
     long long best = -1, bMS = 0, bNS = 0;
     for (long long nch = (n + max_ns - 1) / max_ns; nch <= (n + 7) / 8; ++nch) {
@@ -3218,48 +3849,39 @@ static int make_i8_plan(const I8Call *c, Plan *p)
     return 0;
 }
 
-static CUresult launch_fused_i8(const I8Call *ic)
-{
-    VfFused8BitArgs fa;
-    memset(&fa, 0, sizeof fa);
-    fa.A = (const unsigned char *)ic->A;
-    fa.B = (const unsigned char *)ic->B;
-    fa.lda = ic->lda; fa.ldb = ic->ldb;
-    fa.C = ic->C; fa.ldc = ic->ldc;
-    fa.D = ic->D; fa.ldd = ic->ldd;
-    fa.bias = ic->bias;
-    fa.alpha_p = ic->alpha_p; fa.beta_p = ic->beta_p;
-    fa.alpha_f = ic->alpha_f; fa.beta_f = ic->beta_f;
-    fa.alpha_i = ic->alpha_i; fa.beta_i = ic->beta_i;
-    fa.m = ic->m; fa.n = ic->n; fa.k = ic->k;
-    fa.mode = 0; fa.out_dtype = ic->out_dtype; fa.scale_i32 = ic->scale_i32;
-    fa.btype = ic->btype; fa.beta_mode = ic->beta_mode;
-    return launch(ic->x, ic->x->fused_i8, (unsigned)((ic->m + 127) / 128), (unsigned)((ic->n + 127) / 128), 256,
-                  VF_FUSED_8BIT_SMEM, ic->stream, &fa);
-}
-
 static cublasStatus_t run_int8_tc(const I8Call *ic, int *reason)
 {
     Ctx *x = ic->x;
-    /* Optional zero-workspace native sm_70 fused SMEM-convert HMMA.884 GEMM (TN layout).
-     * Exact for k <= 1024 (or in fast mode where i8_slice == 0). Enabled when fused_8bit == 2 (force),
-     * fused_8bit == 1 (auto) for well-saturated medium shapes (ctas >= 64 && k <= 1024),
-     * or automatically as a zero-workspace OOM rescue if workspace allocation fails. */
-    const int fused_exact_ok = (ic->k <= 1024) || (cfg.i8_slice == 0 && !cfg.safe);
-    const int fused_elig = fused_exact_ok && ic->a_contig && ic->b_contig && ready(x, 0) && x->fused_ok;
-    if (cfg.fused_8bit && fused_elig) {
-        const long long ctas = ((long long)(ic->m + 127) / 128) * ((long long)(ic->n + 127) / 128);
-        const int use_fused = (cfg.fused_8bit >= 2) || (cfg.fused_8bit == 1 && ctas >= 64 && ic->k <= 1024);
-        if (use_fused && launch_fused_i8(ic) == CUDA_SUCCESS) {
+    const int strict_slice = cfg.i8_slice > 0 ? cfg.i8_slice : 0;
+    VfFusedArgs fa;
+    fill_i8_fused_args(ic, 1, 0, 0, 0, 0, NULL, NULL, NULL, NULL, &fa);
+    {
+        const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 1, strict_slice);
+        if (su == CUBLAS_STATUS_SUCCESS) {
             atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
             return CUBLAS_STATUS_SUCCESS;
         }
+        if (su != FWD) {
+            atomic_fetch_add(&st_failed[ic->api], 1);
+            return su;
+        }
+    }
+    if (ic->act != 0) {
+        const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 2, strict_slice);
+        if (su == CUBLAS_STATUS_SUCCESS) {
+            atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        return su;
     }
     Plan p;
     if (make_i8_plan(ic, &p)) {
-        if (!cfg.safe && fused_elig && launch_fused_i8(ic) == CUDA_SUCCESS) {
-            atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
-            return CUBLAS_STATUS_SUCCESS;
+        if (!cfg.safe) {
+            const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 2, 0);
+            if (su == CUBLAS_STATUS_SUCCESS) {
+                atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+                return CUBLAS_STATUS_SUCCESS;
+            }
         }
         *reason = R_PLAN;
         return FWD;
@@ -3272,9 +3894,12 @@ static cublasStatus_t run_int8_tc(const I8Call *ic, int *reason)
         return FWD;
     }
     if (!ready(x, 1)) {
-        if (!cfg.safe && fused_elig && launch_fused_i8(ic) == CUDA_SUCCESS) {
-            atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
-            return CUBLAS_STATUS_SUCCESS;
+        if (!cfg.safe) {
+            const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 2, 0);
+            if (su == CUBLAS_STATUS_SUCCESS) {
+                atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+                return CUBLAS_STATUS_SUCCESS;
+            }
         }
         *reason = R_CONTEXT;
         return FWD;
@@ -3282,36 +3907,21 @@ static cublasStatus_t run_int8_tc(const I8Call *ic, int *reason)
     CUdeviceptr base = 0;
     StreamWs *held_sw = NULL;
     int graph_owned = 0;
-    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
-    const int relaxed = !capturing && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
-    CUresult r = CUDA_ERROR_OUT_OF_MEMORY;
-    if (capturing) {
-        r = graph_ws_alloc(x, graph, p.total, &base);
-        if (r == CUDA_SUCCESS && base) graph_owned = 1;
-    } else if (x->has_pool) {
-        r = cu.MemAllocFromPoolAsync(&base, p.total, x->pool, ic->stream);
-    } else {
-        StreamWs *sw = sws_get(x, ic->stream);
-        if (sw) {
-            pthread_mutex_lock(&sw->mu);
-            r = sws_ensure(sw, p.total, ic->stream, &base);
-            if (r == CUDA_SUCCESS && base)
-                held_sw = sw;
-            else
-                pthread_mutex_unlock(&sw->mu);
-        }
-    }
-    if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode);
+    CUresult r = alloc_ws_any(x, ic->stream, p.total, capturing, graph, &base, &held_sw, &graph_owned);
     if (r != CUDA_SUCCESS || !base) {
-        if (!cfg.safe && fused_elig && launch_fused_i8(ic) == CUDA_SUCCESS) {
-            atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
-            return CUBLAS_STATUS_SUCCESS;
+        if (!cfg.safe) {
+            const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 2, 0);
+            if (su == CUBLAS_STATUS_SUCCESS) {
+                atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+                return CUBLAS_STATUS_SUCCESS;
+            }
         }
         *reason = capturing ? R_CAPTURED : R_ALLOC;
         return FWD;
     }
     const CUdeviceptr B16 = base + p.off_B16, A16 = base + p.off_A16, Cp = base + p.off_Cp, ltws = base + p.off_ltws;
-    const size_t es = ic->out_dtype <= 1 ? 4 : 2;
+    const size_t es_d = ic->out_dtype <= 1 ? 4 : 2;
+    const size_t es_c = ic->c_dtype <= 1 ? 4 : 2;
     int written = 0;
     Call dummy;
     memset(&dummy, 0, sizeof dummy);
@@ -3337,8 +3947,8 @@ static cublasStatus_t run_int8_tc(const I8Call *ic, int *reason)
                     s0->vstride = p.a_contig ? ic->lda : 1;
                     s0->lstride = p.a_contig ? 1 : ic->lda;
                     s0->dst = (unsigned short *)(uintptr_t)A16;
-                    s0->dvstride = p.a_contig ? p.kp : 1;
-                    s0->dlstride = p.a_contig ? 1 : p.r16A;
+                    s0->dvstride = (p.a_contig || p.smem_trans) ? p.kp : 1;
+                    s0->dlstride = (p.a_contig || p.smem_trans) ? 1 : p.r16A;
                     s0->R = mc;
                     s0->contig = p.a_contig;
                     s0->vec = p.a_contig && ((uintptr_t)s0->src % 8 == 0) && (ic->lda % 8 == 0);
@@ -3350,8 +3960,8 @@ static cublasStatus_t run_int8_tc(const I8Call *ic, int *reason)
                     s1->vstride = p.b_contig ? ic->ldb : 1;
                     s1->lstride = p.b_contig ? 1 : ic->ldb;
                     s1->dst = (unsigned short *)(uintptr_t)B16;
-                    s1->dvstride = p.b_contig ? p.kp : 1;
-                    s1->dlstride = p.b_contig ? 1 : p.r16B;
+                    s1->dvstride = (p.b_contig || p.smem_trans) ? p.kp : 1;
+                    s1->dlstride = (p.b_contig || p.smem_trans) ? 1 : p.r16B;
                     s1->R = nc;
                     s1->contig = p.b_contig;
                     s1->vec = p.b_contig && ((uintptr_t)s1->src % 8 == 0) && (ic->ldb % 8 == 0);
@@ -3363,9 +3973,10 @@ static cublasStatus_t run_int8_tc(const I8Call *ic, int *reason)
                 if (r != CUDA_SUCCESS) goto fail;
             }
             const CUdeviceptr Cp_use =
-                p.inplace_cp ? (CUdeviceptr)(uintptr_t)((char *)ic->D + es * ((size_t)i0 + (size_t)j0 * (size_t)ic->ldd))
-                             : Cp;
-            const cublasStatus_t st = gemm16(&dummy, &p, A16, B16, Cp_use, ltws, mc, nc);
+                p.inplace_cp
+                    ? (CUdeviceptr)(uintptr_t)((char *)ic->D + es_d * ((size_t)i0 + (size_t)j0 * (size_t)ic->ldd))
+                    : Cp;
+            const cublasStatus_t st = gemm16(&dummy, &p, A16, B16, Cp_use, ltws, mc, nc, 1);
             if (st != CUBLAS_STATUS_SUCCESS) {
                 r = CUDA_ERROR_LAUNCH_FAILED;
                 goto fail;
@@ -3375,11 +3986,13 @@ static cublasStatus_t run_int8_tc(const I8Call *ic, int *reason)
             memset(&ea, 0, sizeof ea);
             ea.cp = (const float *)(uintptr_t)Cp_use;
             ea.cpstride = (long long)mc * nc;
-            ea.C = ic->C ? (const char *)ic->C + es * ((size_t)i0 + (size_t)j0 * (size_t)ic->ldc) : NULL;
+            ea.C = ic->C ? (const char *)ic->C + es_c * ((size_t)i0 + (size_t)j0 * (size_t)ic->ldc) : NULL;
             ea.ldc = ic->ldc;
-            ea.D = (char *)ic->D + es * ((size_t)i0 + (size_t)j0 * (size_t)ic->ldd);
+            ea.D = (char *)ic->D + es_d * ((size_t)i0 + (size_t)j0 * (size_t)ic->ldd);
             ea.ldd = ic->ldd;
-            ea.bias = ic->btype >= 0 ? (const char *)ic->bias + (ic->btype == 0 ? 4 : 2) * (size_t)i0 : NULL;
+            ea.bias = ic->btype >= 0
+                          ? (const char *)ic->bias + (ic->btype == 0 ? 4 : 2) * (size_t)(ic->bias_col ? j0 : i0)
+                          : NULL;
             ea.alpha_p = ic->alpha_p;
             ea.beta_p = ic->beta_p;
             ea.alpha_f = ic->alpha_f;
@@ -3390,17 +4003,22 @@ static cublasStatus_t run_int8_tc(const I8Call *ic, int *reason)
             ea.mc = mc;
             ea.n = nc;
             ea.out_dtype = ic->out_dtype;
+            ea.c_dtype = ic->c_dtype;
             ea.scale_i32 = ic->scale_i32;
             ea.beta_mode = ic->beta_mode;
             ea.btype = ic->btype;
-            const int use_vec = ea.scale_i32 && ea.out_dtype == 0 && ea.beta_mode == 0 && ea.btype < 0 &&
-                                ea.alpha_i == 1 && (mc % 4 == 0) && (ea.ldd % 4 == 0) &&
-                                ((uintptr_t)ea.D % 16 == 0);
-            r = use_vec
-                ? launch(x, x->i8_epi_vec, (unsigned)((mc + 511) / 512),
-                         (unsigned)((nc + VF_EPI_COLS - 1) / VF_EPI_COLS), VF_EPI_ROWS, 0, ic->stream, &ea)
-                : launch(x, x->i8_epi, (unsigned)((mc + VF_EPI_ROWS - 1) / VF_EPI_ROWS),
-                         (unsigned)((nc + VF_EPI_COLS - 1) / VF_EPI_COLS), VF_EPI_ROWS, 0, ic->stream, &ea);
+            ea.bias_col = ic->bias_col;
+            const int use_i32_vec = ea.scale_i32 && ea.out_dtype == 0 && ea.beta_mode == 0 && ea.btype < 0 &&
+                                    ea.alpha_i == 1 && (mc % 4 == 0) && (ea.ldd % 4 == 0) &&
+                                    ((uintptr_t)ea.D % 16 == 0);
+            ea.vec4 = !ea.scale_i32 && (mc % 4 == 0) && (ea.ldd % 4 == 0) &&
+                      (((uintptr_t)ea.D & (es_d == 4 ? 15u : 7u)) == 0);
+            r = use_i32_vec
+                    ? launch(x, x->i8_epi_vec, (unsigned)((mc + 511) / 512),
+                             (unsigned)((nc + VF_EPI_COLS - 1) / VF_EPI_COLS), VF_EPI_ROWS, 0, ic->stream, &ea)
+                    : launch(x, x->i8_epi,
+                             ea.vec4 ? (unsigned)((mc + 511) / 512) : (unsigned)((mc + VF_EPI_ROWS - 1) / VF_EPI_ROWS),
+                             (unsigned)((nc + VF_EPI_COLS - 1) / VF_EPI_COLS), VF_EPI_ROWS, 0, ic->stream, &ea);
             if (r != CUDA_SUCCESS) goto fail;
             written = 1;
         }
@@ -3418,46 +4036,98 @@ fail:
     return CUBLAS_STATUS_EXECUTION_FAILED;
 }
 
-static cublasStatus_t run_int8_tc_batched(const I8Call *ic, int batch, long long strideA, long long strideB,
-                                          long long strideC, long long strideD, int *reason)
+static cublasStatus_t run_int8_tc_batched_ex(const I8Call *ic, int batch, long long strideA, long long strideB,
+                                             long long strideC, long long strideD, const void *const *A_ptrs,
+                                             const void *const *B_ptrs, const void *const *C_ptrs,
+                                             void *const *D_ptrs, int *reason)
 {
-    if (!cfg.int8_tc || batch <= 1 || batch > 65535) return FWD;
+    if (!cfg.int8_tc || batch < 1 || batch > 65535) return FWD;
     Ctx *x = ic->x;
+    const int strict_slice = cfg.i8_slice > 0 ? cfg.i8_slice : 0;
+
+    VfFusedArgs fa;
+    fill_i8_fused_args(ic, batch, strideA, strideB, strideC, strideD, A_ptrs, B_ptrs, C_ptrs, D_ptrs, &fa);
+    {
+        const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 1, strict_slice);
+        if (su == CUBLAS_STATUS_SUCCESS) {
+            atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        if (su != FWD) {
+            atomic_fetch_add(&st_failed[ic->api], 1);
+            return su;
+        }
+    }
+    if (ic->act != 0) {
+        const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 2, strict_slice);
+        if (su == CUBLAS_STATUS_SUCCESS) {
+            atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        return su;
+    }
+
     unsigned long long capture = 0;
     CUgraph graph = NULL;
     const int capturing = capture_of(ic->stream, &capture, &graph);
     if (capturing < 0 || !ready(x, 1)) return FWD;
     const long long m = ic->m, n = ic->n, k = ic->k;
     const long long slice = cfg.i8_slice;
+    const size_t es_d = ic->out_dtype <= 1 ? 4 : 2;
+    const size_t es_c = ic->c_dtype <= 1 ? 4 : 2;
+    const size_t bes = ic->btype == 0 ? 4 : 2;
     if (slice > 0 && k > slice) {
+        if (A_ptrs || B_ptrs || C_ptrs || D_ptrs) {
+            if (!cfg.safe) {
+                const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 2, 0);
+                if (su == CUBLAS_STATUS_SUCCESS) {
+                    atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+                    return CUBLAS_STATUS_SUCCESS;
+                }
+            }
+            return FWD;
+        }
         /* Exact sliced mode for long k: loop per batch reusing StreamWs. */
-        const size_t es = ic->out_dtype <= 1 ? 4 : 2;
         for (int b = 0; b < batch; ++b) {
             I8Call b1 = *ic;
             b1.A = ic->A + (long long)b * strideA;
             b1.B = ic->B + (long long)b * strideB;
-            b1.C = ic->C ? (const char *)ic->C + (long long)b * strideC * (long long)es : NULL;
-            b1.D = (char *)ic->D + (long long)b * strideD * (long long)es;
+            b1.C = ic->C ? (const char *)ic->C + (long long)b * strideC * (long long)es_c : NULL;
+            b1.D = (char *)ic->D + (long long)b * strideD * (long long)es_d;
+            if (ic->btype >= 0 && ic->bias && ic->bias_stride)
+                b1.bias = (const char *)ic->bias + (long long)b * ic->bias_stride * (long long)bes;
             cublasStatus_t st = run_int8_tc(&b1, reason);
             if (st != CUBLAS_STATUS_SUCCESS) return st;
         }
         return CUBLAS_STATUS_SUCCESS;
     }
-    const long long kp = rup(k, 8);
+    const int smem_trans = (!ic->a_contig || !ic->b_contig);
+    const long long kp = rup(k, smem_trans ? 32 : 8);
     const long long r16A = rup(m, 8), r16B = rup(n, 8);
-    const long long elemsA16 = kp * (ic->a_contig ? m : r16A);
-    const long long elemsB16 = kp * (ic->b_contig ? n : r16B);
+    const long long elemsA16 = kp * m;
+    const long long elemsB16 = kp * n;
     const size_t per_b = (size_t)rup(2LL * elemsA16, 256) + (size_t)rup(2LL * elemsB16, 256) +
                          (size_t)rup(4LL * m * n, 256);
     const size_t cap = cfg.i8_chunk_bytes ? cfg.i8_chunk_bytes : (256u << 20);
     if (per_b + VF_GEMM16_WS > cap) {
-        const size_t es = ic->out_dtype <= 1 ? 4 : 2;
+        if (A_ptrs || B_ptrs || C_ptrs || D_ptrs) {
+            if (!cfg.safe) {
+                const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 2, 0);
+                if (su == CUBLAS_STATUS_SUCCESS) {
+                    atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+                    return CUBLAS_STATUS_SUCCESS;
+                }
+            }
+            return FWD;
+        }
         for (int b = 0; b < batch; ++b) {
             I8Call b1 = *ic;
             b1.A = ic->A + (long long)b * strideA;
             b1.B = ic->B + (long long)b * strideB;
-            b1.C = ic->C ? (const char *)ic->C + (long long)b * strideC * (long long)es : NULL;
-            b1.D = (char *)ic->D + (long long)b * strideD * (long long)es;
+            b1.C = ic->C ? (const char *)ic->C + (long long)b * strideC * (long long)es_c : NULL;
+            b1.D = (char *)ic->D + (long long)b * strideD * (long long)es_d;
+            if (ic->btype >= 0 && ic->bias && ic->bias_stride)
+                b1.bias = (const char *)ic->bias + (long long)b * ic->bias_stride * (long long)bes;
             cublasStatus_t st = run_int8_tc(&b1, reason);
             if (st != CUBLAS_STATUS_SUCCESS) return st;
         }
@@ -3476,34 +4146,27 @@ static cublasStatus_t run_int8_tc_batched(const I8Call *ic, int batch, long long
     CUdeviceptr base = 0;
     StreamWs *held_sw = NULL;
     int graph_owned = 0;
-    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
-    const int relaxed = !capturing && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
-    CUresult r = CUDA_ERROR_OUT_OF_MEMORY;
-    if (capturing) {
-        r = graph_ws_alloc(x, graph, total, &base);
-        if (r == CUDA_SUCCESS && base) graph_owned = 1;
-    } else if (x->has_pool) {
-        r = cu.MemAllocFromPoolAsync(&base, total, x->pool, ic->stream);
-    } else {
-        StreamWs *sw = sws_get(x, ic->stream);
-        if (sw) {
-            pthread_mutex_lock(&sw->mu);
-            r = sws_ensure(sw, total, ic->stream, &base);
-            if (r == CUDA_SUCCESS && base) held_sw = sw;
-            else pthread_mutex_unlock(&sw->mu);
+    CUresult r = alloc_ws_any(x, ic->stream, total, capturing, graph, &base, &held_sw, &graph_owned);
+    if (r != CUDA_SUCCESS || !base) {
+        if (!cfg.safe) {
+            const cublasStatus_t su = try_univ_engine(x, ic->stream, &fa, 1, 2, 0);
+            if (su == CUBLAS_STATUS_SUCCESS) {
+                atomic_fetch_add_explicit(&st_i8[ic->api], 1, memory_order_relaxed);
+                return CUBLAS_STATUS_SUCCESS;
+            }
         }
+        *reason = R_ALLOC;
+        return FWD;
     }
-    if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode);
-    if (r != CUDA_SUCCESS || !base) { *reason = R_ALLOC; return FWD; }
 
     Plan p;
     memset(&p, 0, sizeof p);
-    p.ns = 1; p.Ls = kp; p.kp = kp; p.a_contig = ic->a_contig; p.b_contig = ic->b_contig;
-    p.r16A = r16A; p.r16B = r16B;
+    p.ns = 1; p.Ls = kp; p.kp = kp;
+    p.a_contig = ic->a_contig; p.b_contig = ic->b_contig; p.smem_trans = smem_trans;
+    p.r16A = r16A; p.r16B = r16B; p.ws_bytes = VF_GEMM16_WS;
     Call dummy;
     memset(&dummy, 0, sizeof dummy);
     dummy.api = ic->api; dummy.x = x; dummy.stream = ic->stream;
-    const size_t es = ic->out_dtype <= 1 ? 4 : 2;
     int written = 0;
 
     for (int b0 = 0; b0 < batch; b0 += bchunk) {
@@ -3511,47 +4174,63 @@ static cublasStatus_t run_int8_tc_batched(const I8Call *ic, int batch, long long
         VfI8ConvBatchArgs ca;
         memset(&ca, 0, sizeof ca);
         VfI8Seg *s0 = &ca.base.seg[0], *s1 = &ca.base.seg[1];
-        s0->src = ic->A + (long long)b0 * strideA;
+        s0->src = A_ptrs ? NULL : (ic->A + (long long)b0 * strideA);
         s0->vstride = ic->a_contig ? ic->lda : 1; s0->lstride = ic->a_contig ? 1 : ic->lda;
         s0->dst = (unsigned short *)(uintptr_t)(base + off_A16);
-        s0->dvstride = ic->a_contig ? kp : 1; s0->dlstride = ic->a_contig ? 1 : r16A;
+        s0->dvstride = kp; s0->dlstride = 1;
         s0->R = (int)m; s0->contig = ic->a_contig;
-        s0->vec = ic->a_contig && ((uintptr_t)s0->src % 8 == 0) && (ic->lda % 8 == 0) && (strideA % 8 == 0);
+        s0->vec = ic->a_contig && !A_ptrs && ((uintptr_t)s0->src % 8 == 0) && (ic->lda % 8 == 0) && (strideA % 8 == 0);
         s0->nblocks = ic->a_contig ? (int)((m + 7) / 8) : (int)(((m + 63) / 64) * ((kp + 31) / 32));
-        s1->src = ic->B + (long long)b0 * strideB;
+        s1->src = B_ptrs ? NULL : (ic->B + (long long)b0 * strideB);
         s1->vstride = ic->b_contig ? ic->ldb : 1; s1->lstride = ic->b_contig ? 1 : ic->ldb;
         s1->dst = (unsigned short *)(uintptr_t)(base + off_B16);
-        s1->dvstride = ic->b_contig ? kp : 1; s1->dlstride = ic->b_contig ? 1 : r16B;
+        s1->dvstride = kp; s1->dlstride = 1;
         s1->R = (int)n; s1->contig = ic->b_contig;
-        s1->vec = ic->b_contig && ((uintptr_t)s1->src % 8 == 0) && (ic->ldb % 8 == 0) && (strideB % 8 == 0);
+        s1->vec = ic->b_contig && !B_ptrs && ((uintptr_t)s1->src % 8 == 0) && (ic->ldb % 8 == 0) && (strideB % 8 == 0);
         s1->nblocks = ic->b_contig ? (int)((n + 7) / 8) : (int)(((n + 63) / 64) * ((kp + 31) / 32));
         ca.base.k = (int)k; ca.base.kp = (int)kp;
+        ca.src_ptrs[0] = A_ptrs ? (A_ptrs + b0) : NULL;
+        ca.src_ptrs[1] = B_ptrs ? (B_ptrs + b0) : NULL;
         ca.stride_src[0] = strideA; ca.stride_src[1] = strideB;
         ca.stride_dst[0] = elemsA16; ca.stride_dst[1] = elemsB16;
         ca.batch = nb;
         r = launch3(x, x->i8_conv_batched, (unsigned)(s0->nblocks + s1->nblocks), (unsigned)nb, 1, 256, 0, ic->stream, &ca);
         if (r != CUDA_SUCCESS) goto fail_i8b;
         const cublasStatus_t st = gemm16_ex(&dummy, &p, base + off_A16, base + off_B16, base + off_Cp, base + off_ltws,
-                                            (int)m, (int)n, nb, elemsA16, elemsB16, m * n, 0);
+                                            (int)m, (int)n, nb, elemsA16, elemsB16, m * n, 0, 1);
         if (st != CUBLAS_STATUS_SUCCESS) { r = CUDA_ERROR_LAUNCH_FAILED; goto fail_i8b; }
         VfI8EpiBatchArgs eb;
         memset(&eb, 0, sizeof eb);
         eb.base.cp = (const float *)(uintptr_t)(base + off_Cp);
         eb.base.cpstride = m * n;
-        eb.base.C = ic->C ? (const char *)ic->C + (long long)b0 * strideC * (long long)es : NULL;
+        eb.base.C = (!C_ptrs && ic->C) ? (const char *)ic->C + (long long)b0 * strideC * (long long)es_c : NULL;
         eb.base.ldc = ic->ldc;
-        eb.base.D = (char *)ic->D + (long long)b0 * strideD * (long long)es;
+        eb.base.D = D_ptrs ? NULL : (char *)ic->D + (long long)b0 * strideD * (long long)es_d;
         eb.base.ldd = ic->ldd;
-        eb.base.bias = ic->bias;
+        eb.base.bias = (ic->btype >= 0 && ic->bias && ic->bias_stride)
+                           ? (const char *)ic->bias + (long long)b0 * ic->bias_stride * (long long)bes
+                           : ic->bias;
         eb.base.alpha_p = ic->alpha_p; eb.base.beta_p = ic->beta_p;
         eb.base.alpha_f = ic->alpha_f; eb.base.beta_f = ic->beta_f;
         eb.base.alpha_i = ic->alpha_i; eb.base.beta_i = ic->beta_i;
         eb.base.ns = 1; eb.base.mc = (int)m; eb.base.n = (int)n;
-        eb.base.out_dtype = ic->out_dtype; eb.base.scale_i32 = ic->scale_i32;
+        eb.base.out_dtype = ic->out_dtype; eb.base.c_dtype = ic->c_dtype;
+        eb.base.scale_i32 = ic->scale_i32;
         eb.base.beta_mode = ic->beta_mode; eb.base.btype = ic->btype;
-        eb.stride_cp = m * n; eb.stride_C = strideC; eb.stride_D = strideD; eb.batch = nb;
-        r = launch3(x, x->i8_epi_batched, (unsigned)((m + VF_EPI_ROWS - 1) / VF_EPI_ROWS),
-                    (unsigned)((n + VF_EPI_COLS - 1) / VF_EPI_COLS), (unsigned)nb, VF_EPI_ROWS, 0, ic->stream, &eb);
+        eb.base.bias_col = ic->bias_col;
+        eb.base.vec4 = !D_ptrs && (m % 4 == 0) && (ic->ldd % 4 == 0) && (nb == 1 || strideD % 4 == 0) &&
+                       (((uintptr_t)eb.base.D & (es_d == 4 ? 15u : 7u)) == 0) &&
+                       (!ic->scale_i32 ||
+                        (ic->out_dtype == 0 && ic->beta_mode == 0 && ic->btype < 0 && ic->alpha_i == 1));
+        eb.C_ptrs = C_ptrs ? (C_ptrs + b0) : NULL;
+        eb.D_ptrs = D_ptrs ? (D_ptrs + b0) : NULL;
+        eb.stride_cp = m * n; eb.stride_C = strideC; eb.stride_D = strideD;
+        eb.bias_stride = ic->bias_stride;
+        eb.batch = nb;
+        const unsigned gx = eb.base.vec4 ? (unsigned)((m + 511) / 512)
+                                         : (unsigned)((m + VF_EPI_ROWS - 1) / VF_EPI_ROWS);
+        r = launch3(x, x->i8_epi_batched, gx, (unsigned)((n + VF_EPI_COLS - 1) / VF_EPI_COLS), (unsigned)nb,
+                    VF_EPI_ROWS, 0, ic->stream, &eb);
         if (r != CUDA_SUCCESS) goto fail_i8b;
         written = 1;
     }
@@ -3563,6 +4242,12 @@ fail_i8b:
     if (!written) { *reason = R_LAUNCH; return FWD; }
     atomic_fetch_add(&st_failed[ic->api], 1);
     return CUBLAS_STATUS_EXECUTION_FAILED;
+}
+
+static cublasStatus_t run_int8_tc_batched(const I8Call *ic, int batch, long long strideA, long long strideB,
+                                          long long strideC, long long strideD, int *reason)
+{
+    return run_int8_tc_batched_ex(ic, batch, strideA, strideB, strideC, strideD, NULL, NULL, NULL, NULL, reason);
 }
 
 /* Host float -> IEEE 754 binary16 (round-to-nearest-even) for VF_CUBLAS_FP16_ACC=1 native FP16 upgrade. */
@@ -3595,7 +4280,7 @@ static cublasStatus_t try_int8_legacy(int api, cublasHandle_t handle, cublasOper
 {
     if (!cfg.int8_tc) return FWD;
     if (computeType != CUBLAS_COMPUTE_32I && computeType != CUBLAS_COMPUTE_32I_PEDANTIC &&
-        computeType != CUBLAS_COMPUTE_32F)
+        !is_f32_fast_compute((int32_t)computeType))
         return FWD;
     const int scale_i32 = (computeType == CUBLAS_COMPUTE_32I || computeType == CUBLAS_COMPUTE_32I_PEDANTIC);
     int out_dtype = -1;
@@ -3612,13 +4297,8 @@ static cublasStatus_t try_int8_legacy(int api, cublasHandle_t handle, cublasOper
     if (algo != CUBLAS_GEMM_DEFAULT && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP) return FWD;
     if (batch < 1 || batch > 65535) return FWD;
     if (m > INT_MAX || n > INT_MAX || k > INT_MAX || lda > INT_MAX || ldb > INT_MAX || ldc > INT_MAX) return FWD;
-    if (batch == 1) {
-        if (m < cfg.i8_min_n || n < cfg.i8_min_n || k < 64) return FWD;
-        if ((long long)m * n * k < (1LL << 22)) return FWD;
-    } else {
-        if (m < 64 || n < 64 || k < 64 || (long long)batch * m * n * k < (1LL << 22)) return FWD;
-        if (strideC < ldc * n) return FWD;
-    }
+    if (m < cfg.i8_min_n || n < cfg.i8_min_n || k < VF_MIN_K) return FWD;
+    if (batch > 1 && strideC < ldc * n) return FWD;
     const int ta = transa != CUBLAS_OP_N, tb = transb != CUBLAS_OP_N;
     if (!op_ok(transa) || !op_ok(transb) || !handle || !alpha || !beta || !A || !B || !C || lda < (ta ? k : m) ||
         ldb < (tb ? n : k) || ldc < m)
@@ -3637,7 +4317,7 @@ static cublasStatus_t try_int8_legacy(int api, cublasHandle_t handle, cublasOper
     ic.A = (const signed char *)A; ic.lda = lda;
     ic.B = (const signed char *)B; ic.ldb = ldb;
     ic.C = C; ic.ldc = ldc; ic.D = C; ic.ldd = ldc;
-    ic.out_dtype = out_dtype; ic.scale_i32 = scale_i32; ic.btype = -1;
+    ic.out_dtype = out_dtype; ic.c_dtype = out_dtype; ic.scale_i32 = scale_i32; ic.btype = -1;
     if (pm == CUBLAS_POINTER_MODE_HOST) {
         if (scale_i32) {
             ic.alpha_i = *(const int *)alpha;
@@ -3680,8 +4360,8 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
     }
     /* Optional global FP16 accumulation (VF_CUBLAS_FP16_ACC=1) upgrades FP16 GEMM to volta_h884gemm. */
     if (cfg.fp16_acc && !cfg.safe && Atype == CUDA_R_16F && Btype == CUDA_R_16F && Ctype == CUDA_R_16F &&
-        (computeType == CUBLAS_COMPUTE_32F || computeType == (cublasComputeType_t)CUDA_R_32F) && handle && alpha &&
-        beta) {
+        (is_f32_fast_compute((int32_t)computeType) || computeType == (cublasComputeType_t)CUDA_R_32F) && handle &&
+        alpha && beta) {
         cublasPointerMode_t pm = CUBLAS_POINTER_MODE_DEVICE;
         if (cb.GetPointerMode(handle, &pm) == CUBLAS_STATUS_SUCCESS && pm == CUBLAS_POINTER_MODE_HOST) {
             const uint16_t ha = host_f32_to_f16(*(const float *)alpha);
@@ -3702,7 +4382,7 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
         }
     }
     if (Atype != CUDA_R_16BF || Btype != CUDA_R_16BF || (Ctype != CUDA_R_16BF && Ctype != CUDA_R_32F) ||
-        computeType != CUBLAS_COMPUTE_32F)
+        !(computeType == CUBLAS_COMPUTE_32F || (cfg.tc_fast && is_f32_fast_compute((int32_t)computeType))))
         goto forward;
     atomic_fetch_add_explicit(&st_bf16[api], 1, memory_order_relaxed);
     reason = R_ALGO;
@@ -3730,7 +4410,7 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
         path = choose_path(&shape, &reason);
         if (path == PATH_NONE) goto forward;
     } else {
-        if (k < 64 || k > VF_TC_MAX_K || (long long)batch * m * n * k < (1LL << 21)) goto forward;
+        if (k < VF_MIN_K || k > 131072) goto forward;
         path = PATH_TC;
     }
     cudaStream_t stream = NULL;
@@ -3852,6 +4532,151 @@ EXPORT cublasStatus_t vf_bf16_cublasGemmStridedBatchedEx_64(
     if (s != FWD) return s;
     return cb.GemmSB64(handle, transa, transb, m, n, k, alpha, A, Atype, lda, strideA, B, Btype, ldb, strideB, beta,
                        C, Ctype, ldc, strideC, batchCount, computeType, algo);
+}
+
+static cublasStatus_t batched_ptr(int api, cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb,
+                                  int64_t m, int64_t n, int64_t k, const void *alpha, const void *const Aarray[],
+                                  cudaDataType Atype, int64_t lda, const void *const Barray[], cudaDataType Btype,
+                                  int64_t ldb, const void *beta, void *const Carray[], cudaDataType Ctype, int64_t ldc,
+                                  int64_t batch, cublasComputeType_t computeType, cublasGemmAlgo_t algo)
+{
+    atomic_fetch_add_explicit(&st_calls[api], 1, memory_order_relaxed);
+    int reason = R_TYPES;
+    if (algo != CUBLAS_GEMM_DEFAULT && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP) { reason = R_ALGO; goto forward; }
+    if (batch < 1 || batch > 65535) { reason = R_BATCH; goto forward; }
+    if (m > INT_MAX || n > INT_MAX || k > INT_MAX || lda > INT_MAX || ldb > INT_MAX || ldc > INT_MAX) {
+        reason = R_RANGE;
+        goto forward;
+    }
+    const int ta = transa != CUBLAS_OP_N, tb = transb != CUBLAS_OP_N;
+    if (!op_ok(transa) || !op_ok(transb) || !handle || !alpha || !beta || !Aarray || !Barray || !Carray ||
+        m < 1 || n < 1 || k < VF_MIN_K || lda < (ta ? k : m) || ldb < (tb ? n : k) || ldc < m) {
+        reason = R_ARGS;
+        goto forward;
+    }
+    if (Atype == CUDA_R_8I && Btype == CUDA_R_8I && cfg.int8_tc) {
+        if (m < cfg.i8_min_n || n < cfg.i8_min_n) { reason = R_SHAPE; goto forward; }
+        if (computeType != CUBLAS_COMPUTE_32I && computeType != CUBLAS_COMPUTE_32I_PEDANTIC &&
+            !is_f32_fast_compute((int32_t)computeType))
+            goto forward;
+        const int scale_i32 = (computeType == CUBLAS_COMPUTE_32I || computeType == CUBLAS_COMPUTE_32I_PEDANTIC);
+        int out_dtype = -1;
+        if (scale_i32) {
+            if (Ctype != CUDA_R_32I) goto forward;
+            out_dtype = 0;
+        } else {
+            if (Ctype == CUDA_R_32I) out_dtype = 0;
+            else if (Ctype == CUDA_R_32F) out_dtype = 1;
+            else if (Ctype == CUDA_R_16F) out_dtype = 2;
+            else if (Ctype == CUDA_R_16BF) out_dtype = 3;
+            else goto forward;
+        }
+        cudaStream_t stream = NULL;
+        if (cb.GetStream(handle, &stream) != CUBLAS_STATUS_SUCCESS) { reason = R_CONTEXT; goto forward; }
+        Ctx *x = NULL;
+        reason = context_check(handle, (CUstream)stream, api, &x);
+        if (reason) goto forward;
+        cublasPointerMode_t pm;
+        if (cb.GetPointerMode(handle, &pm) != CUBLAS_STATUS_SUCCESS) { reason = R_POINTER; goto forward; }
+        I8Call ic;
+        memset(&ic, 0, sizeof ic);
+        ic.api = api; ic.x = x; ic.stream = (CUstream)stream;
+        ic.a_contig = ta; ic.b_contig = !tb;
+        ic.m = (int)m; ic.n = (int)n; ic.k = (int)k;
+        ic.lda = lda; ic.ldb = ldb; ic.ldc = ldc; ic.ldd = ldc;
+        ic.out_dtype = out_dtype; ic.c_dtype = out_dtype; ic.scale_i32 = scale_i32; ic.btype = -1;
+        if (pm == CUBLAS_POINTER_MODE_HOST) {
+            if (scale_i32) {
+                ic.alpha_i = *(const int *)alpha; ic.beta_i = *(const int *)beta;
+                if (ic.alpha_i == 0) { reason = R_ALPHA0; goto forward; }
+                ic.beta_mode = ic.beta_i != 0;
+            } else {
+                ic.alpha_f = *(const float *)alpha; ic.beta_f = *(const float *)beta;
+                if (ic.alpha_f == 0.0f) { reason = R_ALPHA0; goto forward; }
+                ic.beta_mode = ic.beta_f != 0.0f;
+            }
+        } else if (pm == CUBLAS_POINTER_MODE_DEVICE) {
+            ic.alpha_p = alpha; ic.beta_p = beta; ic.beta_mode = 2;
+        } else {
+            reason = R_POINTER;
+            goto forward;
+        }
+        const cublasStatus_t s8 = run_int8_tc_batched_ex(
+            &ic, (int)batch, 0, 0, 0, 0, Aarray, Barray, (const void *const *)Carray, Carray, &reason);
+        if (s8 != FWD) return s8;
+        goto forward;
+    }
+    if (Atype == CUDA_R_16BF && Btype == CUDA_R_16BF && (Ctype == CUDA_R_16BF || Ctype == CUDA_R_32F) &&
+        cfg.tc && cfg.tc_fast && !cfg.verify && is_f32_fast_compute((int32_t)computeType)) {
+        atomic_fetch_add_explicit(&st_bf16[api], 1, memory_order_relaxed);
+        if (k > 131072) { reason = R_K; goto forward; }
+        cudaStream_t stream = NULL;
+        if (cb.GetStream(handle, &stream) != CUBLAS_STATUS_SUCCESS) { reason = R_CONTEXT; goto forward; }
+        Ctx *x = NULL;
+        reason = context_check(handle, (CUstream)stream, api, &x);
+        if (reason) goto forward;
+        cublasMath_t mm;
+        if (cb.GetMathMode(handle, &mm) != CUBLAS_STATUS_SUCCESS) { reason = R_MATH; goto forward; }
+        const int base_mode = (int)mm & ~(int)CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION;
+        if (base_mode != CUBLAS_DEFAULT_MATH && base_mode != CUBLAS_TENSOR_OP_MATH &&
+            base_mode != CUBLAS_TF32_TENSOR_OP_MATH && base_mode != CUBLAS_FP32_EMULATED_BF16X9_MATH) {
+            reason = R_MATH;
+            goto forward;
+        }
+        cublasPointerMode_t pm;
+        if (cb.GetPointerMode(handle, &pm) != CUBLAS_STATUS_SUCCESS) { reason = R_POINTER; goto forward; }
+        Call c;
+        memset(&c, 0, sizeof c);
+        c.api = api; c.x = x; c.handle = handle; c.stream = (CUstream)stream;
+        c.opA = ta; c.opB = tb; c.m = (int)m; c.n = (int)n; c.k = (int)k;
+        c.lda = lda; c.ldb = ldb; c.o.ldc = ldc; c.o.ldd = ldc;
+        c.o.dtype = Ctype == CUDA_R_16BF;
+        c.o.btype = -1;
+        if (pm == CUBLAS_POINTER_MODE_HOST) {
+            const float a = *(const float *)alpha, b = *(const float *)beta;
+            if (a == 0.0f) { reason = R_ALPHA0; goto forward; }
+            c.o.alpha = a; c.o.beta = b; c.o.beta_mode = b != 0.0f;
+        } else if (pm == CUBLAS_POINTER_MODE_DEVICE) {
+            c.o.alpha_p = alpha; c.o.beta_p = beta; c.o.beta_mode = 2;
+        } else {
+            reason = R_POINTER;
+            goto forward;
+        }
+        const cublasStatus_t sb = run_tc_batched_ex(&c, (int)batch, 0, 0, 0, 0, 0, Aarray, Barray,
+                                                    (const void *const *)Carray, Carray, 0, &reason);
+        if (sb != FWD) return sb;
+    }
+forward:
+    atomic_fetch_add_explicit(&st_fwd[api][reason], 1, memory_order_relaxed);
+    return FWD;
+}
+
+EXPORT cublasStatus_t vf_bf16_cublasGemmBatchedEx(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void *alpha,
+    const void *const Aarray[], cudaDataType Atype, int lda, const void *const Barray[], cudaDataType Btype, int ldb,
+    const void *beta, void *const Carray[], cudaDataType Ctype, int ldc, int batchCount,
+    cublasComputeType_t computeType, cublasGemmAlgo_t algo)
+{
+    const cublasStatus_t s = batched_ptr(API_BATCHED, handle, transa, transb, m, n, k, alpha, Aarray, Atype, lda,
+                                         Barray, Btype, ldb, beta, Carray, Ctype, ldc, batchCount, computeType, algo);
+    if (s != FWD) return s;
+    if (!cb.GemmBatchedEx) return CUBLAS_STATUS_NOT_SUPPORTED;
+    return cb.GemmBatchedEx(handle, transa, transb, m, n, k, alpha, Aarray, Atype, lda, Barray, Btype, ldb, beta,
+                            Carray, Ctype, ldc, batchCount, computeType, algo);
+}
+
+EXPORT cublasStatus_t vf_bf16_cublasGemmBatchedEx_64(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int64_t m, int64_t n, int64_t k,
+    const void *alpha, const void *const Aarray[], cudaDataType Atype, int64_t lda, const void *const Barray[],
+    cudaDataType Btype, int64_t ldb, const void *beta, void *const Carray[], cudaDataType Ctype, int64_t ldc,
+    int64_t batchCount, cublasComputeType_t computeType, cublasGemmAlgo_t algo)
+{
+    const cublasStatus_t s = batched_ptr(API_BATCHED64, handle, transa, transb, m, n, k, alpha, Aarray, Atype, lda,
+                                         Barray, Btype, ldb, beta, Carray, Ctype, ldc, batchCount, computeType, algo);
+    if (s != FWD) return s;
+    if (!cb.GemmBatchedEx64) return CUBLAS_STATUS_NOT_SUPPORTED;
+    return cb.GemmBatchedEx64(handle, transa, transb, m, n, k, alpha, Aarray, Atype, lda, Barray, Btype, ldb, beta,
+                              Carray, Ctype, ldc, batchCount, computeType, algo);
 }
 
 /* ---- cublasLtMatmul ---------------------------------------------------------------------- */
@@ -4031,170 +4856,15 @@ static int lt_algo_is_sequential(cublasLtHandle_t handle, int32_t dtype, const c
            splitk == 1;
 }
 
-static int layout_rest_allow_order(cublasLtMatrixLayout_t l, int32_t *order_out)
+#define VF_ALGO_MAGIC_FP8 0x5646465038544301ULL /* "VFFP8TC\x01" */
+#define VF_ALGO_MAGIC_I8  0x5646493854430100ULL /* "VFI8TC\x01\x00" */
+
+static int is_vf_synthetic_algo(const cublasLtMatmulAlgo_t *algo)
 {
-    *order_out = CUBLASLT_ORDER_COL;
-    for (int i = 0; i < NLAYOUT; ++i) {
-        const int a = layout_attrs[i];
-        if (a == CUBLASLT_MATRIX_LAYOUT_TYPE || a == CUBLASLT_MATRIX_LAYOUT_ROWS || a == CUBLASLT_MATRIX_LAYOUT_COLS ||
-            a == CUBLASLT_MATRIX_LAYOUT_LD)
-            continue;
-        if (a == CUBLASLT_MATRIX_LAYOUT_ORDER) {
-            if (!layout_read(l, CUBLASLT_MATRIX_LAYOUT_ORDER, sizeof *order_out, order_out)) return 0;
-            if (*order_out != CUBLASLT_ORDER_COL && *order_out != CUBLASLT_ORDER_ROW) return 0;
-            continue;
-        }
-        if (!layout_default(l, i)) return 0;
-    }
-    return 1;
+    return algo && (algo->data[0] == VF_ALGO_MAGIC_FP8 || algo->data[0] == VF_ALGO_MAGIC_I8);
 }
 
-static cublasStatus_t try_int8_lt(cublasLtHandle_t handle, cublasLtMatmulDesc_t desc, const void *alpha,
-                                  const void *A, cublasLtMatrixLayout_t Adesc, const void *B,
-                                  cublasLtMatrixLayout_t Bdesc, const void *beta, const void *C,
-                                  cublasLtMatrixLayout_t Cdesc, void *D, cublasLtMatrixLayout_t Ddesc,
-                                  cudaStream_t stream, int32_t compute, int32_t scale, int32_t dtype_d, int *reason)
-{
-    if (!cfg.int8_tc) return FWD;
-    if (compute != CUBLAS_COMPUTE_32I && compute != CUBLAS_COMPUTE_32I_PEDANTIC && compute != CUBLAS_COMPUTE_32F)
-        return FWD;
-    int scale_i32 = -1, out_dtype = -1;
-    if (scale == CUDA_R_32I && dtype_d == CUDA_R_32I) {
-        scale_i32 = 1; out_dtype = 0;
-    } else if (scale == CUDA_R_32F) {
-        scale_i32 = 0;
-        if (dtype_d == CUDA_R_32I) out_dtype = 0;
-        else if (dtype_d == CUDA_R_32F) out_dtype = 1;
-        else if (dtype_d == CUDA_R_16F) out_dtype = 2;
-        else if (dtype_d == CUDA_R_16BF) out_dtype = 3;
-        else return FWD;
-    } else {
-        return FWD;
-    }
-    uint64_t ar = 0, ac = 0, br = 0, bc = 0, cr = 0, cc = 0, dr = 0, dc = 0;
-    int64_t ald = 0, bld = 0, cld = 0, dld = 0;
-    int32_t ctype = 0, transa = 0, transb = 0, pmode = 0, btype = -1;
-    uint32_t epilogue = 0;
-    const void *bias = NULL;
-    if (!desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSA, sizeof transa, &transa) || !op_ok(transa) ||
-        !desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSB, sizeof transb, &transb) || !op_ok(transb) ||
-        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof ar, &ar) ||
-        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof ac, &ac) ||
-        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof ald, &ald) ||
-        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof br, &br) ||
-        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof bc, &bc) ||
-        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof bld, &bld) ||
-        !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ctype, &ctype) ||
-        !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof cr, &cr) ||
-        !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof cc, &cc) ||
-        !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof cld, &cld) ||
-        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof dr, &dr) ||
-        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof dc, &dc) ||
-        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof dld, &dld))
-        return FWD;
-    if (ctype != dtype_d) return FWD;
-    const int ta0 = transa != CUBLAS_OP_N, tb0 = transb != CUBLAS_OP_N;
-    const uint64_t m0 = dr, n0 = dc;
-    const uint64_t k0 = ta0 ? ar : ac;
-    if ((ta0 ? ac : ar) != m0 || (tb0 ? br : bc) != n0 || (tb0 ? bc : br) != k0 || cr != m0 || cc != n0) return FWD;
-    if (m0 > INT_MAX || n0 > INT_MAX || k0 > INT_MAX || ald > INT_MAX || bld > INT_MAX || cld > INT_MAX || dld > INT_MAX)
-        return FWD;
-    if ((int64_t)m0 < cfg.i8_min_n || (int64_t)n0 < cfg.i8_min_n || k0 < 64) return FWD;
-    if ((long long)m0 * (long long)n0 * (long long)k0 < (1LL << 22)) return FWD;
-    if (!handle || !alpha || !beta || !A || !B || !D) return FWD;
-
-    int32_t ordA = 0, ordB = 0, ordC = 0, ordD = 0;
-    if (!layout_rest_allow_order(Adesc, &ordA) || !layout_rest_allow_order(Bdesc, &ordB) ||
-        !layout_rest_allow_order(Cdesc, &ordC) || !layout_rest_allow_order(Ddesc, &ordD))
-        return FWD;
-    if (ordC != ordD) return FWD;
-    if (!desc_rest_default(desc) || !desc_read(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, sizeof pmode, &pmode) ||
-        !desc_read(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, sizeof epilogue, &epilogue) ||
-        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, sizeof bias, &bias) ||
-        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, sizeof btype, &btype))
-        return FWD;
-    if (epilogue != CUBLASLT_EPILOGUE_DEFAULT && epilogue != CUBLASLT_EPILOGUE_BIAS) return FWD;
-    if (epilogue == CUBLASLT_EPILOGUE_BIAS && (ordD == CUBLASLT_ORDER_ROW || scale_i32 || !bias)) return FWD;
-    if (pmode != CUBLASLT_POINTER_MODE_HOST && pmode != CUBLASLT_POINTER_MODE_DEVICE) return FWD;
-
-    /* Validate leading dimensions against each matrix's memory order. */
-    if (ald < (int64_t)(ordA == CUBLASLT_ORDER_COL ? ar : ac) ||
-        bld < (int64_t)(ordB == CUBLASLT_ORDER_COL ? br : bc) ||
-        cld < (int64_t)(ordC == CUBLASLT_ORDER_COL ? cr : cc) ||
-        dld < (int64_t)(ordD == CUBLASLT_ORDER_COL ? dr : dc))
-        return FWD;
-
-    Ctx *x = NULL;
-    if (context_check(handle, (CUstream)stream, API_LT, &x)) return FWD;
-
-    I8Call ic;
-    memset(&ic, 0, sizeof ic);
-    ic.api = API_LT; ic.x = x; ic.stream = (CUstream)stream;
-    ic.out_dtype = out_dtype; ic.scale_i32 = scale_i32;
-    if (ordD == CUBLASLT_ORDER_COL) {
-        ic.m = (int)m0; ic.n = (int)n0; ic.k = (int)k0;
-        ic.A = (const signed char *)A; ic.lda = ald;
-        ic.B = (const signed char *)B; ic.ldb = bld;
-        ic.a_contig = (ordA == CUBLASLT_ORDER_COL) ? ta0 : !ta0;
-        ic.b_contig = (ordB == CUBLASLT_ORDER_COL) ? !tb0 : tb0;
-    } else {
-        /* D row-major (m0 x n0) == D^T col-major (n0 x m0) = op(B)^T @ op(A)^T */
-        const int ta1 = !tb0, tb1 = !ta0;
-        ic.m = (int)n0; ic.n = (int)m0; ic.k = (int)k0;
-        ic.A = (const signed char *)B; ic.lda = bld;
-        ic.B = (const signed char *)A; ic.ldb = ald;
-        ic.a_contig = (ordB == CUBLASLT_ORDER_COL) ? ta1 : !ta1;
-        ic.b_contig = (ordA == CUBLASLT_ORDER_COL) ? !tb1 : tb1;
-    }
-    ic.C = C; ic.ldc = cld; ic.D = D; ic.ldd = dld;
-    ic.bias = bias;
-    ic.btype = -1;
-    if (epilogue == CUBLASLT_EPILOGUE_BIAS) {
-        const int32_t bt = (btype == -1) ? dtype_d : btype;
-        if (bt == CUDA_R_32F) ic.btype = 0;
-        else if (bt == CUDA_R_16BF) ic.btype = 1;
-        else if (bt == CUDA_R_16F) ic.btype = 2;
-        else return FWD;
-    }
-    if (pmode == CUBLASLT_POINTER_MODE_HOST) {
-        if (scale_i32) {
-            ic.alpha_i = *(const int *)alpha;
-            ic.beta_i = *(const int *)beta;
-            if (ic.alpha_i == 0) return FWD;
-            if (ic.beta_i != 0 && !C) return FWD;
-            ic.beta_mode = ic.beta_i != 0;
-        } else {
-            ic.alpha_f = *(const float *)alpha;
-            ic.beta_f = *(const float *)beta;
-            if (ic.alpha_f == 0.0f) return FWD;
-            if (ic.beta_f != 0.0f && !C) return FWD;
-            ic.beta_mode = ic.beta_f != 0.0f;
-        }
-    } else {
-        if (!C) return FWD;
-        ic.alpha_p = alpha; ic.beta_p = beta; ic.beta_mode = 2;
-    }
-    /* Aliasing check (all in col-major view of ic). */
-    const long long es = out_dtype <= 1 ? 4 : 2;
-    uintptr_t a0, a1, b0, b1, c0, c1, d0, d1;
-    mat_range(ic.A, ic.a_contig ? ic.k : ic.m, ic.a_contig ? ic.m : ic.k, ic.lda, 1, &a0, &a1);
-    mat_range(ic.B, ic.b_contig ? ic.k : ic.n, ic.b_contig ? ic.n : ic.k, ic.ldb, 1, &b0, &b1);
-    mat_range(ic.D, ic.m, ic.n, ic.ldd, es, &d0, &d1);
-    if (overlap(d0, d1, a0, a1) || overlap(d0, d1, b0, b1)) return FWD;
-    if (C && C != D) {
-        mat_range(C, ic.m, ic.n, cld, es, &c0, &c1);
-        if (overlap(c0, c1, d0, d1)) return FWD;
-    } else if (C == D && cld != dld) {
-        return FWD;
-    }
-    return run_int8_tc(&ic, reason);
-}
-
-/* ---- Native FP8 (E4M3fn / E5M2) cublasLtMatmul & AlgoGetHeuristic path ------------------ */
-
-static int is_fp8_type(int32_t t) { return t == CUDA_R_8F_E4M3 || t == CUDA_R_8F_E5M2; }
-
-static int fp8_desc_rest_default(cublasLtMatmulDesc_t desc)
+static int desc_rest_default_fast(cublasLtMatmulDesc_t desc)
 {
     for (int i = 0; i < NDESC; ++i) {
         const int a = desc_attrs[i];
@@ -4202,10 +4872,7 @@ static int fp8_desc_rest_default(cublasLtMatmulDesc_t desc)
             a == CUBLASLT_MATMUL_DESC_POINTER_MODE || a == CUBLASLT_MATMUL_DESC_TRANSA ||
             a == CUBLASLT_MATMUL_DESC_TRANSB || a == CUBLASLT_MATMUL_DESC_EPILOGUE ||
             a == CUBLASLT_MATMUL_DESC_BIAS_POINTER || a == CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE ||
-            a == CUBLASLT_MATMUL_DESC_A_SCALE_POINTER || a == CUBLASLT_MATMUL_DESC_B_SCALE_POINTER ||
-            a == CUBLASLT_MATMUL_DESC_D_SCALE_POINTER || a == CUBLASLT_MATMUL_DESC_AMAX_D_POINTER ||
-            a == CUBLASLT_MATMUL_DESC_A_SCALE_MODE || a == CUBLASLT_MATMUL_DESC_B_SCALE_MODE ||
-            a == CUBLASLT_MATMUL_DESC_D_SCALE_MODE || a == CUBLASLT_MATMUL_DESC_FAST_ACCUM)
+            a == CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE || a == CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET)
             continue;
         if (!desc_default(desc, i)) return 0;
     }
@@ -4242,6 +4909,278 @@ static int layout_rest_allow_order_batch(cublasLtMatrixLayout_t l, int32_t *orde
     return 1;
 }
 
+static int parse_fp8_epilogue(uint32_t ep, int *has_bias, int *act)
+{
+    *has_bias = 0; *act = 0;
+    if (ep == CUBLASLT_EPILOGUE_DEFAULT) return 1;
+    if (ep == CUBLASLT_EPILOGUE_BIAS) { *has_bias = 1; return 1; }
+    if (ep == CUBLASLT_EPILOGUE_RELU) { *act = 1; return 1; }
+    if (ep == CUBLASLT_EPILOGUE_RELU_BIAS) { *has_bias = 1; *act = 1; return 1; }
+    if (ep == CUBLASLT_EPILOGUE_GELU) { *act = 2; return 1; }
+    if (ep == CUBLASLT_EPILOGUE_GELU_BIAS) { *has_bias = 1; *act = 2; return 1; }
+    return 0;
+}
+
+static int map_i8_dtype(int32_t t)
+{
+    if (t == CUDA_R_32I) return 0;
+    if (t == CUDA_R_32F) return 1;
+    if (t == CUDA_R_16F) return 2;
+    if (t == CUDA_R_16BF) return 3;
+    return -1;
+}
+
+/* Shared validator/parser for INT8 cublasLtMatmul, AlgoGetHeuristic, and AlgoCheck. */
+static int can_serve_int8_lt(cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
+                             cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc, const void *alpha,
+                             const void *A, const void *B, const void *beta, const void *C, void *D, int check_ptrs,
+                             I8Call *out_ic, int *out_batch, long long *out_sA, long long *out_sB, long long *out_sC,
+                             long long *out_sD)
+{
+    if (!cfg.int8_tc || !g_lt_defaults_ok || !desc || !Adesc || !Bdesc || !Ddesc) return 0;
+    int32_t compute = 0, scale = 0, ta_t = 0, tb_t = 0, dtype_d = 0;
+    if (!desc_read(desc, CUBLASLT_MATMUL_DESC_COMPUTE_TYPE, sizeof compute, &compute) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, sizeof scale, &scale) ||
+        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ta_t, &ta_t) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof tb_t, &tb_t) ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof dtype_d, &dtype_d))
+        return 0;
+    if (ta_t != CUDA_R_8I || tb_t != CUDA_R_8I) return 0;
+    if (compute != CUBLAS_COMPUTE_32I && compute != CUBLAS_COMPUTE_32I_PEDANTIC && !is_f32_fast_compute(compute))
+        return 0;
+    int scale_i32 = -1, out_dtype = -1;
+    if (scale == CUDA_R_32I && dtype_d == CUDA_R_32I) {
+        scale_i32 = 1; out_dtype = 0;
+    } else if (scale == CUDA_R_32F) {
+        scale_i32 = 0;
+        out_dtype = map_i8_dtype(dtype_d);
+        if (out_dtype < 0) return 0;
+    } else {
+        return 0;
+    }
+
+    int32_t transa = 0, transb = 0, pmode = 0, btype = -1;
+    uint32_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
+    const void *bias = NULL;
+    int64_t bias_stride = 0;
+    if (!desc_rest_default_fast(desc) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSA, sizeof transa, &transa) || !op_ok(transa) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSB, sizeof transb, &transb) || !op_ok(transb) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, sizeof pmode, &pmode) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, sizeof epilogue, &epilogue) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, sizeof bias, &bias) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, sizeof btype, &btype))
+        return 0;
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, sizeof bias_stride, &bias_stride);
+    if (pmode != CUBLASLT_POINTER_MODE_HOST && pmode != CUBLASLT_POINTER_MODE_DEVICE) return 0;
+
+    int has_bias = 0, act = 0;
+    if (!parse_fp8_epilogue(epilogue, &has_bias, &act)) return 0;
+    if ((has_bias || act != 0) && scale_i32) return 0;
+    if (check_ptrs && has_bias && !bias) return 0;
+
+    const int beta_zero = check_ptrs && (pmode == CUBLASLT_POINTER_MODE_HOST) && beta &&
+                          (scale_i32 ? (*(const int *)beta == 0) : (*(const float *)beta == 0.0f));
+
+    uint64_t ar = 0, ac = 0, br = 0, bc = 0, cr = 0, cc = 0, dr = 0, dc = 0;
+    int64_t ald = 0, bld = 0, cld = 0, dld = 0;
+    int32_t ctype = dtype_d;
+    if (!layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof ar, &ar) ||
+        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof ac, &ac) ||
+        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof ald, &ald) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof br, &br) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof bc, &bc) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof bld, &bld) ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof dr, &dr) ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof dc, &dc) ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof dld, &dld))
+        return 0;
+
+    int32_t ordA = 0, ordB = 0, ordC = 0, ordD = 0;
+    int32_t bA = 1, bB = 1, bC = 1, bD = 1;
+    int64_t sA = 0, sB = 0, sC = 0, sD = 0;
+    if (!layout_rest_allow_order_batch(Adesc, &ordA, &bA, &sA) ||
+        !layout_rest_allow_order_batch(Bdesc, &ordB, &bB, &sB) ||
+        !layout_rest_allow_order_batch(Ddesc, &ordD, &bD, &sD))
+        return 0;
+    if (bA != bD || bB != bD) return 0;
+
+    int c_dtype = out_dtype;
+    if (Cdesc && !beta_zero) {
+        if (!layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ctype, &ctype) ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof cr, &cr) ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof cc, &cc) ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof cld, &cld) ||
+            !layout_rest_allow_order_batch(Cdesc, &ordC, &bC, &sC))
+            return 0;
+        if (scale_i32) {
+            if (ctype != CUDA_R_32I) return 0;
+            c_dtype = 0;
+        } else {
+            c_dtype = map_i8_dtype(ctype);
+            if (c_dtype < 0) return 0;
+        }
+        if (cr != dr || cc != dc || ordC != ordD || bC != bD) return 0;
+        if (cld > INT_MAX || cld < (int64_t)(ordC == CUBLASLT_ORDER_COL ? cr : cc)) return 0;
+    } else if (!Cdesc && !beta_zero) {
+        return 0;
+    } else {
+        cr = dr; cc = dc; cld = dld; ordC = ordD; bC = bD; sC = sD;
+    }
+
+    const int ta0 = transa != CUBLAS_OP_N, tb0 = transb != CUBLAS_OP_N;
+    const uint64_t m0 = dr, n0 = dc, k0 = ta0 ? ar : ac;
+    if ((ta0 ? ac : ar) != m0 || (tb0 ? br : bc) != n0 || (tb0 ? bc : br) != k0) return 0;
+    if (m0 > INT_MAX || n0 > INT_MAX || k0 > INT_MAX || ald > INT_MAX || bld > INT_MAX || dld > INT_MAX) return 0;
+    if ((int64_t)m0 < cfg.i8_min_n || (int64_t)n0 < cfg.i8_min_n || k0 < VF_MIN_K) return 0;
+    if (ald < (int64_t)(ordA == CUBLASLT_ORDER_COL ? ar : ac) ||
+        bld < (int64_t)(ordB == CUBLASLT_ORDER_COL ? br : bc) ||
+        dld < (int64_t)(ordD == CUBLASLT_ORDER_COL ? dr : dc))
+        return 0;
+
+    int mapped_bt = -1;
+    if (has_bias) {
+        int32_t ctype_hint = 0;
+        const int have_ch = Cdesc && layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ctype_hint, &ctype_hint);
+        const int32_t bt = (btype != -1) ? btype
+                                         : (dtype_d == CUDA_R_32I
+                                                ? ((have_ch && ctype_hint == CUDA_R_16BF) ? CUDA_R_16BF : CUDA_R_32F)
+                                                : dtype_d);
+        if (bt == CUDA_R_32F) mapped_bt = 0;
+        else if (bt == CUDA_R_16BF) mapped_bt = 1;
+        else if (bt == CUDA_R_16F) mapped_bt = 2;
+        else return 0;
+    }
+
+    if (!check_ptrs) return 1;
+    if (!alpha || !beta || !A || !B || !D) return 0;
+
+    I8Call ic;
+    memset(&ic, 0, sizeof ic);
+    ic.api = API_LT;
+    ic.out_dtype = out_dtype;
+    ic.c_dtype = c_dtype;
+    ic.scale_i32 = scale_i32;
+    ic.btype = mapped_bt;
+    ic.bias = bias;
+    ic.bias_stride = bias_stride;
+    ic.bias_col = (ordD == CUBLASLT_ORDER_ROW);
+    ic.act = act;
+    if (ordD == CUBLASLT_ORDER_COL) {
+        ic.m = (int)m0; ic.n = (int)n0; ic.k = (int)k0;
+        ic.A = (const signed char *)A; ic.lda = ald;
+        ic.B = (const signed char *)B; ic.ldb = bld;
+        ic.a_contig = (ordA == CUBLASLT_ORDER_COL) ? ta0 : !ta0;
+        ic.b_contig = (ordB == CUBLASLT_ORDER_COL) ? !tb0 : tb0;
+        *out_sA = sA; *out_sB = sB;
+    } else {
+        const int ta1 = !tb0, tb1 = !ta0;
+        ic.m = (int)n0; ic.n = (int)m0; ic.k = (int)k0;
+        ic.A = (const signed char *)B; ic.lda = bld;
+        ic.B = (const signed char *)A; ic.ldb = ald;
+        ic.a_contig = (ordB == CUBLASLT_ORDER_COL) ? ta1 : !ta1;
+        ic.b_contig = (ordA == CUBLASLT_ORDER_COL) ? !tb1 : tb1;
+        *out_sA = sB; *out_sB = sA;
+    }
+    ic.C = beta_zero ? NULL : C;
+    ic.ldc = cld;
+    ic.D = D;
+    ic.ldd = dld;
+    *out_sC = sC; *out_sD = sD;
+    *out_batch = bD;
+
+    if (pmode == CUBLASLT_POINTER_MODE_HOST) {
+        if (scale_i32) {
+            ic.alpha_i = *(const int *)alpha;
+            ic.beta_i = *(const int *)beta;
+            if (ic.alpha_i == 0) return 0;
+            if (ic.beta_i != 0 && !C) return 0;
+            ic.beta_mode = ic.beta_i != 0;
+        } else {
+            ic.alpha_f = *(const float *)alpha;
+            ic.beta_f = *(const float *)beta;
+            if (ic.alpha_f == 0.0f) return 0;
+            if (ic.beta_f != 0.0f && !C) return 0;
+            ic.beta_mode = ic.beta_f != 0.0f;
+        }
+    } else {
+        if (!C) return 0;
+        ic.alpha_p = alpha; ic.beta_p = beta; ic.beta_mode = 2;
+    }
+
+    if (bD == 1) {
+        const long long es_d = out_dtype <= 1 ? 4 : 2;
+        const long long es_c = c_dtype <= 1 ? 4 : 2;
+        uintptr_t a0, a1, b0, b1, c0, c1, d0, d1;
+        mat_range(ic.A, ic.a_contig ? ic.k : ic.m, ic.a_contig ? ic.m : ic.k, ic.lda, 1, &a0, &a1);
+        mat_range(ic.B, ic.b_contig ? ic.k : ic.n, ic.b_contig ? ic.n : ic.k, ic.ldb, 1, &b0, &b1);
+        mat_range(ic.D, ic.m, ic.n, ic.ldd, es_d, &d0, &d1);
+        if (overlap(d0, d1, a0, a1) || overlap(d0, d1, b0, b1)) return 0;
+        if (ic.C && ic.C != ic.D) {
+            mat_range(ic.C, ic.m, ic.n, cld, es_c, &c0, &c1);
+            if (overlap(c0, c1, d0, d1)) return 0;
+        } else if (ic.C == ic.D && (cld != dld || c_dtype != out_dtype)) {
+            return 0;
+        }
+    }
+    *out_ic = ic;
+    return 1;
+}
+
+static cublasStatus_t try_int8_lt(cublasLtHandle_t handle, cublasLtMatmulDesc_t desc, const void *alpha,
+                                  const void *A, cublasLtMatrixLayout_t Adesc, const void *B,
+                                  cublasLtMatrixLayout_t Bdesc, const void *beta, const void *C,
+                                  cublasLtMatrixLayout_t Cdesc, void *D, cublasLtMatrixLayout_t Ddesc,
+                                  cudaStream_t stream, int *reason)
+{
+    if (!handle) return FWD;
+    I8Call ic;
+    int batch = 1;
+    long long sA = 0, sB = 0, sC = 0, sD = 0;
+    if (!can_serve_int8_lt(desc, Adesc, Bdesc, Cdesc, Ddesc, alpha, A, B, beta, C, D, 1, &ic, &batch, &sA, &sB, &sC, &sD))
+        return FWD;
+    Ctx *x = NULL;
+    if (context_check(handle, (CUstream)stream, API_LT, &x)) return FWD;
+    ic.x = x;
+    ic.stream = (CUstream)stream;
+    if (batch > 1) return run_int8_tc_batched(&ic, batch, sA, sB, sC, sD, reason);
+    return run_int8_tc(&ic, reason);
+}
+
+/* ---- Native FP8 (E4M3fn / E5M2) cublasLtMatmul, AlgoGetHeuristic & AlgoCheck path -------- */
+
+static int is_fp8_type(int32_t t) { return t == CUDA_R_8F_E4M3 || t == CUDA_R_8F_E5M2; }
+
+static int map_fp8_out_dtype(int32_t t)
+{
+    if (t == CUDA_R_32F) return 0;
+    if (t == CUDA_R_16F) return 1;
+    if (t == CUDA_R_16BF) return 2;
+    if (t == CUDA_R_8F_E4M3) return 3;
+    if (t == CUDA_R_8F_E5M2) return 4;
+    return -1;
+}
+
+static int fp8_desc_rest_default(cublasLtMatmulDesc_t desc)
+{
+    for (int i = 0; i < NDESC; ++i) {
+        const int a = desc_attrs[i];
+        if (a == CUBLASLT_MATMUL_DESC_COMPUTE_TYPE || a == CUBLASLT_MATMUL_DESC_SCALE_TYPE ||
+            a == CUBLASLT_MATMUL_DESC_POINTER_MODE || a == CUBLASLT_MATMUL_DESC_TRANSA ||
+            a == CUBLASLT_MATMUL_DESC_TRANSB || a == CUBLASLT_MATMUL_DESC_EPILOGUE ||
+            a == CUBLASLT_MATMUL_DESC_BIAS_POINTER || a == CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE ||
+            a == CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE || a == CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET ||
+            a == CUBLASLT_MATMUL_DESC_A_SCALE_POINTER || a == CUBLASLT_MATMUL_DESC_B_SCALE_POINTER ||
+            a == CUBLASLT_MATMUL_DESC_C_SCALE_POINTER || a == CUBLASLT_MATMUL_DESC_D_SCALE_POINTER ||
+            a == CUBLASLT_MATMUL_DESC_AMAX_D_POINTER || a == CUBLASLT_MATMUL_DESC_A_SCALE_MODE ||
+            a == CUBLASLT_MATMUL_DESC_B_SCALE_MODE || a == CUBLASLT_MATMUL_DESC_C_SCALE_MODE ||
+            a == CUBLASLT_MATMUL_DESC_D_SCALE_MODE || a == CUBLASLT_MATMUL_DESC_FAST_ACCUM)
+            continue;
+        if (!desc_default(desc, i)) return 0;
+    }
+    return 1;
+}
+
 typedef struct {
     Ctx *x;
     CUstream stream;
@@ -4254,58 +5193,70 @@ typedef struct {
     void *D;
     long long ldd, strideD;
     const void *bias;
-    const float *scale_a, *scale_b, *scale_d;
+    long long bias_stride;
+    const float *scale_a, *scale_b, *scale_c, *scale_d;
     float *amax_d;
     const float *alpha_p, *beta_p;
     float alpha, beta;
     int out_dtype;    /* 0: f32, 1: f16, 2: bf16, 3: e4m3, 4: e5m2 */
-    int btype;        /* -1: none, 0: f32, 1: bf16, 2: f16 */
-    int a_scale_mode; /* 0: none, 1: scalar, 2: outer_vec */
-    int b_scale_mode; /* 0: none, 1: scalar, 2: outer_vec */
+    int c_dtype;      /* 0: f32, 1: f16, 2: bf16, 3: e4m3, 4: e5m2 */
+    int btype;        /* -1: none, 0: f32, 1: bf16, 2: f16, 3: e4m3, 4: e5m2 */
+    int bias_col;     /* 0: bias[i] (ORDER_COL), 1: bias[j] (ORDER_ROW) */
+    int a_scale_mode; /* 0: none, 1: scalar, 2: outer_vec, 3: vec128, 4: blk128x128 */
+    int b_scale_mode; /* 0: none, 1: scalar, 2: outer_vec, 3: vec128, 4: blk128x128 */
     int beta_mode;
     int act;          /* 0: none, 1: relu, 2: gelu */
 } Fp8Call;
 
-static CUresult launch_fused_fp8(const Fp8Call *fc)
+static void fill_fp8_fused_args(const Fp8Call *fc, VfFusedArgs *fa)
 {
-    VfFused8BitArgs fa;
-    memset(&fa, 0, sizeof fa);
-    fa.A = fc->A; fa.B = fc->B;
-    fa.lda = fc->lda; fa.ldb = fc->ldb;
-    fa.C = fc->C; fa.ldc = fc->ldc;
-    fa.D = fc->D; fa.ldd = fc->ldd;
-    fa.bias = fc->bias;
-    fa.scale_a = fc->scale_a; fa.scale_b = fc->scale_b; fa.scale_d = fc->scale_d;
-    fa.alpha_p = fc->alpha_p; fa.beta_p = fc->beta_p;
-    fa.alpha_f = fc->alpha; fa.beta_f = fc->beta;
-    fa.m = fc->m; fa.n = fc->n; fa.k = fc->k;
-    fa.mode = fc->a_e5m2 ? 2 : 1;
-    fa.out_dtype = fc->out_dtype;
-    fa.btype = fc->btype;
-    fa.a_scale_mode = fc->a_scale_mode;
-    fa.b_scale_mode = fc->b_scale_mode;
-    fa.beta_mode = fc->beta_mode;
-    fa.act = fc->act;
-    CUfunction fn = fc->a_e5m2 ? fc->x->fused_e5m2 : fc->x->fused_e4m3;
-    return launch(fc->x, fn, (unsigned)((fc->m + 127) / 128), (unsigned)((fc->n + 127) / 128), 256,
-                  VF_FUSED_8BIT_SMEM, fc->stream, &fa);
+    memset(fa, 0, sizeof *fa);
+    fa->A = fc->A; fa->B = fc->B;
+    fa->lda = fc->lda; fa->ldb = fc->ldb;
+    fa->strideA = fc->strideA; fa->strideB = fc->strideB;
+    fa->C = fc->C; fa->ldc = fc->ldc; fa->strideC = fc->strideC;
+    fa->D = fc->D; fa->ldd = fc->ldd; fa->strideD = fc->strideD;
+    fa->bias = fc->bias; fa->bias_stride = fc->bias_stride;
+    fa->scale_a = fc->scale_a; fa->scale_b = fc->scale_b;
+    fa->scale_c = fc->scale_c; fa->scale_d = fc->scale_d;
+    fa->amax_d = fc->amax_d;
+    fa->alpha_p = fc->alpha_p; fa->beta_p = fc->beta_p;
+    fa->alpha_f = fc->alpha; fa->beta_f = fc->beta;
+    fa->m = fc->m; fa->n = fc->n; fa->k = fc->k;
+    fa->batch = fc->batch;
+    fa->a_contig = fc->a_contig;
+    fa->b_contig = fc->b_contig;
+    fa->mode = !fc->a_e5m2 && !fc->b_e5m2 ? 1
+             : (fc->a_e5m2 && fc->b_e5m2 ? 2 : (!fc->a_e5m2 && fc->b_e5m2 ? 3 : 4));
+    fa->out_dtype = fc->out_dtype;
+    fa->c_dtype = fc->c_dtype;
+    fa->btype = fc->btype;
+    fa->bias_col = fc->bias_col;
+    fa->a_scale_mode = fc->a_scale_mode;
+    fa->b_scale_mode = fc->b_scale_mode;
+    fa->beta_mode = fc->beta_mode;
+    fa->act = fc->act;
 }
 
 static cublasStatus_t run_fp8_tc(const Fp8Call *fc, int *reason)
 {
     Ctx *x = fc->x;
-    /* Optional zero-workspace native sm_70 fused SMEM-convert HMMA.884 GEMM (TN, batch==1, matching FP8 type).
-     * Also serves as a zero-workspace OOM rescue if workspace allocation fails. */
-    const int fused_elig = fc->batch == 1 && fc->a_contig && fc->b_contig && fc->a_e5m2 == fc->b_e5m2 && !fc->amax_d &&
-                           ready(x, 0) && x->fused_ok;
-    if (cfg.fused_8bit && fused_elig) {
-        const long long ctas = ((long long)(fc->m + 127) / 128) * ((long long)(fc->n + 127) / 128);
-        const int use_fused = (cfg.fused_8bit >= 2) ||
-                              (cfg.fused_8bit == 1 && !cfg.fp16_acc && ctas >= 64 && fc->k <= 1024);
-        if (use_fused && launch_fused_fp8(fc) == CUDA_SUCCESS) {
+    VfFusedArgs fa;
+    fill_fp8_fused_args(fc, &fa);
+    {
+        const cublasStatus_t su = try_univ_engine(x, fc->stream, &fa, 1, 1, 0);
+        if (su == CUBLAS_STATUS_SUCCESS) {
             atomic_fetch_add_explicit(&st_fp8[API_LT], 1, memory_order_relaxed);
             return CUBLAS_STATUS_SUCCESS;
         }
+        if (su != FWD) {
+            atomic_fetch_add(&st_failed[API_LT], 1);
+            return su;
+        }
+    }
+    if (fc->a_scale_mode >= 3 || fc->b_scale_mode >= 3) {
+        *reason = R_LAUNCH;
+        return FWD;
     }
 
     unsigned long long capture = 0;
@@ -4313,19 +5264,23 @@ static cublasStatus_t run_fp8_tc(const Fp8Call *fc, int *reason)
     const int capturing = capture_of(fc->stream, &capture, &graph);
     if (capturing < 0) { *reason = R_CONTEXT; return FWD; }
     if (!ready(x, 1)) {
-        if (!cfg.safe && fused_elig && launch_fused_fp8(fc) == CUDA_SUCCESS) {
-            atomic_fetch_add_explicit(&st_fp8[API_LT], 1, memory_order_relaxed);
-            return CUBLAS_STATUS_SUCCESS;
+        if (!cfg.safe) {
+            const cublasStatus_t su = try_univ_engine(x, fc->stream, &fa, 1, 2, 0);
+            if (su == CUBLAS_STATUS_SUCCESS) {
+                atomic_fetch_add_explicit(&st_fp8[API_LT], 1, memory_order_relaxed);
+                return CUBLAS_STATUS_SUCCESS;
+            }
         }
         *reason = R_CONTEXT;
         return FWD;
     }
 
     const long long m = fc->m, n = fc->n, k = fc->k;
-    const long long kp = rup(k, 8);
-    const long long r16A = rup(m, 8), r16B = rup(n, 8);
-    const long long elemsA16 = kp * (fc->a_contig ? m : r16A);
-    const long long elemsB16 = kp * (fc->b_contig ? n : r16B);
+    const int smem_trans = (!fc->a_contig || !fc->b_contig);
+    const long long kp = rup(k, smem_trans ? 32 : 8);
+    const long long r16A = rup(m, 8);
+    const long long elemsA16 = kp * m;
+    const long long elemsB16 = kp * n;
     const int use_comp16 = cfg.fp16_acc;
     const long long cp_es = use_comp16 ? 2 : 4;
     const size_t cap = cfg.i8_chunk_bytes ? cfg.i8_chunk_bytes : (256u << 20);
@@ -4341,12 +5296,15 @@ static cublasStatus_t run_fp8_tc(const Fp8Call *fc, int *reason)
 
     /* For single-batch matrices that fit whole (or chunked by N if huge): */
     long long NS = n;
-    if (fc->batch == 1 && per_b + VF_GEMM16_WS > cap) {
+    if (per_b + VF_GEMM16_WS > cap) {
         const size_t a_bytes = (size_t)rup(2LL * elemsA16, 256) + VF_GEMM16_WS;
         if (a_bytes >= cap) {
-            if (!cfg.safe && fused_elig && launch_fused_fp8(fc) == CUDA_SUCCESS) {
-                atomic_fetch_add_explicit(&st_fp8[API_LT], 1, memory_order_relaxed);
-                return CUBLAS_STATUS_SUCCESS;
+            if (!cfg.safe) {
+                const cublasStatus_t su = try_univ_engine(x, fc->stream, &fa, 1, 2, 0);
+                if (su == CUBLAS_STATUS_SUCCESS) {
+                    atomic_fetch_add_explicit(&st_fp8[API_LT], 1, memory_order_relaxed);
+                    return CUBLAS_STATUS_SUCCESS;
+                }
             }
             *reason = R_PLAN;
             return FWD;
@@ -4358,7 +5316,7 @@ static cublasStatus_t run_fp8_tc(const Fp8Call *fc, int *reason)
         if (NS > n) NS = n;
     }
     const long long r16B_c = rup(NS, 8);
-    const long long elemsB16_c = kp * (fc->b_contig ? NS : r16B_c);
+    const long long elemsB16_c = kp * NS;
 
     size_t off = 0;
     const size_t off_A16 = off;  off += (size_t)rup(2LL * elemsA16 * bchunk, 256);
@@ -4370,47 +5328,37 @@ static cublasStatus_t run_fp8_tc(const Fp8Call *fc, int *reason)
     CUdeviceptr base = 0;
     StreamWs *held_sw = NULL;
     int graph_owned = 0;
-    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
-    const int relaxed = !capturing && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
-    CUresult r = CUDA_ERROR_OUT_OF_MEMORY;
-    if (capturing) {
-        r = graph_ws_alloc(x, graph, total, &base);
-        if (r == CUDA_SUCCESS && base) graph_owned = 1;
-    } else if (x->has_pool) {
-        r = cu.MemAllocFromPoolAsync(&base, total, x->pool, fc->stream);
-    } else {
-        StreamWs *sw = sws_get(x, fc->stream);
-        if (sw) {
-            pthread_mutex_lock(&sw->mu);
-            r = sws_ensure(sw, total, fc->stream, &base);
-            if (r == CUDA_SUCCESS && base) held_sw = sw;
-            else pthread_mutex_unlock(&sw->mu);
-        }
-    }
-    if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode);
+    CUresult r = alloc_ws_any(x, fc->stream, total, capturing, graph, &base, &held_sw, &graph_owned);
     if (r != CUDA_SUCCESS || !base) {
-        if (!cfg.safe && fused_elig && launch_fused_fp8(fc) == CUDA_SUCCESS) {
-            atomic_fetch_add_explicit(&st_fp8[API_LT], 1, memory_order_relaxed);
-            return CUBLAS_STATUS_SUCCESS;
+        if (!cfg.safe) {
+            const cublasStatus_t su = try_univ_engine(x, fc->stream, &fa, 1, 2, 0);
+            if (su == CUBLAS_STATUS_SUCCESS) {
+                atomic_fetch_add_explicit(&st_fp8[API_LT], 1, memory_order_relaxed);
+                return CUBLAS_STATUS_SUCCESS;
+            }
         }
         *reason = R_ALLOC;
         return FWD;
     }
 
+    int written = 0;
     if (fc->amax_d) {
         r = cu.MemsetD32Async((CUdeviceptr)(uintptr_t)fc->amax_d, 0, 1, fc->stream);
         if (r != CUDA_SUCCESS) goto fail_fp8;
+        written = 1;
     }
 
     Plan p;
     memset(&p, 0, sizeof p);
-    p.ns = 1; p.Ls = kp; p.kp = kp; p.a_contig = fc->a_contig; p.b_contig = fc->b_contig;
-    p.r16A = r16A; p.r16B = r16B_c;
+    p.ns = 1; p.Ls = kp; p.kp = kp;
+    p.a_contig = fc->a_contig; p.b_contig = fc->b_contig; p.smem_trans = smem_trans;
+    p.r16A = r16A; p.r16B = r16B_c; p.ws_bytes = VF_GEMM16_WS;
     Call dummy;
     memset(&dummy, 0, sizeof dummy);
     dummy.api = API_LT; dummy.x = x; dummy.stream = fc->stream;
-    const size_t es = fc->out_dtype == 0 ? 4 : (fc->out_dtype <= 2 ? 2 : 1);
-    int written = 0;
+    const size_t es_d = fc->out_dtype == 0 ? 4 : (fc->out_dtype <= 2 ? 2 : 1);
+    const size_t es_c = fc->c_dtype == 0 ? 4 : (fc->c_dtype <= 2 ? 2 : 1);
+    const size_t bes = fc->btype == 0 ? 4 : (fc->btype <= 2 ? 2 : 1);
 
     for (int b0 = 0; b0 < fc->batch; b0 += bchunk) {
         const int nb = (fc->batch - b0) < bchunk ? (fc->batch - b0) : bchunk;
@@ -4425,8 +5373,8 @@ static cublasStatus_t run_fp8_tc(const Fp8Call *fc, int *reason)
                 s0->vstride = fc->a_contig ? fc->lda : 1;
                 s0->lstride = fc->a_contig ? 1 : fc->lda;
                 s0->dst = (unsigned short *)(uintptr_t)(base + off_A16);
-                s0->dvstride = fc->a_contig ? kp : 1;
-                s0->dlstride = fc->a_contig ? 1 : r16A;
+                s0->dvstride = kp;
+                s0->dlstride = 1;
                 s0->stride_src = fc->strideA;
                 s0->stride_dst = elemsA16;
                 s0->R = (int)m; s0->contig = fc->a_contig; s0->is_e5m2 = fc->a_e5m2;
@@ -4440,8 +5388,8 @@ static cublasStatus_t run_fp8_tc(const Fp8Call *fc, int *reason)
                 s1->vstride = fc->b_contig ? fc->ldb : 1;
                 s1->lstride = fc->b_contig ? 1 : fc->ldb;
                 s1->dst = (unsigned short *)(uintptr_t)(base + off_B16);
-                s1->dvstride = fc->b_contig ? kp : 1;
-                s1->dlstride = fc->b_contig ? 1 : r16B_c;
+                s1->dvstride = kp;
+                s1->dlstride = 1;
                 s1->stride_src = fc->strideB;
                 s1->stride_dst = elemsB16_c;
                 s1->R = nc; s1->contig = fc->b_contig; s1->is_e5m2 = fc->b_e5m2;
@@ -4456,30 +5404,40 @@ static cublasStatus_t run_fp8_tc(const Fp8Call *fc, int *reason)
 
             const cublasStatus_t st = gemm16_ex(&dummy, &p, base + off_A16, base + off_B16, base + off_Cp,
                                                 base + off_ltws, (int)m, nc, nb, elemsA16, elemsB16_c, m * nc,
-                                                use_comp16);
+                                                use_comp16, 1);
             if (st != CUBLAS_STATUS_SUCCESS) { r = CUDA_ERROR_LAUNCH_FAILED; goto fail_fp8; }
 
             VfFp8EpiArgs ea;
             memset(&ea, 0, sizeof ea);
             ea.cp = (const void *)(uintptr_t)(base + off_Cp);
             ea.stride_cp = m * nc;
-            ea.C = fc->C ? (const char *)fc->C + es * ((size_t)b0 * (size_t)fc->strideC + (size_t)j0 * (size_t)fc->ldc) : NULL;
+            ea.C = fc->C ? (const char *)fc->C + es_c * ((size_t)b0 * (size_t)fc->strideC + (size_t)j0 * (size_t)fc->ldc) : NULL;
             ea.ldc = fc->ldc; ea.stride_C = fc->strideC;
-            ea.D = (char *)fc->D + es * ((size_t)b0 * (size_t)fc->strideD + (size_t)j0 * (size_t)fc->ldd);
+            ea.D = (char *)fc->D + es_d * ((size_t)b0 * (size_t)fc->strideD + (size_t)j0 * (size_t)fc->ldd);
             ea.ldd = fc->ldd; ea.stride_D = fc->strideD;
-            ea.bias = fc->bias;
+            ea.bias = (fc->btype >= 0 && fc->bias)
+                          ? (const char *)fc->bias +
+                                bes * ((size_t)b0 * (size_t)fc->bias_stride + (size_t)(fc->bias_col ? j0 : 0))
+                          : NULL;
+            ea.bias_stride = fc->bias_stride;
             ea.scale_a = fc->scale_a;
             ea.scale_b = (fc->b_scale_mode == 2 && fc->scale_b) ? (fc->scale_b + j0) : fc->scale_b;
+            ea.scale_c = fc->scale_c;
             ea.scale_d = fc->scale_d;
             ea.amax_d = fc->amax_d;
             ea.alpha_p = fc->alpha_p; ea.beta_p = fc->beta_p;
             ea.alpha = fc->alpha; ea.beta = fc->beta;
             ea.mc = (int)m; ea.n = nc; ea.batch = nb;
-            ea.out_dtype = fc->out_dtype; ea.btype = fc->btype;
+            ea.out_dtype = fc->out_dtype; ea.c_dtype = fc->c_dtype;
+            ea.btype = fc->btype; ea.bias_col = fc->bias_col;
             ea.a_scale_mode = fc->a_scale_mode; ea.b_scale_mode = fc->b_scale_mode;
             ea.beta_mode = fc->beta_mode; ea.act = fc->act; ea.fp16_cp = use_comp16;
-            r = launch3(x, x->fp8_epi, (unsigned)((m + VF_EPI_ROWS - 1) / VF_EPI_ROWS),
-                        (unsigned)((nc + VF_EPI_COLS - 1) / VF_EPI_COLS), (unsigned)nb, VF_EPI_ROWS, 0, fc->stream, &ea);
+            ea.vec4 = !use_comp16 && (m % 4 == 0) && (fc->ldd % 4 == 0) && (nb == 1 || fc->strideD % 4 == 0) &&
+                      (((uintptr_t)ea.D & (es_d == 4 ? 15u : (es_d == 2 ? 7u : 3u))) == 0);
+            const unsigned gx = ea.vec4 ? (unsigned)((m + 511) / 512)
+                                        : (unsigned)((m + VF_EPI_ROWS - 1) / VF_EPI_ROWS);
+            r = launch3(x, x->fp8_epi, gx, (unsigned)((nc + VF_EPI_COLS - 1) / VF_EPI_COLS), (unsigned)nb,
+                        VF_EPI_ROWS, 0, fc->stream, &ea);
             if (r != CUDA_SUCCESS) goto fail_fp8;
             written = 1;
         }
@@ -4494,58 +5452,86 @@ fail_fp8:
     return CUBLAS_STATUS_EXECUTION_FAILED;
 }
 
-static int parse_fp8_epilogue(uint32_t ep, int *has_bias, int *act)
-{
-    *has_bias = 0; *act = 0;
-    if (ep == CUBLASLT_EPILOGUE_DEFAULT) return 1;
-    if (ep == CUBLASLT_EPILOGUE_BIAS) { *has_bias = 1; return 1; }
-    if (ep == CUBLASLT_EPILOGUE_RELU) { *act = 1; return 1; }
-    if (ep == CUBLASLT_EPILOGUE_RELU_BIAS) { *has_bias = 1; *act = 1; return 1; }
-    if (ep == CUBLASLT_EPILOGUE_GELU) { *act = 2; return 1; }
-    if (ep == CUBLASLT_EPILOGUE_GELU_BIAS) { *has_bias = 1; *act = 2; return 1; }
-    return 0;
-}
-
 static int parse_fp8_scale_mode(const float *ptr, int32_t raw_mode, int *mode_out)
 {
-    if (!ptr) { *mode_out = 0; return 1; }
-    if (raw_mode == CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F) { *mode_out = 1; return 1; }
-    if (raw_mode == CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F) { *mode_out = 2; return 1; }
-    return 0;
+    int m = -1;
+    if (raw_mode == CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F) m = 1;
+    else if (raw_mode == CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F) m = 2;
+    else if (raw_mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F) m = 3;
+    else if (raw_mode == CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F) m = 4;
+    else return 0;
+    *mode_out = ptr ? m : 0;
+    return 1;
 }
 
-static cublasStatus_t try_fp8_lt(cublasLtHandle_t handle, cublasLtMatmulDesc_t desc, const void *alpha,
-                                 const void *A, cublasLtMatrixLayout_t Adesc, const void *B,
-                                 cublasLtMatrixLayout_t Bdesc, const void *beta, const void *C,
-                                 cublasLtMatrixLayout_t Cdesc, void *D, cublasLtMatrixLayout_t Ddesc,
-                                 cudaStream_t stream, int32_t compute, int32_t scale, int32_t type_a, int32_t type_b,
-                                 int32_t dtype_d, int *reason)
+/* Shared validator/parser for FP8 cublasLtMatmul, AlgoGetHeuristic, and AlgoCheck. */
+static int can_serve_fp8_lt(cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
+                            cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc, const void *alpha,
+                            const void *A, const void *B, const void *beta, const void *C, void *D, int check_ptrs,
+                            Fp8Call *out_fc)
 {
-    if (!cfg.fp8_tc) return FWD;
-    if (compute != CUBLAS_COMPUTE_32F && compute != CUBLAS_COMPUTE_32F_PEDANTIC && compute != CUBLAS_COMPUTE_16F)
-        return FWD;
-    if (scale != CUDA_R_32F) return FWD;
-    int out_dtype = -1;
-    if (dtype_d == CUDA_R_32F) out_dtype = 0;
-    else if (dtype_d == CUDA_R_16F) out_dtype = 1;
-    else if (dtype_d == CUDA_R_16BF) out_dtype = 2;
-    else if (dtype_d == CUDA_R_8F_E4M3) out_dtype = 3;
-    else if (dtype_d == CUDA_R_8F_E5M2) out_dtype = 4;
-    else return FWD;
+    if (!cfg.fp8_tc || !g_lt_defaults_ok || !desc || !Adesc || !Bdesc || !Ddesc) return 0;
+    int32_t compute = 0, scale = 0, type_a = 0, type_b = 0, dtype_d = 0;
+    if (!desc_read(desc, CUBLASLT_MATMUL_DESC_COMPUTE_TYPE, sizeof compute, &compute) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, sizeof scale, &scale) ||
+        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof type_a, &type_a) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof type_b, &type_b) ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof dtype_d, &dtype_d))
+        return 0;
+    if (!is_fp8_type(type_a) || !is_fp8_type(type_b)) return 0;
+    if (!is_f32_fast_compute(compute) && compute != CUBLAS_COMPUTE_16F) return 0;
+    if (scale != CUDA_R_32F) return 0;
+    const int out_dtype = map_fp8_out_dtype(dtype_d);
+    if (out_dtype < 0) return 0;
 
-    uint64_t ar = 0, ac = 0, br = 0, bc = 0, cr = 0, cc = 0, dr = 0, dc = 0;
-    int64_t ald = 0, bld = 0, cld = 0, dld = 0;
-    int32_t ctype = 0, transa = 0, transb = 0, pmode = 0, btype = -1;
+    int32_t transa = 0, transb = 0, pmode = 0, btype = -1;
     uint32_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
     const void *bias = NULL;
-    const float *sa_ptr = NULL, *sb_ptr = NULL, *sd_ptr = NULL;
+    int64_t bias_stride = 0;
+    const float *sa_ptr = NULL, *sb_ptr = NULL, *sc_ptr = NULL, *sd_ptr = NULL;
     float *amax_ptr = NULL;
     int32_t sa_raw = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
     int32_t sb_raw = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
+    int32_t sc_raw = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
     int32_t sd_raw = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
-    if (!desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSA, sizeof transa, &transa) || !op_ok(transa) ||
+
+    if (!fp8_desc_rest_default(desc) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSA, sizeof transa, &transa) || !op_ok(transa) ||
         !desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSB, sizeof transb, &transb) || !op_ok(transb) ||
-        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof ar, &ar) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, sizeof pmode, &pmode) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, sizeof epilogue, &epilogue) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, sizeof bias, &bias) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, sizeof btype, &btype))
+        return 0;
+    if (pmode != CUBLASLT_POINTER_MODE_HOST && pmode != CUBLASLT_POINTER_MODE_DEVICE) return 0;
+
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, sizeof bias_stride, &bias_stride);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sizeof sa_ptr, &sa_ptr);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sizeof sb_ptr, &sb_ptr);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_C_SCALE_POINTER, sizeof sc_ptr, &sc_ptr);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, sizeof sd_ptr, &sd_ptr);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, sizeof amax_ptr, &amax_ptr);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, sizeof sa_raw, &sa_raw);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, sizeof sb_raw, &sb_raw);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_C_SCALE_MODE, sizeof sc_raw, &sc_raw);
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_D_SCALE_MODE, sizeof sd_raw, &sd_raw);
+
+    const int beta_zero = check_ptrs && (pmode == CUBLASLT_POINTER_MODE_HOST) && beta && (*(const float *)beta == 0.0f);
+
+    int has_bias = 0, act = 0;
+    if (!parse_fp8_epilogue(epilogue, &has_bias, &act)) return 0;
+    if (check_ptrs && has_bias && !bias) return 0;
+    if (sd_raw != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F) return 0;
+    if (!beta_zero && sc_raw != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F) return 0;
+    int sa_mode = 0, sb_mode = 0;
+    if (!parse_fp8_scale_mode(sa_ptr, sa_raw, &sa_mode) || !parse_fp8_scale_mode(sb_ptr, sb_raw, &sb_mode))
+        return 0;
+
+    uint64_t ar = 0, ac = 0, br = 0, bc = 0, cr = 0, cc = 0, dr = 0, dc = 0;
+    int64_t ald = 0, bld = 0, cld = 0, dld = 0;
+    int32_t ctype = 0;
+    const int have_ctype = Cdesc && layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ctype, &ctype);
+    if (!layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof ar, &ar) ||
         !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof ac, &ac) ||
         !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof ald, &ald) ||
         !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof br, &br) ||
@@ -4554,24 +5540,7 @@ static cublasStatus_t try_fp8_lt(cublasLtHandle_t handle, cublasLtMatmulDesc_t d
         !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof dr, &dr) ||
         !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof dc, &dc) ||
         !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof dld, &dld))
-        return FWD;
-    if (Cdesc) {
-        if (!layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ctype, &ctype) ||
-            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof cr, &cr) ||
-            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof cc, &cc) ||
-            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof cld, &cld))
-            return FWD;
-        if (ctype != dtype_d || cr != dr || cc != dc) return FWD;
-    } else {
-        cr = dr; cc = dc; cld = dld;
-    }
-    const int ta0 = transa != CUBLAS_OP_N, tb0 = transb != CUBLAS_OP_N;
-    const uint64_t m0 = dr, n0 = dc, k0 = ta0 ? ar : ac;
-    if ((ta0 ? ac : ar) != m0 || (tb0 ? br : bc) != n0 || (tb0 ? bc : br) != k0) return FWD;
-    if (m0 < 1 || n0 < 1 || k0 < 1 || m0 > INT_MAX || n0 > INT_MAX || k0 > INT_MAX ||
-        ald > INT_MAX || bld > INT_MAX || cld > INT_MAX || dld > INT_MAX)
-        return FWD;
-    if (!handle || !alpha || !beta || !A || !B || !D) return FWD;
+        return 0;
 
     int32_t ordA = 0, ordB = 0, ordC = 0, ordD = 0;
     int32_t bA = 1, bB = 1, bC = 1, bD = 1;
@@ -4579,49 +5548,68 @@ static cublasStatus_t try_fp8_lt(cublasLtHandle_t handle, cublasLtMatmulDesc_t d
     if (!layout_rest_allow_order_batch(Adesc, &ordA, &bA, &sA) ||
         !layout_rest_allow_order_batch(Bdesc, &ordB, &bB, &sB) ||
         !layout_rest_allow_order_batch(Ddesc, &ordD, &bD, &sD))
-        return FWD;
-    if (Cdesc) {
-        if (!layout_rest_allow_order_batch(Cdesc, &ordC, &bC, &sC)) return FWD;
-        if (ordC != ordD || bC != bD) return FWD;
-    } else {
-        ordC = ordD; bC = bD; sC = sD;
-    }
-    if (bA != bD || bB != bD) return FWD;
-    if (!fp8_desc_rest_default(desc) || !desc_read(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, sizeof pmode, &pmode) ||
-        !desc_read(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, sizeof epilogue, &epilogue) ||
-        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, sizeof bias, &bias) ||
-        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, sizeof btype, &btype))
-        return FWD;
-    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, sizeof sa_ptr, &sa_ptr);
-    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, sizeof sb_ptr, &sb_ptr);
-    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, sizeof sd_ptr, &sd_ptr);
-    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, sizeof amax_ptr, &amax_ptr);
-    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, sizeof sa_raw, &sa_raw);
-    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, sizeof sb_raw, &sb_raw);
-    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_D_SCALE_MODE, sizeof sd_raw, &sd_raw);
+        return 0;
+    if (bA != bD || bB != bD) return 0;
 
-    int has_bias = 0, act = 0;
-    if (!parse_fp8_epilogue(epilogue, &has_bias, &act)) return FWD;
-    if (has_bias && (!bias || ordD == CUBLASLT_ORDER_ROW)) return FWD;
-    if (sd_ptr && sd_raw != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F) return FWD;
-    int sa_mode = 0, sb_mode = 0;
-    if (!parse_fp8_scale_mode(sa_ptr, sa_raw, &sa_mode) || !parse_fp8_scale_mode(sb_ptr, sb_raw, &sb_mode))
-        return FWD;
-    if (pmode != CUBLASLT_POINTER_MODE_HOST && pmode != CUBLASLT_POINTER_MODE_DEVICE) return FWD;
+    int c_dtype = 0;
+    if (Cdesc && !beta_zero) {
+        if (!have_ctype ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof cr, &cr) ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof cc, &cc) ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof cld, &cld) ||
+            !layout_rest_allow_order_batch(Cdesc, &ordC, &bC, &sC))
+            return 0;
+        c_dtype = map_fp8_out_dtype(ctype);
+        if (c_dtype < 0 || cr != dr || cc != dc || ordC != ordD || bC != bD) return 0;
+        if (cld > INT_MAX || cld < (int64_t)(ordC == CUBLASLT_ORDER_COL ? cr : cc)) return 0;
+    } else {
+        cr = dr; cc = dc; cld = dld; ordC = ordD; bC = bD; sC = sD;
+        c_dtype = have_ctype ? map_fp8_out_dtype(ctype) : 0;
+        if (c_dtype < 0) c_dtype = 0;
+    }
+
+    const int ta0 = transa != CUBLAS_OP_N, tb0 = transb != CUBLAS_OP_N;
+    const uint64_t m0 = dr, n0 = dc, k0 = ta0 ? ar : ac;
+    if ((ta0 ? ac : ar) != m0 || (tb0 ? br : bc) != n0 || (tb0 ? bc : br) != k0) return 0;
+    if (m0 < 1 || n0 < 1 || k0 < 1 || m0 > INT_MAX || n0 > INT_MAX || k0 > INT_MAX ||
+        ald > INT_MAX || bld > INT_MAX || dld > INT_MAX)
+        return 0;
     if (ald < (int64_t)(ordA == CUBLASLT_ORDER_COL ? ar : ac) ||
         bld < (int64_t)(ordB == CUBLASLT_ORDER_COL ? br : bc) ||
-        cld < (int64_t)(ordC == CUBLASLT_ORDER_COL ? cr : cc) ||
         dld < (int64_t)(ordD == CUBLASLT_ORDER_COL ? dr : dc))
-        return FWD;
+        return 0;
 
-    Ctx *x = NULL;
-    if (context_check(handle, (CUstream)stream, API_LT, &x)) return FWD;
+    int mapped_bt = -1;
+    if (has_bias) {
+        const int32_t bt = (btype != -1)
+                               ? btype
+                               : (is_fp8_type(dtype_d)
+                                      ? ((have_ctype && ctype == CUDA_R_16BF) ? CUDA_R_16BF : CUDA_R_16F)
+                                      : dtype_d);
+        if (bt == CUDA_R_32F) mapped_bt = 0;
+        else if (bt == CUDA_R_16BF) mapped_bt = 1;
+        else if (bt == CUDA_R_16F) mapped_bt = 2;
+        else if (bt == CUDA_R_8F_E4M3) mapped_bt = 3;
+        else if (bt == CUDA_R_8F_E5M2) mapped_bt = 4;
+        else return 0;
+    }
+
+    if (!check_ptrs) return 1;
+    if (!alpha || !beta || !A || !B || !D) return 0;
 
     Fp8Call fc;
     memset(&fc, 0, sizeof fc);
-    fc.x = x; fc.stream = (CUstream)stream;
-    fc.batch = bD; fc.out_dtype = out_dtype; fc.act = act;
-    fc.scale_d = sd_ptr; fc.amax_d = amax_ptr;
+    fc.batch = bD;
+    fc.out_dtype = out_dtype;
+    fc.c_dtype = c_dtype;
+    fc.act = act;
+    fc.scale_c = beta_zero ? NULL : sc_ptr;
+    fc.scale_d = sd_ptr;
+    fc.amax_d = amax_ptr;
+    fc.bias = bias;
+    fc.bias_stride = bias_stride;
+    fc.btype = mapped_bt;
+    fc.bias_col = (ordD == CUBLASLT_ORDER_ROW);
     if (ordD == CUBLASLT_ORDER_COL) {
         fc.m = (int)m0; fc.n = (int)n0; fc.k = (int)k0;
         fc.A = (const unsigned char *)A; fc.lda = ald; fc.strideA = sA;
@@ -4644,27 +5632,180 @@ static cublasStatus_t try_fp8_lt(cublasLtHandle_t handle, cublasLtMatmulDesc_t d
         fc.scale_a = sb_ptr; fc.a_scale_mode = sb_mode;
         fc.scale_b = sa_ptr; fc.b_scale_mode = sa_mode;
     }
-    fc.C = C; fc.ldc = cld; fc.strideC = sC;
+    fc.C = beta_zero ? NULL : C;
+    fc.ldc = cld; fc.strideC = sC;
     fc.D = D; fc.ldd = dld; fc.strideD = sD;
-    fc.bias = bias; fc.btype = -1;
-    if (has_bias) {
-        const int32_t bt = (btype == -1) ? dtype_d : btype;
-        if (bt == CUDA_R_32F) fc.btype = 0;
-        else if (bt == CUDA_R_16BF) fc.btype = 1;
-        else if (bt == CUDA_R_16F) fc.btype = 2;
-        else return FWD;
-    }
+
     if (pmode == CUBLASLT_POINTER_MODE_HOST) {
         fc.alpha = *(const float *)alpha;
         fc.beta = *(const float *)beta;
-        if (fc.beta != 0.0f && !C) return FWD;
+        if (fc.beta != 0.0f && (!C || !Cdesc)) return 0;
         fc.beta_mode = fc.beta != 0.0f;
     } else {
+        if (!C || !Cdesc) return 0;
         fc.alpha_p = (const float *)alpha;
         fc.beta_p = (const float *)beta;
         fc.beta_mode = 2;
     }
+    *out_fc = fc;
+    return 1;
+}
+
+static cublasStatus_t try_fp8_lt(cublasLtHandle_t handle, cublasLtMatmulDesc_t desc, const void *alpha,
+                                 const void *A, cublasLtMatrixLayout_t Adesc, const void *B,
+                                 cublasLtMatrixLayout_t Bdesc, const void *beta, const void *C,
+                                 cublasLtMatrixLayout_t Cdesc, void *D, cublasLtMatrixLayout_t Ddesc,
+                                 cudaStream_t stream, int *reason)
+{
+    if (!handle) return FWD;
+    Fp8Call fc;
+    if (!can_serve_fp8_lt(desc, Adesc, Bdesc, Cdesc, Ddesc, alpha, A, B, beta, C, D, 1, &fc)) return FWD;
+    Ctx *x = NULL;
+    if (context_check(handle, (CUstream)stream, API_LT, &x)) return FWD;
+    fc.x = x;
+    fc.stream = (CUstream)stream;
     return run_fp8_tc(&fc, reason);
+}
+
+/* Fast-mode BF16 cublasLtMatmul handler for batched (BATCH_COUNT > 1), ORDER_ROW, RELU/GELU, C==NULL(beta==0),
+ * and CUBLAS_COMPUTE_32F_FAST_* descriptors (never active in strict !cfg.tc_fast or verify mode). */
+static cublasStatus_t try_bf16_fast_lt(cublasLtHandle_t handle, cublasLtMatmulDesc_t desc, const void *alpha,
+                                       const void *A, cublasLtMatrixLayout_t Adesc, const void *B,
+                                       cublasLtMatrixLayout_t Bdesc, const void *beta, const void *C,
+                                       cublasLtMatrixLayout_t Cdesc, void *D, cublasLtMatrixLayout_t Ddesc,
+                                       cudaStream_t stream, int32_t compute, int32_t scale, int32_t dtype_d,
+                                       int *reason)
+{
+    if (!cfg.tc || !cfg.tc_fast || cfg.verify || !handle) return FWD;
+    if (!is_f32_fast_compute(compute) || scale != CUDA_R_32F) return FWD;
+    if (dtype_d != CUDA_R_16BF && dtype_d != CUDA_R_32F) return FWD;
+
+    int32_t transa = 0, transb = 0, pmode = 0, btype = -1;
+    uint32_t epilogue = CUBLASLT_EPILOGUE_DEFAULT;
+    const void *bias = NULL;
+    int64_t bias_stride = 0;
+    if (!desc_rest_default_fast(desc) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSA, sizeof transa, &transa) || !op_ok(transa) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_TRANSB, sizeof transb, &transb) || !op_ok(transb) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, sizeof pmode, &pmode) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, sizeof epilogue, &epilogue) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, sizeof bias, &bias) ||
+        !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, sizeof btype, &btype))
+        return FWD;
+    (void)desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, sizeof bias_stride, &bias_stride);
+    if (pmode != CUBLASLT_POINTER_MODE_HOST && pmode != CUBLASLT_POINTER_MODE_DEVICE) return FWD;
+    if (!alpha || !beta || !A || !B || !D) return FWD;
+
+    int has_bias = 0, act = 0;
+    if (!parse_fp8_epilogue(epilogue, &has_bias, &act)) return FWD;
+    if (has_bias && !bias) return FWD;
+    const int beta_zero = (pmode == CUBLASLT_POINTER_MODE_HOST) && (*(const float *)beta == 0.0f);
+
+    uint64_t ar = 0, ac = 0, br = 0, bc = 0, cr = 0, cc = 0, dr = 0, dc = 0;
+    int64_t ald = 0, bld = 0, cld = 0, dld = 0;
+    int32_t ctype = dtype_d;
+    if (!layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof ar, &ar) ||
+        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof ac, &ac) ||
+        !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof ald, &ald) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof br, &br) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof bc, &bc) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof bld, &bld) ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof dr, &dr) ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof dc, &dc) ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof dld, &dld))
+        return FWD;
+
+    int32_t ordA = 0, ordB = 0, ordC = 0, ordD = 0;
+    int32_t bA = 1, bB = 1, bC = 1, bD = 1;
+    int64_t sA = 0, sB = 0, sC = 0, sD = 0;
+    if (!layout_rest_allow_order_batch(Adesc, &ordA, &bA, &sA) ||
+        !layout_rest_allow_order_batch(Bdesc, &ordB, &bB, &sB) ||
+        !layout_rest_allow_order_batch(Ddesc, &ordD, &bD, &sD))
+        return FWD;
+    if (bA != bD || bB != bD) return FWD;
+
+    if (Cdesc && !beta_zero) {
+        if (!layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ctype, &ctype) ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof cr, &cr) ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_COLS, sizeof cc, &cc) ||
+            !layout_read(Cdesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof cld, &cld) ||
+            !layout_rest_allow_order_batch(Cdesc, &ordC, &bC, &sC))
+            return FWD;
+        if (ctype != dtype_d || cr != dr || cc != dc || ordC != ordD || bC != bD) return FWD;
+        if (cld > INT_MAX || cld < (int64_t)(ordC == CUBLASLT_ORDER_COL ? cr : cc)) return FWD;
+    } else if (!Cdesc && !beta_zero) {
+        return FWD;
+    } else {
+        cr = dr; cc = dc; cld = dld; ordC = ordD; bC = bD; sC = sD;
+    }
+
+    /* Leave plain col-major single-batch CUBLAS_COMPUTE_32F default/bias calls to the main LtMatmul path below. */
+    if (bD == 1 && ordA == CUBLASLT_ORDER_COL && ordB == CUBLASLT_ORDER_COL && ordD == CUBLASLT_ORDER_COL &&
+        compute == CUBLAS_COMPUTE_32F && act == 0 && Cdesc != NULL && (!has_bias || btype == -1 || btype == dtype_d)) {
+        return FWD;
+    }
+
+    const int ta0 = transa != CUBLAS_OP_N, tb0 = transb != CUBLAS_OP_N;
+    const uint64_t m0 = dr, n0 = dc, k0 = ta0 ? ar : ac;
+    if ((ta0 ? ac : ar) != m0 || (tb0 ? br : bc) != n0 || (tb0 ? bc : br) != k0) return FWD;
+    if (m0 < 1 || n0 < 1 || k0 < VF_MIN_K || k0 > 131072 || m0 > INT_MAX || n0 > INT_MAX ||
+        ald > INT_MAX || bld > INT_MAX || dld > INT_MAX)
+        return FWD;
+    if (ald < (int64_t)(ordA == CUBLASLT_ORDER_COL ? ar : ac) ||
+        bld < (int64_t)(ordB == CUBLASLT_ORDER_COL ? br : bc) ||
+        dld < (int64_t)(ordD == CUBLASLT_ORDER_COL ? dr : dc))
+        return FWD;
+
+    int mapped_bt = -1;
+    if (has_bias) {
+        const int32_t bt = (btype == -1) ? dtype_d : btype;
+        if (bt == CUDA_R_32F) mapped_bt = 0;
+        else if (bt == CUDA_R_16BF) mapped_bt = 1;
+        else if (bt == CUDA_R_16F) mapped_bt = 2;
+        else return FWD;
+    }
+
+    Ctx *x = NULL;
+    if (context_check(handle, (CUstream)stream, API_LT, &x)) return FWD;
+
+    Call c;
+    memset(&c, 0, sizeof c);
+    c.api = API_LT; c.x = x; c.handle = handle; c.stream = (CUstream)stream;
+    c.k = (int)k0;
+    long long use_sA = 0, use_sB = 0;
+    if (ordD == CUBLASLT_ORDER_COL) {
+        c.m = (int)m0; c.n = (int)n0;
+        c.A = (const unsigned short *)A; c.lda = ald; use_sA = sA;
+        c.B = (const unsigned short *)B; c.ldb = bld; use_sB = sB;
+        c.opA = (ordA == CUBLASLT_ORDER_COL) ? ta0 : !ta0;
+        c.opB = (ordB == CUBLASLT_ORDER_COL) ? tb0 : !tb0;
+    } else {
+        const int ta1 = !tb0, tb1 = !ta0;
+        c.m = (int)n0; c.n = (int)m0;
+        c.A = (const unsigned short *)B; c.lda = bld; use_sA = sB;
+        c.B = (const unsigned short *)A; c.ldb = ald; use_sB = sA;
+        c.opA = (ordB == CUBLASLT_ORDER_COL) ? ta1 : !ta1;
+        c.opB = (ordA == CUBLASLT_ORDER_COL) ? tb1 : !tb1;
+    }
+    c.o.C = beta_zero ? NULL : C;
+    c.o.ldc = cld;
+    c.o.D = D;
+    c.o.ldd = dld;
+    c.o.dtype = dtype_d == CUDA_R_16BF;
+    c.o.bias = bias;
+    c.o.btype = mapped_bt;
+    c.o.bias_col = (ordD == CUBLASLT_ORDER_ROW);
+    if (pmode == CUBLASLT_POINTER_MODE_HOST) {
+        const float a = *(const float *)alpha, b = *(const float *)beta;
+        if (a == 0.0f) return FWD;
+        if (b != 0.0f && !C) return FWD;
+        c.o.alpha = a; c.o.beta = b; c.o.beta_mode = b != 0.0f;
+    } else {
+        if (!C) return FWD;
+        c.o.alpha_p = alpha; c.o.beta_p = beta; c.o.beta_mode = 2;
+    }
+    atomic_fetch_add_explicit(&st_bf16[API_LT], 1, memory_order_relaxed);
+    return run_tc_batched_ex(&c, bD, use_sA, use_sB, sC, sD, bias_stride, NULL, NULL, NULL, NULL, act, reason);
 }
 
 EXPORT cublasStatus_t vf_bf16_cublasLtMatmulAlgoGetHeuristic(
@@ -4674,20 +5815,21 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmulAlgoGetHeuristic(
     cublasLtMatmulHeuristicResult_t heuristicResultsArray[], int *returnAlgoCount)
 {
     pthread_once(&g_lt_once, lt_defaults);
-    if (cfg.fp8_tc && g_lt_defaults_ok && operationDesc && Adesc && Bdesc && Ddesc &&
+    if (g_lt_defaults_ok && operationDesc && Adesc && Bdesc && Ddesc &&
         requestedAlgoCount > 0 && heuristicResultsArray && returnAlgoCount) {
-        int32_t ta = 0, tb = 0, td = 0, comp = 0, sc = 0;
-        if (layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ta, &ta) &&
-            layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof tb, &tb) &&
-            layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof td, &td) &&
-            is_fp8_type(ta) && is_fp8_type(tb) &&
-            desc_read(operationDesc, CUBLASLT_MATMUL_DESC_COMPUTE_TYPE, sizeof comp, &comp) &&
-            desc_read(operationDesc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, sizeof sc, &sc) &&
-            (comp == CUBLAS_COMPUTE_32F || comp == CUBLAS_COMPUTE_32F_PEDANTIC || comp == CUBLAS_COMPUTE_16F) &&
-            sc == CUDA_R_32F &&
-            (td == CUDA_R_32F || td == CUDA_R_16F || td == CUDA_R_16BF || is_fp8_type(td))) {
+        if (can_serve_fp8_lt(operationDesc, Adesc, Bdesc, Cdesc, Ddesc, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL)) {
             memset(&heuristicResultsArray[0], 0, sizeof heuristicResultsArray[0]);
-            heuristicResultsArray[0].algo.data[0] = 0x5646465038544301ULL; /* "VFFP8TC\x01" */
+            heuristicResultsArray[0].algo.data[0] = VF_ALGO_MAGIC_FP8;
+            heuristicResultsArray[0].workspaceSize = 0;
+            heuristicResultsArray[0].state = CUBLAS_STATUS_SUCCESS;
+            heuristicResultsArray[0].wavesCount = 1.0f;
+            *returnAlgoCount = 1;
+            return CUBLAS_STATUS_SUCCESS;
+        }
+        if (can_serve_int8_lt(operationDesc, Adesc, Bdesc, Cdesc, Ddesc, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL,
+                              NULL, NULL, NULL, NULL, NULL)) {
+            memset(&heuristicResultsArray[0], 0, sizeof heuristicResultsArray[0]);
+            heuristicResultsArray[0].algo.data[0] = VF_ALGO_MAGIC_I8;
             heuristicResultsArray[0].workspaceSize = 0;
             heuristicResultsArray[0].state = CUBLAS_STATUS_SUCCESS;
             heuristicResultsArray[0].wavesCount = 1.0f;
@@ -4697,6 +5839,44 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmulAlgoGetHeuristic(
     }
     return cb.LtAlgoGetHeuristic(lightHandle, operationDesc, Adesc, Bdesc, Cdesc, Ddesc, preference,
                                  requestedAlgoCount, heuristicResultsArray, returnAlgoCount);
+}
+
+EXPORT cublasStatus_t vf_bf16_cublasLtMatmulAlgoCheck(
+    cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t operationDesc, cublasLtMatrixLayout_t Adesc,
+    cublasLtMatrixLayout_t Bdesc, cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc,
+    const cublasLtMatmulAlgo_t *algo, cublasLtMatmulHeuristicResult_t *result)
+{
+    pthread_once(&g_lt_once, lt_defaults);
+    if (g_lt_defaults_ok && algo && result && operationDesc && Adesc && Bdesc && Ddesc) {
+        if (algo->data[0] == VF_ALGO_MAGIC_FP8) {
+            memset(result, 0, sizeof *result);
+            result->algo = *algo;
+            if (can_serve_fp8_lt(operationDesc, Adesc, Bdesc, Cdesc, Ddesc, NULL, NULL, NULL, NULL, NULL, NULL, 0,
+                                 NULL)) {
+                result->workspaceSize = 0;
+                result->state = CUBLAS_STATUS_SUCCESS;
+                result->wavesCount = 1.0f;
+                return CUBLAS_STATUS_SUCCESS;
+            }
+            result->state = CUBLAS_STATUS_NOT_SUPPORTED;
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        }
+        if (algo->data[0] == VF_ALGO_MAGIC_I8) {
+            memset(result, 0, sizeof *result);
+            result->algo = *algo;
+            if (can_serve_int8_lt(operationDesc, Adesc, Bdesc, Cdesc, Ddesc, NULL, NULL, NULL, NULL, NULL, NULL, 0,
+                                  NULL, NULL, NULL, NULL, NULL, NULL)) {
+                result->workspaceSize = 0;
+                result->state = CUBLAS_STATUS_SUCCESS;
+                result->wavesCount = 1.0f;
+                return CUBLAS_STATUS_SUCCESS;
+            }
+            result->state = CUBLAS_STATUS_NOT_SUPPORTED;
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        }
+    }
+    if (!cb.LtAlgoCheck) return CUBLAS_STATUS_NOT_SUPPORTED;
+    return cb.LtAlgoCheck(lightHandle, operationDesc, Adesc, Bdesc, Cdesc, Ddesc, algo, result);
 }
 
 EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMatmulDesc_t desc, const void *alpha,
@@ -4713,7 +5893,6 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     Layout la, lb, lc, ld;
     if (!g_lt_defaults_ok) goto forward;
     reason = R_ARGS;
-    /* No C descriptor: 12.9 does not accept it (it faults), so neither does this path. */
     if (!desc || !Adesc || !Bdesc || !Ddesc) goto forward;
     if (CONTROL("lt-scan-first")) { /* every attribute read before any decision (the host test counts reads) */
         layout_rest(Adesc, &la);
@@ -4732,17 +5911,22 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
         goto forward;
     if (is_fp8_type(la.type) && is_fp8_type(lb.type) && cfg.fp8_tc) {
         const cublasStatus_t sf8 = try_fp8_lt(handle, desc, alpha, A, Adesc, B, Bdesc, beta, C, Cdesc, D, Ddesc,
-                                              stream, compute, scale, la.type, lb.type, ld.type, &reason);
+                                              stream, &reason);
         if (sf8 != FWD) return sf8;
         goto forward;
     }
-    if (!Cdesc) goto forward;
     if (la.type == CUDA_R_8I && lb.type == CUDA_R_8I && cfg.int8_tc) {
         const cublasStatus_t s8 = try_int8_lt(handle, desc, alpha, A, Adesc, B, Bdesc, beta, C, Cdesc, D, Ddesc,
-                                              stream, compute, scale, ld.type, &reason);
+                                              stream, &reason);
         if (s8 != FWD) return s8;
         goto forward;
     }
+    if (la.type == CUDA_R_16BF && lb.type == CUDA_R_16BF && cfg.tc && cfg.tc_fast && !cfg.verify) {
+        const cublasStatus_t sbf = try_bf16_fast_lt(handle, desc, alpha, A, Adesc, B, Bdesc, beta, C, Cdesc, D, Ddesc,
+                                                    stream, compute, scale, ld.type, &reason);
+        if (sbf != FWD) return sbf;
+    }
+    if (!Cdesc) goto forward;
     /* Optional global FP16 accumulation (VF_CUBLAS_FP16_ACC=1) upgrades plain FP16 cublasLtMatmul to volta_h884gemm. */
     if (cfg.fp16_acc && !cfg.safe && (compute == CUBLAS_COMPUTE_32F || compute == CUDA_R_32F) &&
         scale == CUDA_R_32F && la.type == CUDA_R_16F && lb.type == CUDA_R_16F && ld.type == CUDA_R_16F && alpha &&
@@ -4921,8 +6105,8 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     if (s != FWD) return s;
 forward:
     atomic_fetch_add_explicit(&st_fwd[api][reason], 1, memory_order_relaxed);
-    return cb.LtMatmul(handle, desc, alpha, A, Adesc, B, Bdesc, beta, C, Cdesc, D, Ddesc, algo, workspace,
-                       workspaceSizeInBytes, stream);
+    return cb.LtMatmul(handle, desc, alpha, A, Adesc, B, Bdesc, beta, C, Cdesc, D, Ddesc,
+                       is_vf_synthetic_algo(algo) ? NULL : algo, workspace, workspaceSizeInBytes, stream);
 }
 
 #ifdef VF_BF16_TEST

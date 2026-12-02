@@ -125,6 +125,10 @@ pub struct Policy {
     pub pair_trans_b: bool,
     /// Intra-basic-block DAG local list scheduler for translated SASS (`VF_LIST_SCHEDULE=0` or `VF_SAFE=1` disables it).
     pub list_schedule: bool,
+    /// SESE zero-inner-spill cold-register frame parking for translated low-CTA SASS kernels (`VF_COMPACT_OCCUPANCY=0` or `VF_SAFE=1` disables it).
+    pub compact_occupancy: bool,
+    /// Bit-exact split-octet `HMMA.884.F32.F16` tensor-core lowering for non-saturating `IMMA` in translated SASS (`VF_SASS_INT8_TC=0` or `VF_SAFE=1` disables it).
+    pub int8_sass_tc: bool,
     /// Where the translation of machine code takes its registers (`VF_BORROW`; the values are
     /// those of `vf_sass::translate::Options::borrow`). The default, 7: above the program's
     /// wherever that translates, and for a kernel refused for want of registers, among the
@@ -287,6 +291,8 @@ impl Default for Policy {
             ampere_extended: false,
             pair_trans_b: false,
             list_schedule: false,
+            compact_occupancy: false,
+            int8_sass_tc: false,
             borrow: vf_sass::translate::BORROW_DEFAULT,
             keep_sources: false,
             safe: false,
@@ -551,6 +557,10 @@ impl Policy {
             self.lowering.bf16_ptx_tc = false;
             turned_off.push("VF_BF16_PTX_TC=1");
         }
+        if self.lowering.bf16_fast_tc {
+            self.lowering.bf16_fast_tc = false;
+            turned_off.push("VF_BF16_FAST_TC=1");
+        }
         if self.lowering.int8_tc {
             self.lowering.int8_tc = false;
             turned_off.push("VF_PTX_INT8_TC");
@@ -594,6 +604,14 @@ impl Policy {
         if self.list_schedule {
             self.list_schedule = false;
             turned_off.push("VF_LIST_SCHEDULE");
+        }
+        if self.compact_occupancy {
+            self.compact_occupancy = false;
+            turned_off.push("VF_COMPACT_OCCUPANCY");
+        }
+        if self.int8_sass_tc {
+            self.int8_sass_tc = false;
+            turned_off.push("VF_SASS_INT8_TC");
         }
         if self.pairs {
             self.pairs = false;
@@ -650,11 +668,16 @@ impl Policy {
         if let Ok(value) = std::env::var("VF_BF16_PTX_TC") {
             self.lowering.bf16_ptx_tc = value == "1";
         }
+        if let Ok(value) = std::env::var("VF_BF16_FAST_TC") {
+            self.lowering.bf16_fast_tc = value == "1";
+        }
         self.lowering.pair_trans_b =
             self.lowering.pairs && std::env::var("VF_PAIR_TRANS_B").map_or(true, |v| v != "0");
         self.pair_trans_b = self.pairs && std::env::var("VF_PAIR_TRANS_B").map_or(true, |v| v != "0");
         self.ampere_extended = std::env::var("VF_AMPERE_EXTENDED").map_or(true, |v| v != "0");
         self.list_schedule = std::env::var("VF_LIST_SCHEDULE").map_or(true, |v| v != "0");
+        self.compact_occupancy = std::env::var("VF_COMPACT_OCCUPANCY").is_ok_and(|v| v == "1");
+        self.int8_sass_tc = std::env::var("VF_SASS_INT8_TC").map_or(true, |v| v != "0");
         if let Ok(value) = std::env::var("VF_BORROW") {
             self.borrow = vf_sass::translate::borrow_from(Some(&value));
         }
@@ -777,6 +800,10 @@ impl Policy {
 
     /// Translate one image of the selected architecture into machine code for the device.
     fn translate_cubin(&self, cubin: &[u8], sm: u32) -> Result<Translation, String> {
+        self.translate_cubin_inner(cubin, sm, None)
+    }
+
+    fn translate_cubin_inner(&self, cubin: &[u8], sm: u32, only_kernel: Option<&str>) -> Result<Translation, String> {
         if fatbin::cubin_sm(cubin) != Some(sm) {
             return Err(format!("the cubin header does not match sm_{sm}"));
         }
@@ -788,6 +815,10 @@ impl Policy {
             ampere_extended: self.ampere_extended,
             pair_trans_b: self.pair_trans_b,
             list_schedule: self.list_schedule,
+            compact_occupancy: self.compact_occupancy,
+            int8_sass_tc: self.int8_sass_tc,
+            threads: if only_kernel.is_some() { 1 } else { adapt_threads() },
+            only_kernel: only_kernel.map(str::to_owned),
         };
         let translated = vf_sass::translate::translate_with_options(cubin, false, &opts)?;
         let (mut refused, mut emulated) = (Vec::new(), Vec::new());
@@ -869,6 +900,31 @@ impl Policy {
                 .unwrap_or_else(|| Adapted::unchanged(Outcome::NeedsTranslation { lowest_sm: sm })),
             Some(sm) => Adapted::unchanged(Outcome::NeedsTranslation { lowest_sm: sm }),
             None => Adapted::unchanged(Outcome::Unknown),
+        }
+    }
+
+    /// Adapt a cubin, translating only the call-graph connected component of `kernel` when SASS
+    /// machine code is translated (unrequested functions become valid `sm_70` trap stubs).
+    pub fn adapt_cubin_for_kernel(&self, cubin: &[u8], kernel: &str) -> Adapted {
+        match fatbin::cubin_sm(cubin) {
+            Some(sm) if self.runs(sm) => Adapted::unchanged(Outcome::Native),
+            Some(sm) if self.translatable(sm) => match self.translate_cubin_inner(cubin, sm, Some(kernel)) {
+                Ok(translation) => Adapted {
+                    outcome: Outcome::Translated {
+                        entries: 1,
+                        from_sm: sm,
+                        functions: translation.functions,
+                        refused: translation.refused,
+                        emulated: translation.emulated,
+                        over_budget: translation.over_budget,
+                        stubs: translation.stubs,
+                        paired: translation.paired,
+                    },
+                    image: Some(translation.cubin),
+                },
+                Err(reason) => Adapted::unchanged(Outcome::NotTranslated { from_sm: sm, reason }),
+            },
+            _ => self.adapt_cubin(cubin),
         }
     }
 
@@ -1950,7 +2006,7 @@ mod tests {
             from_sm: 75,
             functions: 7,
             refused: vec![],
-            emulated: vec![added("warp_sum", 1), added("block_sum", 3)],
+            emulated: vec![added("warp_sum", 1), added("block_sum", 2)],
             over_budget: false,
             stubs: Stubs::default(),
             paired: vec![],
@@ -3677,10 +3733,11 @@ mod tests {
             policy
         };
         // Each switch whose results are not bit-identical to the default's: put back, and named.
-        let changing: [(&str, Change); 11] = [
+        let changing: [(&str, Change); 14] = [
             ("VF_BF16_TC_GROUPS=1", &|p| p.lowering.bf16_tc_groups = true),
             ("VF_BF16_TC_TILES=1", &|p| p.lowering.bf16_tc_tiles = true),
             ("VF_BF16_PTX_TC=1", &|p| p.lowering.bf16_ptx_tc = true),
+            ("VF_BF16_FAST_TC=1", &|p| p.lowering.bf16_fast_tc = true),
             ("VF_PTX_INT8_TC", &|p| p.lowering.int8_tc = true),
             ("VF_BF16_COLUMN=tree", &|p| p.lowering.bf16_column = Bf16Column::Tree),
             ("VF_BF16_ROW=tree", &|p| p.lowering.bf16_row = Bf16Row::Tree),
@@ -3689,6 +3746,8 @@ mod tests {
             ("VF_PAIR_TRANS_B", &|p| { p.lowering.pair_trans_b = true; p.pair_trans_b = true; }),
             ("VF_AMPERE_EXTENDED", &|p| p.ampere_extended = true),
             ("VF_LIST_SCHEDULE", &|p| p.list_schedule = true),
+            ("VF_COMPACT_OCCUPANCY", &|p| p.compact_occupancy = true),
+            ("VF_SASS_INT8_TC", &|p| p.int8_sass_tc = true),
         ];
         for (name, change) in changing {
             let mut policy = with(change);
@@ -3829,5 +3888,32 @@ mod tests {
         ));
         force.make_safe();
         assert_eq!(force.adapt_fatbin(&native).unwrap().outcome, Outcome::Native);
+    }
+
+    #[test]
+    fn adapt_cubin_for_kernel_translates_only_requested_component() {
+        let fat = fatbin::parse(ELF70_ELF75_PTX70).unwrap();
+        let cubin = fat.entries[1].stored;
+        let full = Policy::default().adapt_cubin(cubin);
+        let single = Policy::default().adapt_cubin_for_kernel(cubin, "warp_sum");
+        let Outcome::Translated {
+            functions: 7,
+            refused,
+            emulated,
+            ..
+        } = &single.outcome
+        else {
+            panic!("{:?}", single.outcome);
+        };
+        assert_eq!(refused.len(), 6, "6 unrequested kernels must be stubbed");
+        assert!(!refused.iter().any(|r| r.kernel == "warp_sum"));
+        assert_eq!(emulated.len(), 1);
+        assert_eq!(emulated[0].kernel, "warp_sum");
+        // Verify `.text.warp_sum` bytes match the full cubin translation byte-for-byte!
+        let elf_full = vf_sass::elf::Elf::parse(&full.image.unwrap()).unwrap();
+        let elf_single = vf_sass::elf::Elf::parse(&single.image.unwrap()).unwrap();
+        let s_full = elf_full.section(".text.warp_sum").unwrap();
+        let s_single = elf_single.section(".text.warp_sum").unwrap();
+        assert_eq!(elf_full.sections[s_full].data, elf_single.sections[s_single].data);
     }
 }

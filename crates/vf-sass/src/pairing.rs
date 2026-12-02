@@ -35,7 +35,9 @@ pub enum State {
 }
 
 /// The names of the values kept from the entry of the function for pairs.
-pub const ROW_KEPT: &[&str] = &["kA", "kA2", "kB", "kB2", "kBT", "cB", "pi", "inv"];
+pub const ROW_KEPT: &[&str] = &[
+    "kA", "kA2", "kB", "kB2", "kBT", "cB", "kRA", "kB_s2", "kB2_s2", "kBT_s2", "pi", "inv",
+];
 
 // ---- Plan ----
 
@@ -58,7 +60,7 @@ pub enum RowLayout {
     /// `LDSM.x4` without escape when `rd+2..rd+3` is clobbered while `q=0` is still live:
     /// by-half layout (`half=0` of `q=0..2` in `rd..rd+4`, `half=1` of `q=0..2` in `rows_at[rd]..+4`).
     Pair4Half,
-    /// `LDSM.x2` with escape: `q=0` in `rows_at[rd]..+4` (4-aligned).
+    /// `LDSM.x2` with escape (or register-resident `A`): `q=0` in `rows_at[rd]..+4` (4-aligned).
     Copy4,
     /// `LDSM.x4` with escape or mixed x2/x4 on `rd`: `q=0..2` in `rows_at[rd]..+8`.
     Copy8,
@@ -79,6 +81,25 @@ pub enum LoadRole {
     A,
     B,
     BT,
+    /// Stride-2 `B` (`(b0+0, b0+2)` and `(b0+1, b0+3)`) from `LDSM.x4` feeding `HMMA.16816`.
+    B2,
+    /// Stride-2 transposed `BT` (`(b0+0, b0+2)` and `(b0+1, b0+3)`) from `LDSM.MT88.4` feeding `HMMA.16816`.
+    BT2,
+}
+
+/// A lane-wise scalar ALU op (`FMUL`, `FADD`, `FFMA`, `MOV`) commuting with `State::Q`.
+#[derive(Debug, Clone)]
+pub struct CommuteEntry {
+    /// `(operand_name, src_reg)` pairs whose non-uniform scalar register must be shuffled via `pi`.
+    pub scales: Vec<(&'static str, u32)>,
+}
+
+/// A register-to-register copy (`MOV` / `IMAD Rd, RZ, RZ, Rc`) forwarding word `k` of `src_rd` -> `dst_rd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyEntry {
+    pub dst_rd: u32,
+    pub src_rd: u32,
+    pub k: u32,
 }
 
 /// A product-of-a-pair entry in the plan.
@@ -88,7 +109,7 @@ pub struct SiteEntry {
     pub partner: usize,
     pub x: u32,
     pub y: u32,
-    /// The accumulator of the product whose B register is the even one (None for zero).
+    /// The accumulator of the product whose B register is the first of the pair (None for zero).
     pub cx: Option<u32>,
     /// The accumulator of the other product (None for zero).
     pub cy: Option<u32>,
@@ -111,6 +132,9 @@ pub struct Plan {
     pub share: BTreeMap<u32, u32>,
     pub before: BTreeMap<usize, Vec<Conversion>>,
     pub after: BTreeMap<usize, Vec<Conversion>>,
+    pub commutes: BTreeMap<usize, CommuteEntry>,
+    pub copies: BTreeMap<usize, CopyEntry>,
+    pub reg_a_packs: BTreeMap<usize, u32>,
 }
 
 impl Plan {
@@ -122,6 +146,9 @@ impl Plan {
             share: BTreeMap::new(),
             before: BTreeMap::new(),
             after: BTreeMap::new(),
+            commutes: BTreeMap::new(),
+            copies: BTreeMap::new(),
+            reg_a_packs: BTreeMap::new(),
         }
     }
 
@@ -151,12 +178,26 @@ impl Plan {
                     out.insert("kBT");
                     out.insert("cB");
                 }
+                LoadRole::B2 => {
+                    out.insert("kB_s2");
+                    out.insert("kB2_s2");
+                }
+                LoadRole::BT2 => {
+                    out.insert("kBT_s2");
+                    out.insert("cB");
+                }
             }
+        }
+        if !self.reg_a_packs.is_empty() {
+            out.insert("kRA");
         }
         for cs in self.before.values().chain(self.after.values()) {
             for &(_, to) in cs {
                 out.insert(if to == State::Q { "pi" } else { "inv" });
             }
+        }
+        if self.commutes.values().any(|c| !c.scales.is_empty()) {
+            out.insert("pi");
         }
         out
     }
@@ -266,10 +307,85 @@ fn zero_writer(d: &Decoded) -> bool {
     if d.name == "cs2r_" {
         return d.op_or_name("SRa", 0) == 255;
     }
+    if matches!(d.name, "mov__RR" | "mov__RRR_RR") && d.op_or_name("PixMaskU04", 0xf) == 0xf {
+        return d.op_or_name("Rb", 0) == 255;
+    }
+    if matches!(d.name, "mov__RI" | "mov__RuIR_RI") && d.op_or_name("PixMaskU04", 0xf) == 0xf {
+        return d.op_or_name("Sb", 1) == 0;
+    }
     if d.mnemonic == "IMAD" && d.name.ends_with("__RRR_RRR") {
         return d.op_or_name("Ra", 0) == 255 && d.op_or_name("Rb", 0) == 255 && d.op_or_name("Rc", 0) == 255;
     }
     false
+}
+
+/// Unguarded 32-bit register-to-register copy `(dst, src)`: `MOV Rd, Rb` or `IMAD Rd, RZ, RZ, Rc`.
+fn copy_form(d: &Decoded) -> Option<(u32, u32)> {
+    if !unguarded(d) || d.writes.len() != 1 || d.writes[0].0 != LETTER_R {
+        return None;
+    }
+    if matches!(d.name, "mov__RR" | "mov__RRR_RR") && d.op_or_name("PixMaskU04", 0xf) == 0xf {
+        let dst = d.op_or_name("Rd", 255);
+        let src = d.op_or_name("Rb", 255);
+        if dst < 255 && src < 255 && dst != src {
+            return Some((dst, src));
+        }
+    }
+    if d.mnemonic == "IMAD"
+        && d.name.ends_with("__RRR_RRR")
+        && d.op_or_name("Ra", 0) == 255
+        && d.op_or_name("Rb", 0) == 255
+        && d.op_or_name("Rc@negate", 0) == 0
+        && d.op_or_name("X", 0) == 0
+    {
+        let dst = d.op_or_name("Rd", 255);
+        let src = d.op_or_name("Rc", 255);
+        if dst < 255 && src < 255 && dst != src {
+            return Some((dst, src));
+        }
+    }
+    None
+}
+
+/// Deterministic lane-independent scalar instructions: when executed lockstep with warp-uniform
+/// inputs, their register/predicate outputs are warp-uniform across all 32 lanes.
+const UNIFORM_OPS: &[&str] = &[
+    "MOV", "SEL", "IADD3", "IMAD", "ISCADD", "LEA", "LOP3", "SHF", "PRMT", "ISETP", "FSETP", "HSETP2", "DSETP",
+    "PLOP3", "PSETP", "FADD", "FMUL", "FFMA", "FMNMX", "FSEL", "MUFU", "HADD2", "HMUL2", "HFMA2", "I2F", "I2I", "F2I",
+    "F2F", "FRND", "FLO", "POPC", "BREV", "BMSK", "SGXT", "IABS", "LDC",
+];
+
+/// Basis masks over the 128 truth assignments (`0..128`) of `(P0..P6)` (`P7 = PT` is all ones).
+const PRED_TRUE: [u128; 8] = [
+    0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa,
+    0xcccc_cccc_cccc_cccc_cccc_cccc_cccc_cccc,
+    0xf0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0,
+    0xff00_ff00_ff00_ff00_ff00_ff00_ff00_ff00,
+    0xffff_0000_ffff_0000_ffff_0000_ffff_0000,
+    0xffff_ffff_0000_0000_ffff_ffff_0000_0000,
+    0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+    u128::MAX,
+];
+
+#[inline]
+fn pred_world_mask(p: u32, not: u32) -> u128 {
+    let base = PRED_TRUE[(p & 7) as usize];
+    if not != 0 { !base } else { base }
+}
+
+#[inline]
+fn havoc_pred_worlds(worlds: u128, g_mask: u128, p: u32) -> u128 {
+    if p >= 7 {
+        return worlds;
+    }
+    let active = worlds & g_mask;
+    if active == 0 {
+        return worlds;
+    }
+    let sh = 1usize << p;
+    let lo_mask = !PRED_TRUE[p as usize];
+    let spread = ((active & lo_mask) << sh) | ((active >> sh) & lo_mask) | active;
+    (worlds & !g_mask) | spread
 }
 
 /// What a call reads and writes: (registers alive at entry, registers written).
@@ -295,6 +411,8 @@ pub(crate) struct Flow {
     lead: Vec<bool>,
     uniform: Vec<bool>,
     whole: Vec<bool>,
+    uni_r: Vec<[u64; 4]>,
+    uni_p: Vec<u8>,
     entered: HashSet<usize>,
 }
 
@@ -466,7 +584,10 @@ impl Flow {
         }
 
         let aligned: Vec<bool> = (0..n)
-            .map(|i| (LOADS.contains(&src[i].name) || src[i].name == PRODUCT) && unguarded(&src[i]))
+            .map(|i| {
+                (LOADS.contains(&src[i].name) || src[i].name == PRODUCT || src[i].mnemonic == "BAR")
+                    && unguarded(&src[i])
+            })
             .collect();
 
         let mut flow = Self {
@@ -481,6 +602,8 @@ impl Flow {
             lead: vec![false; n],
             uniform: vec![false; n],
             whole: vec![false; n],
+            uni_r: vec![[0, 0, 0, 1u64 << 63]; n],
+            uni_p: vec![0x80; n],
             entered,
         };
         flow.compute_whole_places(src);
@@ -500,6 +623,8 @@ impl Flow {
             lead: Vec::new(),
             uniform: Vec::new(),
             whole: Vec::new(),
+            uni_r: Vec::new(),
+            uni_p: Vec::new(),
             entered,
         }
     }
@@ -582,8 +707,21 @@ impl Flow {
         self.kind[p] == "plain" || self.kind[p] == "jump" || (self.kind[p] == "cond" && self.uniform[p])
     }
 
+    #[inline]
+    fn is_uni_reg(&self, i: usize, r: u32) -> bool {
+        r >= 255 || (self.uni_r[i][(r / 64) as usize] >> (r % 64)) & 1 != 0
+    }
+
+    #[inline]
+    fn is_uni_pred(&self, i: usize, p: u32) -> bool {
+        p >= 7 || (self.uni_p[i] >> p) & 1 != 0
+    }
+
     fn compute_whole_places(&mut self, src: &[Decoded]) {
         let n = self.n;
+        if n == 0 {
+            return;
+        }
         let mut lead: Vec<Option<bool>> = vec![None; n];
 
         for i in 0..n {
@@ -614,12 +752,9 @@ impl Flow {
             for k in path {
                 lead[k] = Some(result);
             }
-            // The Python does `lead[i] = leads(i)`: always set lead[i] to the result,
-            // even when i itself is aligned and the path is empty.
             lead[i] = Some(result);
         }
-        let lead_bool: Vec<bool> = lead.into_iter().map(|x| x.unwrap_or(false)).collect();
-        self.lead = lead_bool;
+        self.lead = lead.into_iter().map(|x| x.unwrap_or(false)).collect();
 
         self.uniform = (0..n)
             .map(|i| {
@@ -629,94 +764,399 @@ impl Flow {
             .collect();
 
         let mut whole = self.lead.clone();
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for b in 0..n {
-                if whole[b] || self.pred[b].is_empty() {
-                    continue;
-                }
-                if self.pred[b].iter().all(|&p| {
-                    if !whole[p] || self.removes(src, p) {
-                        return false;
+        loop {
+            // Propagate `whole` forward under current `self.uniform`.
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for b in 0..n {
+                    if whole[b] || self.pred[b].is_empty() {
+                        continue;
                     }
-                    self.kind[p] == "plain" || self.kind[p] == "jump" || (self.kind[p] == "cond" && self.uniform[p])
-                }) {
-                    whole[b] = true;
-                    changed = true;
+                    if self.pred[b].iter().all(|&p| {
+                        if !whole[p] || self.removes(src, p) {
+                            return false;
+                        }
+                        self.kind[p] == "plain" || self.kind[p] == "jump" || (self.kind[p] == "cond" && self.uniform[p])
+                    }) {
+                        whole[b] = true;
+                        changed = true;
+                    }
                 }
+            }
+
+            // Joint optimistic greatest fixed point (SCCP-style) of:
+            //   - `conv[i]`: all surviving lanes arrive at `i` in lockstep;
+            //   - `uni_cond[i]`: conditional branch `i` executes uniformly across surviving lanes;
+            //   - `(in_r[i], in_p[i])`: registers / predicates equal across all surviving lanes.
+            // Treating loop backedges optimistically breaks the cyclic dependency where a loop
+            // counter's uniformity depends on the loop backedge branch being uniform.
+            const RZ_ONLY: [u64; 4] = [0, 0, 0, 1u64 << 63];
+            const ALL_R: [u64; 4] = [u64::MAX; 4];
+            let mut reachable = vec![false; n];
+            reachable[0] = true;
+            for &e in &self.entered {
+                if e < n {
+                    reachable[e] = true;
+                }
+            }
+            let mut reach_chg = true;
+            while reach_chg {
+                reach_chg = false;
+                for i in 0..n {
+                    if !reachable[i] {
+                        continue;
+                    }
+                    for &s in &self.succ[i] {
+                        if !reachable[s] {
+                            reachable[s] = true;
+                            reach_chg = true;
+                        }
+                    }
+                }
+            }
+
+            let single_entry_0 = self.entered.len() <= 1 && (self.entered.is_empty() || self.entered.contains(&0));
+            let mut conv: Vec<bool> = (0..n)
+                .map(|i| {
+                    whole[i]
+                        || (reachable[i]
+                            && if i == 0 {
+                                single_entry_0
+                            } else {
+                                !self.entered.contains(&i)
+                            })
+                })
+                .collect();
+            let is_bra_01 = |i: usize| -> bool {
+                self.kind[i] == "cond"
+                    && src[i].mnemonic == "BRA"
+                    && matches!(src[i].op_or_name("cond", 0), 0 | 1)
+            };
+            let mut uni_cond: Vec<bool> = (0..n)
+                .map(|i| self.uniform[i] || (conv[i] && is_bra_01(i)))
+                .collect();
+            let mut in_r = vec![ALL_R; n];
+            let mut in_p = vec![0xffu8; n];
+            let mut out_r = vec![ALL_R; n];
+            let mut out_p = vec![0xffu8; n];
+            in_r[0] = RZ_ONLY;
+            in_p[0] = 0x80;
+            for &e in &self.entered {
+                if e < n {
+                    in_r[e] = RZ_ONLY;
+                    in_p[e] = 0x80;
+                }
+            }
+
+            let step_node = |i: usize, ir: [u64; 4], ip: u8, conv_i: bool| -> ([u64; 4], u8) {
+                let mut or = ir;
+                let mut op = ip | 0x80;
+                or[3] |= 1u64 << 63;
+                let d = &src[i];
+                if self.kind[i] == "call" {
+                    match self.called.get(&i) {
+                        Some(Some((_, writes))) => {
+                            for &r in writes {
+                                if r < 255 {
+                                    or[(r / 64) as usize] &= !(1u64 << (r % 64));
+                                }
+                            }
+                            op = 0x80;
+                        }
+                        _ => {
+                            or = RZ_ONLY;
+                            op = 0x80;
+                        }
+                    }
+                    return (or, op);
+                }
+                let pg = d.op_or_name("Pg", 7);
+                let guard_uni = pg >= 7 || (ip >> pg) & 1 != 0;
+                let is_uncond = unguarded(d);
+                let inputs_uni = conv_i
+                    && guard_uni
+                    && (UNIFORM_OPS.contains(&d.mnemonic) || zero_writer(d))
+                    && d.reads.iter().all(|&(l, x, _)| match l {
+                        LETTER_R => x >= 255 || (ir[(x / 64) as usize] >> (x % 64)) & 1 != 0,
+                        LETTER_P => x >= 7 || (ip >> x) & 1 != 0,
+                        _ => true,
+                    });
+
+                for &(l, x) in &d.writes {
+                    if l == LETTER_R && x < 255 {
+                        let bit = 1u64 << (x % 64);
+                        let word = &mut or[(x / 64) as usize];
+                        if zero_writer(d) && conv_i {
+                            *word |= bit;
+                        } else if inputs_uni && is_uncond {
+                            *word |= bit;
+                        } else if inputs_uni && (*word & bit) != 0 {
+                            // Guarded by uniform predicate, inputs uniform, previous value uniform.
+                        } else {
+                            *word &= !bit;
+                        }
+                    }
+                }
+                for p in written_predicates(d) {
+                    if p < 7 {
+                        let bit = 1u8 << p;
+                        if inputs_uni && d.mnemonic != "R2P" && is_uncond {
+                            op |= bit;
+                        } else if inputs_uni && d.mnemonic != "R2P" && (op & bit) != 0 {
+                            // Keeps uniform predicate.
+                        } else {
+                            op &= !bit;
+                        }
+                    }
+                }
+                (or, op)
+            };
+
+            let mut uf_chg = true;
+            while uf_chg {
+                uf_chg = false;
+                for i in 0..n {
+                    if !reachable[i] {
+                        continue;
+                    }
+                    let new_conv = if whole[i] {
+                        true
+                    } else if i == 0 {
+                        single_entry_0
+                    } else if self.entered.contains(&i) {
+                        false
+                    } else {
+                        let mut any_reach_pred = false;
+                        let all_ok = self.pred[i].iter().all(|&p| {
+                            if !reachable[p] {
+                                return true;
+                            }
+                            any_reach_pred = true;
+                            conv[p]
+                                && !LANES.contains(&src[p].mnemonic)
+                                && (self.kind[p] == "plain"
+                                    || self.kind[p] == "jump"
+                                    || (self.kind[p] == "cond" && uni_cond[p])
+                                    || (self.kind[p] == "other" && matches!(src[p].mnemonic, "EXIT" | "RET")))
+                        });
+                        any_reach_pred && all_ok
+                    };
+                    let (mut nr, mut np) = if i == 0 || self.entered.contains(&i) {
+                        (RZ_ONLY, 0x80u8)
+                    } else {
+                        (ALL_R, 0xffu8)
+                    };
+                    for &p in &self.pred[i] {
+                        if reachable[p] {
+                            for w in 0..4 {
+                                nr[w] &= out_r[p][w];
+                            }
+                            np &= out_p[p];
+                        }
+                    }
+                    nr[3] |= 1u64 << 63;
+                    np |= 0x80;
+                    let new_uni_cond = self.uniform[i]
+                        || (new_conv
+                            && is_bra_01(i)
+                            && src[i].reads.iter().all(|&(l, x, _)| match l {
+                                LETTER_P => x >= 7 || (np >> x) & 1 != 0,
+                                LETTER_R => x >= 255 || (nr[(x / 64) as usize] >> (x % 64)) & 1 != 0,
+                                _ => true,
+                            }));
+                    let (nor, nop) = step_node(i, nr, np, new_conv);
+                    if new_conv != conv[i]
+                        || new_uni_cond != uni_cond[i]
+                        || nr != in_r[i]
+                        || np != in_p[i]
+                        || nor != out_r[i]
+                        || nop != out_p[i]
+                    {
+                        conv[i] = new_conv;
+                        uni_cond[i] = new_uni_cond;
+                        in_r[i] = nr;
+                        in_p[i] = np;
+                        out_r[i] = nor;
+                        out_p[i] = nop;
+                        uf_chg = true;
+                    }
+                }
+            }
+
+            for i in 0..n {
+                if !reachable[i] {
+                    in_r[i] = RZ_ONLY;
+                    in_p[i] = 0x80;
+                }
+            }
+            self.uni_r = in_r;
+            self.uni_p = in_p;
+
+            let mut new_uni = false;
+            for b in 0..n {
+                if !self.uniform[b] && uni_cond[b] && whole[b] {
+                    self.uniform[b] = true;
+                    new_uni = true;
+                }
+            }
+            for b in (0..n).rev() {
+                if !self.lead[b] && !self.removes(src, b) {
+                    let leads = if matches!(self.kind[b], "plain" | "jump") {
+                        !self.succ[b].is_empty() && self.succ[b].iter().all(|&s| self.lead[s])
+                    } else if self.kind[b] == "cond"
+                        && src[b].mnemonic == "BRA"
+                        && matches!(src[b].op_or_name("cond", 0), 0 | 1)
+                        && self.succ[b].len() == 2
+                        && self.succ[b].iter().all(|&s| self.lead[s])
+                    {
+                        true
+                    } else {
+                        false
+                    };
+                    if leads {
+                        self.lead[b] = true;
+                        whole[b] = true;
+                        new_uni = true;
+                    }
+                }
+            }
+            for i in 0..n {
+                if !self.uniform[i]
+                    && self.kind[i] == "cond"
+                    && (self.target(i).is_some_and(|t| self.lead[t]) || (i + 1 < n && self.lead[i + 1]))
+                {
+                    self.uniform[i] = true;
+                    new_uni = true;
+                }
+            }
+            if !new_uni {
+                break;
             }
         }
         self.whole = whole;
     }
 
-    fn escapes(&self, src: &[Decoded], load: usize, rd: u32, count: u32, sites: &BTreeSet<usize>) -> bool {
+    fn escapes(&self, src: &[Decoded], start: usize, rd: u32, count: u32, non_escaping: &BTreeSet<usize>) -> bool {
+        let n = self.n;
         for r in rd..rd + count {
-            // Track (instruction, hidden guards as frozen set).
-            let mut seen: HashSet<(usize, Vec<(u32, u32)>)> = HashSet::new();
-            let mut work: Vec<(usize, Vec<(u32, u32)>)> = self.succ[load].iter().map(|&s| (s, Vec::new())).collect();
-            while let Some((i, hidden)) = work.pop() {
-                let key = (i, hidden.clone());
-                if seen.contains(&key) {
+            let mut visited = vec![0u128; n];
+            let mut work: Vec<(usize, u128)> = Vec::new();
+            for &s in &self.succ[start] {
+                visited[s] = u128::MAX;
+                work.push((s, u128::MAX));
+            }
+            while let Some((i, mut worlds)) = work.pop() {
+                if worlds == 0 {
                     continue;
                 }
-                seen.insert(key);
                 let d = &src[i];
-                // Guard analysis
-                let guard: Option<Option<(u32, u32)>> = if unguarded(d) {
-                    None // no guard
-                } else if !d.has_op_name("UPg") || true_guard(d, "UPg") {
-                    Some(Some((d.op_or_name("Pg", 7), d.op_or_name("Pg@not", 0))))
+                let has_non_true_upg = d.has_op_name("UPg") && !true_guard(d, "UPg");
+                let g_mask = if unguarded(d) {
+                    u128::MAX
+                } else if !has_non_true_upg {
+                    pred_world_mask(d.op_or_name("Pg", 7), d.op_or_name("Pg@not", 0))
                 } else {
-                    Some(None) // "uniform" guard
+                    u128::MAX
                 };
-                if self.reads_reg(src, i, r) && !sites.contains(&i) {
-                    match &guard {
-                        None => return true,
-                        Some(None) => return true,
-                        Some(Some(g)) => {
-                            if !hidden.contains(g) {
-                                return true;
-                            }
-                        }
-                    }
+
+                if self.reads_reg(src, i, r) && !non_escaping.contains(&i) && (worlds & g_mask) != 0 {
+                    return true;
                 }
+
                 if self.writes_reg(src, i, r) {
                     if self.all_of(src, i, r) {
                         continue;
                     }
-                    let mut new_hidden = hidden.clone();
-                    if let Some(Some(g)) = &guard
-                        && !new_hidden.contains(g)
-                    {
-                        new_hidden.push(*g);
-                        new_hidden.sort();
+                    if !has_non_true_upg && self.kind[i] != "call" {
+                        worlds &= !g_mask;
                     }
-                    let written_preds = written_predicates(d);
-                    if !written_preds.is_empty() {
-                        new_hidden.retain(|(p, _)| !written_preds.contains(p));
+                    if worlds == 0 {
+                        continue;
                     }
-                    if self.kind[i] == "call" {
-                        new_hidden.clear();
-                    }
-                    for &s in &self.succ[i] {
-                        work.push((s, new_hidden.clone()));
-                    }
-                    continue;
                 }
-                let written_preds = written_predicates(d);
-                let mut final_hidden = if written_preds.is_empty() {
-                    hidden
-                } else {
-                    hidden.into_iter().filter(|(p, _)| !written_preds.contains(p)).collect()
-                };
-                // After a call nothing is hidden: what the called routine writes of predicates
-                // is not known.
+
                 if self.kind[i] == "call" {
-                    final_hidden = Vec::new();
+                    worlds = u128::MAX;
+                } else if d.name == "plop3_lut_2out_" && !has_non_true_upg {
+                    let pu = d.op_or_name("Pu", 7);
+                    let pv = d.op_or_name("Pv", 7);
+                    if pu < 7 || pv < 7 {
+                        let mp = pred_world_mask(d.op_or_name("Pp", 7), d.op_or_name("Pp@not", 0));
+                        let mq = pred_world_mask(d.op_or_name("Pq", 7), d.op_or_name("Pq@not", 0));
+                        let mr = pred_world_mask(d.op_or_name("Pr", 7), d.op_or_name("Pr@not", 0));
+                        let uimm8 = d.op_or_name("uimm8", 0);
+                        let vimm8 = d.op_or_name("vimm8", 0);
+                        let mut u_val = 0u128;
+                        let mut v_val = 0u128;
+                        for idx in 0..8u32 {
+                            let term = (if idx & 4 != 0 { mp } else { !mp })
+                                & (if idx & 2 != 0 { mq } else { !mq })
+                                & (if idx & 1 != 0 { mr } else { !mr });
+                            if (uimm8 >> idx) & 1 != 0 {
+                                u_val |= term;
+                            }
+                            if (vimm8 >> idx) & 1 != 0 {
+                                v_val |= term;
+                            }
+                        }
+                        let active = worlds & g_mask;
+                        let mut next_worlds = worlds & !g_mask;
+                        let clear_bits = (if pu < 7 { 1usize << pu } else { 0 })
+                            | (if pv < 7 { 1usize << pv } else { 0 });
+                        let mut rem = active;
+                        while rem != 0 {
+                            let w = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            let mut nw = w & !clear_bits;
+                            if pu < 7 && ((u_val >> w) & 1) != 0 {
+                                nw |= 1usize << pu;
+                            }
+                            if pv < 7 && ((v_val >> w) & 1) != 0 {
+                                nw |= 1usize << pv;
+                            }
+                            next_worlds |= 1u128 << nw;
+                        }
+                        worlds = next_worlds;
+                    }
+                } else {
+                    for p in written_predicates(d) {
+                        worlds = havoc_pred_worlds(worlds, g_mask, p);
+                    }
                 }
-                for &s in &self.succ[i] {
-                    work.push((s, final_hidden.clone()));
+
+                // Filter outgoing edges on conditional standard BRA (`cond == 0`).
+                if self.kind[i] == "cond"
+                    && d.mnemonic == "BRA"
+                    && d.op_or_name("cond", 0) == 0
+                    && !has_non_true_upg
+                    && (!d.has_op_name("UPp") || true_guard(d, "UPp"))
+                {
+                    let pp_mask = pred_world_mask(d.op_or_name("Pp", 7), d.op_or_name("Pp@not", 0));
+                    let br_taken = g_mask & pp_mask;
+                    let target = self.named[i];
+                    for &s in &self.succ[i] {
+                        let edge_worlds = if Some(s) == target && Some(s) != Some(i + 1) {
+                            worlds & br_taken
+                        } else if s == i + 1 && target != Some(i + 1) {
+                            worlds & !br_taken
+                        } else {
+                            worlds
+                        };
+                        let fresh = edge_worlds & !visited[s];
+                        if fresh != 0 {
+                            visited[s] |= fresh;
+                            work.push((s, fresh));
+                        }
+                    }
+                } else {
+                    for &s in &self.succ[i] {
+                        let fresh = worlds & !visited[s];
+                        if fresh != 0 {
+                            visited[s] |= fresh;
+                            work.push((s, fresh));
+                        }
+                    }
                 }
             }
         }
@@ -797,6 +1237,158 @@ pub fn plan(src: &[Decoded], tables: &[(u64, Vec<u64>)], entries: &Option<HashSe
     plan_with_options(src, tables, entries, true)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirtualDef {
+    Load {
+        rd: u32,
+        transposed: bool,
+        count: u32,
+    },
+    Copy {
+        dst_rd: u32,
+        transposed: bool,
+        count: u32,
+        src_rd: u32,
+        k: u32,
+    },
+}
+
+impl VirtualDef {
+    fn group(self) -> (u32, bool, u32) {
+        match self {
+            VirtualDef::Load { rd, transposed, count } => (rd, transposed, count),
+            VirtualDef::Copy {
+                dst_rd,
+                transposed,
+                count,
+                ..
+            } => (dst_rd, transposed, count),
+        }
+    }
+}
+
+/// Iterative Tarjan SCC decomposition over `succ`: `(scc_id, scc_nodes, scc_is_loop)`.
+fn tarjan_sccs(succ: &[Vec<usize>]) -> (Vec<usize>, Vec<Vec<usize>>, Vec<bool>) {
+    let n = succ.len();
+    let mut index_of = vec![u32::MAX; n];
+    let mut lowlink = vec![u32::MAX; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut next_idx = 0u32;
+    let mut scc_id = vec![0usize; n];
+    let mut scc_nodes: Vec<Vec<usize>> = Vec::new();
+
+    for start in 0..n {
+        if index_of[start] != u32::MAX {
+            continue;
+        }
+        let mut dfs: Vec<(usize, usize)> = vec![(start, 0)];
+        index_of[start] = next_idx;
+        lowlink[start] = next_idx;
+        next_idx += 1;
+        on_stack[start] = true;
+        stack.push(start);
+
+        while let Some((v, ei)) = dfs.last_mut() {
+            let v_cur = *v;
+            if *ei < succ[v_cur].len() {
+                let w = succ[v_cur][*ei];
+                *ei += 1;
+                if index_of[w] == u32::MAX {
+                    index_of[w] = next_idx;
+                    lowlink[w] = next_idx;
+                    next_idx += 1;
+                    on_stack[w] = true;
+                    stack.push(w);
+                    dfs.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v_cur] = lowlink[v_cur].min(index_of[w]);
+                }
+            } else {
+                dfs.pop();
+                if let Some(&(parent, _)) = dfs.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v_cur]);
+                }
+                if lowlink[v_cur] == index_of[v_cur] {
+                    let cid = scc_nodes.len();
+                    let mut comp = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        scc_id[w] = cid;
+                        comp.push(w);
+                        if w == v_cur {
+                            break;
+                        }
+                    }
+                    scc_nodes.push(comp);
+                }
+            }
+        }
+    }
+
+    let scc_is_loop: Vec<bool> = scc_nodes
+        .iter()
+        .map(|comp| comp.len() >= 2 || (comp.len() == 1 && succ[comp[0]].contains(&comp[0])))
+        .collect();
+    (scc_id, scc_nodes, scc_is_loop)
+}
+
+/// Check if instruction `i` is a lane-wise scalar op on accumulator `r` that commutes with `State::Q`.
+/// Returns `Some(scales)` listing non-uniform scalar GPR operands `(op_name, src_reg)` to shuffle via `pi`.
+fn commute_scales(
+    src: &[Decoded],
+    flow: &Flow,
+    i: usize,
+    r: u32,
+    acc_set: &BTreeSet<u32>,
+) -> Option<Vec<(&'static str, u32)>> {
+    if !flow.whole[i] || flow.kind[i] != "plain" {
+        return None;
+    }
+    let d = &src[i];
+    if d.writes.len() != 1 || d.writes[0] != (LETTER_R, r) {
+        return None;
+    }
+    if !unguarded(d) {
+        if d.has_op_name("UPg") && !true_guard(d, "UPg") {
+            return None;
+        }
+        if !flow.is_uni_pred(i, d.op_or_name("Pg", 7)) {
+            return None;
+        }
+    }
+    if matches!(d.name, "mov__RR" | "mov__RRR_RR") && d.op_or_name("PixMaskU04", 0xf) == 0xf {
+        return (d.op_or_name("Rb", 255) == r).then(Vec::new);
+    }
+    if !matches!(d.mnemonic, "FMUL" | "FADD" | "FFMA") || d.op_or_name("Ra", 255) != r {
+        return None;
+    }
+    let mut scales: Vec<(&'static str, u32)> = Vec::new();
+    let mut allowed_r: Vec<u32> = vec![r];
+    for &op_name in &["Rb", "Rc"] {
+        if d.has_op_name(op_name) {
+            let val = d.op_or_name(op_name, 255);
+            if val < 255 {
+                if acc_set.contains(&val) {
+                    return None;
+                }
+                allowed_r.push(val);
+                if !flow.is_uni_reg(i, val) && !scales.iter().any(|&(n, _)| n == op_name) {
+                    scales.push((op_name, val));
+                }
+            }
+        }
+    }
+    if !d
+        .reads
+        .iter()
+        .all(|&(l, reg, role)| l != LETTER_R || role != 0 || allowed_r.contains(&reg))
+    {
+        return None;
+    }
+    Some(scales)
+}
+
 /// Like `plan`, with explicit control over whether `HMMA.1688` pairs whose `B` operand comes
 /// from transposed `LDSM.16.MT88` are paired (`pair_trans_b`).
 pub fn plan_with_options(
@@ -828,15 +1420,128 @@ pub fn plan_with_options(
     if loads.is_empty() {
         return None;
     }
-    let watch: BTreeSet<u32> = loads
+    let copies_raw: BTreeMap<usize, (u32, u32)> = src
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| copy_form(d).map(|v| (i, v)))
+        .collect();
+
+    let mut watch: BTreeSet<u32> = loads
         .values()
         .flat_map(|&(rd, _, count)| rd..rd + count)
         .collect();
+    let mut watch_chg = true;
+    while watch_chg {
+        watch_chg = false;
+        for &(dst, src_reg) in copies_raw.values() {
+            if watch.contains(&src_reg) {
+                let lo = (dst & !1u32).saturating_sub(2);
+                let hi = ((dst & !1u32) + 4).min(255);
+                for r in lo..hi {
+                    if watch.insert(r) {
+                        watch_chg = true;
+                    }
+                }
+            }
+        }
+    }
     let reach = flow.reaching(src, &watch);
+
+    let mut vloads: BTreeMap<usize, VirtualDef> = loads
+        .iter()
+        .map(|(&j, &(rd, transposed, count))| {
+            (
+                j,
+                VirtualDef::Load {
+                    rd,
+                    transposed,
+                    count,
+                },
+            )
+        })
+        .collect();
+    let mut v_chg = true;
+    while v_chg {
+        v_chg = false;
+        for (&m, &(dst, src_reg)) in &copies_raw {
+            if vloads.contains_key(&m) {
+                continue;
+            }
+            let Some(defs) = reach[m].as_ref().and_then(|rm| rm.get(&src_reg)) else {
+                continue;
+            };
+            if defs.is_empty() || defs.contains(&None) {
+                continue;
+            }
+            let mut groups: BTreeSet<(u32, bool, u32)> = BTreeSet::new();
+            let mut all_ok = true;
+            for &dj in defs {
+                if let Some(j) = dj
+                    && let Some(vd) = vloads.get(&j)
+                {
+                    groups.insert(vd.group());
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok || groups.len() != 1 {
+                continue;
+            }
+            let &(src_rd, transposed, count) = groups.iter().next().unwrap();
+            if src_reg < src_rd || src_reg >= src_rd + count {
+                continue;
+            }
+            let k = src_reg - src_rd;
+            if dst < k {
+                continue;
+            }
+            let dst_rd = dst - k;
+            if !dst_rd.is_multiple_of(2)
+                || dst_rd + count - 1 >= 255
+                || (dst_rd < src_rd + count && src_rd < dst_rd + count)
+            {
+                continue;
+            }
+            // Reject if `dst_rd..dst_rd+count` partially overlaps an existing incompatible group.
+            let conflict = vloads.values().any(|vd| {
+                let (grd, gtr, gcnt) = vd.group();
+                if grd == dst_rd {
+                    gcnt != count || gtr != transposed
+                } else {
+                    dst_rd < grd + gcnt && grd < dst_rd + count
+                }
+            });
+            if conflict {
+                continue;
+            }
+            vloads.insert(
+                m,
+                VirtualDef::Copy {
+                    dst_rd,
+                    transposed,
+                    count,
+                    src_rd,
+                    k,
+                },
+            );
+            v_chg = true;
+        }
+    }
 
     let mut excluded = BTreeSet::new();
     for _ in 0..forms.len() + 2 {
-        let r = attempt(src, &flow, &forms, &loads, &reach, &excluded, pair_trans_b);
+        let r = attempt(
+            src,
+            &flow,
+            &forms,
+            &loads,
+            &vloads,
+            &watch,
+            &reach,
+            &excluded,
+            pair_trans_b,
+        );
         if r.bad.is_none() {
             let mut p = r.plan;
             if p.sites.is_empty() {
@@ -855,11 +1560,14 @@ struct PlanWithBad {
     bad: Option<BTreeSet<usize>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attempt(
     src: &[Decoded],
     flow: &Flow,
     forms: &BTreeMap<usize, Option<ProductForm>>,
     loads: &BTreeMap<usize, (u32, bool, u32)>,
+    vloads: &BTreeMap<usize, VirtualDef>,
+    watch: &BTreeSet<u32>,
     reach: &ReachMap,
     excluded: &BTreeSet<usize>,
     pair_trans_b: bool,
@@ -875,10 +1583,10 @@ fn attempt(
             if defs.is_empty() || defs.contains(&None) {
                 return None;
             }
-            if defs.iter().any(|j| j.is_some_and(|j| !loads.contains_key(&j))) {
+            if defs.iter().any(|j| j.is_some_and(|j| !vloads.contains_key(&j))) {
                 return None;
             }
-            found.extend(defs.iter().filter_map(|&j| j.map(|j| loads[&j])));
+            found.extend(defs.iter().filter_map(|&j| j.map(|j| vloads[&j].group())));
         }
         if found.len() != 1 {
             return None;
@@ -898,13 +1606,13 @@ fn attempt(
         ra: u32,
         ra_count: u32,
         a: u32,
+        reg_a: bool,
         rb: u32,
         rb_count: u32,
-        p: u32,
-        e: u32,
+        b_off: u32,
         transposed: bool,
-        /// Whether both B registers of the pair are what loads gave (can start a pair).
-        first: bool,
+        first_s1: bool,
+        first_s2: bool,
     }
 
     let mut candidate: BTreeMap<usize, Cand> = BTreeMap::new();
@@ -915,30 +1623,47 @@ fn attempt(
         if excluded.contains(&i) {
             continue;
         }
-        // What a product reads must be what loads gave: its A and its own B register.
-        let a = source(i, &[ra, ra + 1]);
-        let b = source(i, &[rb]);
-        let (Some(a), Some(b)) = (a, b) else { continue };
-        if a.1 || (!pair_trans_b && b.1) || a.0 == b.0 || (ra as i32 - a.0 as i32) % 2 != 0 {
+        let Some(b) = source(i, &[rb]) else {
+            continue;
+        };
+        if !pair_trans_b && b.1 {
             continue;
         }
-        // The first product of a pair also reads the other B register of the pair.
-        let b_base = rb - rb % 2;
-        let first = source(i, &[b_base, b_base + 1]) == Some(b);
+        let (ra_base, ra_count, a_idx, reg_a) = if let Some(a) = source(i, &[ra, ra + 1]) {
+            if a.1 || a.0 == b.0 || (ra as i32 - a.0 as i32) % 2 != 0 {
+                continue;
+            }
+            (a.0, a.2, (ra - a.0) / 2, false)
+        } else if pair_trans_b
+            && flow.whole[i]
+            && !watch.contains(&ra)
+            && !watch.contains(&(ra + 1))
+            && (ra + 2 <= b.0 || b.0 + b.2 <= ra)
+        {
+            (ra, 2, 0, true)
+        } else {
+            continue;
+        };
+
+        let b_off = rb - b.0;
+        let b_s1_base = b.0 + 2 * (b_off / 2);
+        let first_s1 = source(i, &[b_s1_base, b_s1_base + 1]) == Some(b);
+        let first_s2 = b.2 == 4 && source(i, &[b.0 + (b_off % 2), b.0 + (b_off % 2) + 2]) == Some(b);
         candidate.insert(
             i,
             Cand {
                 d: rd,
                 c: rc,
-                ra: a.0,
-                ra_count: a.2,
-                a: (ra - a.0) / 2,
+                ra: ra_base,
+                ra_count,
+                a: a_idx,
+                reg_a,
                 rb: b.0,
                 rb_count: b.2,
-                p: (rb - b.0) / 2,
-                e: (rb - b.0) % 2,
+                b_off,
                 transposed: b.1,
-                first,
+                first_s1,
+                first_s2,
             },
         );
     }
@@ -955,13 +1680,14 @@ fn attempt(
         }
     };
 
-    // The main loop: build pairs, check loads, remove what doesn't work, repeat.
-    let mut whole: BTreeMap<usize, LoadRole>;
+    // The main loop: build pairs, check loads/copies, remove what doesn't work, repeat.
+    let mut whole_v: BTreeMap<usize, LoadRole>;
     loop {
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        // `(i, j, p_idx, e_i, stride2_b)`
+        let mut pairs: Vec<(usize, usize, u32, u32, bool)> = Vec::new();
         let mut used = BTreeSet::new();
         for &i in candidate.keys() {
-            if used.contains(&i) || !candidate[&i].first {
+            if used.contains(&i) || (!candidate[&i].first_s1 && !candidate[&i].first_s2) {
                 continue;
             }
             let c = &candidate[&i];
@@ -972,45 +1698,58 @@ fn attempt(
                 }
                 if let Some(o) = candidate.get(&j)
                     && !used.contains(&j)
-                    && (o.ra, o.a, o.rb, o.p, o.transposed) == (c.ra, c.a, c.rb, c.p, c.transposed)
-                    && o.e != c.e
+                    && (o.ra, o.a, o.reg_a, o.rb, o.transposed) == (c.ra, c.a, c.reg_a, c.rb, c.transposed)
                     && mine.intersection(&four(Some(o.d))).next().is_none()
                 {
-                    let theirs = four(Some(o.d));
-                    // The accumulator each product reads is its product's own destination or apart
-                    // from both destinations; nothing between writes what the second reads.
-                    let both_dests: BTreeSet<u32> = mine.union(&theirs).copied().collect();
-                    let apart = [c, o]
-                        .iter()
-                        .all(|x| x.c == Some(x.d) || four(x.c).intersection(&both_dests).next().is_none());
-                    let late: Vec<u32> = four(o.c).difference(&theirs).copied().collect();
-                    if apart
-                        && !(i + 1..j).any(|k| {
-                            touches(k, &theirs.iter().copied().collect::<Vec<_>>(), false) || touches(k, &late, true)
-                        })
-                    {
-                        pairs.push((i, j));
-                        used.insert(i);
-                        used.insert(j);
+                    let match_mode = if c.first_s1 && (c.b_off / 2 == o.b_off / 2) && (c.b_off % 2 != o.b_off % 2) {
+                        Some((c.b_off / 2, c.b_off % 2, false))
+                    } else if c.first_s2 && (c.b_off % 2 == o.b_off % 2) && (c.b_off / 2 != o.b_off / 2) {
+                        Some((c.b_off % 2, c.b_off / 2, true))
+                    } else {
+                        None
+                    };
+                    if let Some((p_idx, e_i, stride2_b)) = match_mode {
+                        let theirs = four(Some(o.d));
+                        let both_dests: BTreeSet<u32> = mine.union(&theirs).copied().collect();
+                        let apart = [c, o]
+                            .iter()
+                            .all(|x| x.c == Some(x.d) || four(x.c).intersection(&both_dests).next().is_none());
+                        let late: Vec<u32> = four(o.c).difference(&theirs).copied().collect();
+                        if apart
+                            && !(i + 1..j).any(|k| {
+                                touches(k, &theirs.iter().copied().collect::<Vec<_>>(), false)
+                                    || touches(k, &late, true)
+                            })
+                        {
+                            pairs.push((i, j, p_idx, e_i, stride2_b));
+                            used.insert(i);
+                            used.insert(j);
+                        }
+                        break;
                     }
-                    break;
                 }
                 let mine_vec: Vec<u32> = mine.iter().copied().collect();
-                let load_clobbers = loads.get(&j).is_some_and(|&(lrd, _, lcnt)| {
-                    (lrd < c.ra + c.ra_count && c.ra < lrd + lcnt)
+                let load_clobbers = vloads.get(&j).is_some_and(|vd| {
+                    let (lrd, _, lcnt) = vd.group();
+                    (!c.reg_a && lrd < c.ra + c.ra_count && c.ra < lrd + lcnt)
                         || (lrd < c.rb + c.rb_count && c.rb < lrd + lcnt)
                 });
-                if touches(j, &mine_vec, false) || load_clobbers {
+                let reg_a_clobbers = c.reg_a && touches(j, &[c.ra, c.ra + 1], true);
+                if touches(j, &mine_vec, false) || load_clobbers || reg_a_clobbers {
                     break;
                 }
             }
         }
 
         let mut sites: BTreeMap<usize, SiteEntry> = BTreeMap::new();
-        for &(i, j) in &pairs {
+        let mut pair_stride2: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut pair_reg_a: BTreeMap<usize, bool> = BTreeMap::new();
+        for &(i, j, p_idx, e_i, stride2_b) in &pairs {
             let ci = &candidate[&i];
             let cj = &candidate[&j];
-            let (first, second) = if ci.e == 0 { (ci, cj) } else { (cj, ci) };
+            let (first, second) = if e_i == 0 { (ci, cj) } else { (cj, ci) };
+            pair_stride2.insert(i, stride2_b);
+            pair_reg_a.insert(i, ci.reg_a);
             for &(k, half, partner) in &[(i, 0u32, j), (j, 1u32, i)] {
                 sites.insert(
                     k,
@@ -1024,53 +1763,108 @@ fn attempt(
                         ra: ci.ra,
                         a: ci.a,
                         rb: ci.rb,
-                        p: ci.p,
+                        p: p_idx,
                         transposed: ci.transposed,
                     },
                 );
             }
         }
 
-        // Loads: whole rows when everything their results reach is a product of a pair, in one role.
+        // Loads & copies: whole rows when everything their results reach is in one consistent role.
         let mut role: BTreeMap<usize, Option<LoadRole>> = BTreeMap::new();
+        let mut role_queue: Vec<(usize, LoadRole)> = Vec::new();
+        let add_role =
+            |role: &mut BTreeMap<usize, Option<LoadRole>>, queue: &mut Vec<(usize, LoadRole)>, j: usize, as_: LoadRole| {
+                match role.get(&j) {
+                    None => {
+                        role.insert(j, Some(as_));
+                        queue.push((j, as_));
+                    }
+                    Some(Some(prev)) if *prev == as_ => {}
+                    Some(Some(_)) => {
+                        role.insert(j, None);
+                    }
+                    Some(None) => {}
+                }
+            };
+
         for (&u, s) in &sites {
             if s.half != 0 {
                 continue;
             }
-            let operands: [(Vec<u32>, LoadRole); 2] = [
-                (vec![s.ra + 2 * s.a, s.ra + 2 * s.a + 1], LoadRole::A),
-                (
-                    vec![s.rb + 2 * s.p, s.rb + 2 * s.p + 1],
-                    if s.transposed { LoadRole::BT } else { LoadRole::B },
-                ),
-            ];
+            let b_regs = if pair_stride2[&u] {
+                vec![s.rb + s.p, s.rb + s.p + 2]
+            } else {
+                vec![s.rb + 2 * s.p, s.rb + 2 * s.p + 1]
+            };
+            let b_role = match (pair_stride2[&u], s.transposed) {
+                (false, false) => LoadRole::B,
+                (false, true) => LoadRole::BT,
+                (true, false) => LoadRole::B2,
+                (true, true) => LoadRole::BT2,
+            };
+            let mut operands: Vec<(Vec<u32>, LoadRole)> = vec![(b_regs, b_role)];
+            if !pair_reg_a[&u] {
+                operands.push((vec![s.ra + 2 * s.a, s.ra + 2 * s.a + 1], LoadRole::A));
+            }
             for (registers, as_) in &operands {
                 for &k in registers {
                     if let Some(reach_at) = reach[u].as_ref()
                         && let Some(defs) = reach_at.get(&k)
                     {
-                        for &j in defs {
-                            if let Some(j) = j {
-                                // Three states: absent (not in map), Some(role) (seen
-                                // in one role), None (seen in two roles: stays None).
-                                match role.get(&j) {
-                                    None => {
-                                        role.insert(j, Some(*as_));
-                                    }
-                                    Some(Some(prev)) if *prev == *as_ => {}
-                                    Some(Some(_)) => {
-                                        role.insert(j, None);
-                                    }
-                                    Some(None) => {} // already two roles: stays None
-                                }
-                            }
+                        for &j in defs.iter().flatten() {
+                            add_role(&mut role, &mut role_queue, j, *as_);
                         }
                     }
                 }
             }
         }
 
-        whole = role.into_iter().filter_map(|(j, as_)| Some((j, as_?))).collect();
+        // Propagate roles backward through `VirtualDef::Copy` across all `count` words of `src_rd`.
+        while let Some((m, as_)) = role_queue.pop() {
+            if role.get(&m) != Some(&Some(as_)) {
+                continue;
+            }
+            if let Some(&VirtualDef::Copy { src_rd, count, .. }) = vloads.get(&m) {
+                for w in 0..count {
+                    if let Some(defs) = reach[m].as_ref().and_then(|rm| rm.get(&(src_rd + w))) {
+                        for &j in defs.iter().flatten() {
+                            add_role(&mut role, &mut role_queue, j, as_);
+                        }
+                    }
+                }
+            }
+        }
+
+        whole_v = role.into_iter().filter_map(|(j, as_)| Some((j, as_?))).collect();
+        // Prune any `VirtualDef::Copy` whose source words do not all come from valid `whole_v` defs.
+        let mut copy_pruned = true;
+        while copy_pruned {
+            copy_pruned = false;
+            let keys: Vec<usize> = whole_v.keys().copied().collect();
+            for m in keys {
+                if let Some(&VirtualDef::Copy { src_rd, count, .. }) = vloads.get(&m) {
+                    let r_role = whole_v[&m];
+                    let ok = (0..count).all(|w| {
+                        let Some(defs) = reach[m].as_ref().and_then(|rm| rm.get(&(src_rd + w))) else {
+                            return false;
+                        };
+                        !defs.is_empty()
+                            && !defs.contains(&None)
+                            && defs.iter().all(|&dj| {
+                                dj.is_some_and(|j| {
+                                    whole_v.get(&j) == Some(&r_role)
+                                        && vloads.get(&j).is_some_and(|vd| vd.group().0 == src_rd)
+                                })
+                            })
+                    });
+                    if !ok {
+                        whole_v.remove(&m);
+                        copy_pruned = true;
+                    }
+                }
+            }
+        }
 
         // Check which pairs stay.
         let mut gone = BTreeSet::new();
@@ -1078,13 +1872,20 @@ fn attempt(
             if s.half != 0 {
                 continue;
             }
-            let operands: [(Vec<u32>, Vec<LoadRole>); 2] = [
-                (vec![s.ra + 2 * s.a, s.ra + 2 * s.a + 1], vec![LoadRole::A]),
-                (
-                    vec![s.rb + 2 * s.p, s.rb + 2 * s.p + 1],
-                    vec![LoadRole::B, LoadRole::BT],
-                ),
-            ];
+            let b_regs = if pair_stride2[&i] {
+                vec![s.rb + s.p, s.rb + s.p + 2]
+            } else {
+                vec![s.rb + 2 * s.p, s.rb + 2 * s.p + 1]
+            };
+            let b_want = if pair_stride2[&i] {
+                vec![LoadRole::B2, LoadRole::BT2]
+            } else {
+                vec![LoadRole::B, LoadRole::BT]
+            };
+            let mut operands: Vec<(Vec<u32>, Vec<LoadRole>)> = vec![(b_regs, b_want)];
+            if !pair_reg_a[&i] {
+                operands.push((vec![s.ra + 2 * s.a, s.ra + 2 * s.a + 1], vec![LoadRole::A]));
+            }
             for (registers, want) in &operands {
                 let bad = registers.iter().any(|&k| {
                     if let Some(reach_at) = reach[i].as_ref()
@@ -1092,7 +1893,7 @@ fn attempt(
                     {
                         return defs
                             .iter()
-                            .any(|&j| j.is_some_and(|j| whole.get(&j).is_none_or(|r| !want.contains(r))));
+                            .any(|&j| j.is_some_and(|j| whole_v.get(&j).is_none_or(|r| !want.contains(r))));
                     }
                     false
                 });
@@ -1113,41 +1914,119 @@ fn attempt(
         }
     }
 
-    // Build load entries.
-    let sites_set: BTreeSet<usize> = out.sites.keys().copied().collect();
-    out.loads = whole
+    // Build `out.copies` and `out.loads`.
+    for &m in whole_v.keys() {
+        if let Some(&VirtualDef::Copy {
+            dst_rd, src_rd, k, ..
+        }) = vloads.get(&m)
+        {
+            out.copies.insert(m, CopyEntry { dst_rd, src_rd, k });
+        }
+    }
+
+    let mut non_escaping: BTreeSet<usize> = out.sites.keys().copied().collect();
+    non_escaping.extend(out.copies.keys().copied());
+
+    let mut escaped_rds: BTreeSet<u32> = BTreeSet::new();
+    for (&m, ce) in &out.copies {
+        if flow.escapes(src, m, ce.dst_rd + ce.k, 1, &non_escaping) {
+            escaped_rds.insert(ce.dst_rd);
+        }
+    }
+
+    out.loads = whole_v
         .iter()
-        .map(|(&j, &as_)| {
-            let (rd, _, count) = loads[&j];
-            (
+        .filter_map(|(&j, &as_)| {
+            let &(rd, _, count) = loads.get(&j)?;
+            let also = flow.escapes(src, j, rd, count, &non_escaping);
+            if also {
+                escaped_rds.insert(rd);
+            }
+            Some((
                 j,
                 LoadEntry {
                     role: as_,
                     rd,
                     count,
-                    also: flow.escapes(src, j, rd, count, &sites_set),
+                    also,
                 },
-            )
+            ))
         })
         .collect();
 
-    // Determine row layout per destination `rd`.
-    // For `Pair4` (LDSM.x4, `!also`), `q = 0` uses `rd..rd+4` (so `half = 1` lives in `rd+2..rd+4`).
-    // If any site reading `(rd, q = 0)` can see `rd+2` or `rd+3` overwritten before or during the pair,
-    // upgrade `rd` to `Copy8` so both `q = 0` and `q = 1` live safely in `rows_at[rd]..+8`.
+    // Propagate `escaped_rds` symmetrically across `out.copies` so Turing GPR layout stays intact.
+    let mut esc_chg = true;
+    while esc_chg {
+        esc_chg = false;
+        for ce in out.copies.values() {
+            if escaped_rds.contains(&ce.dst_rd) && escaped_rds.insert(ce.src_rd) {
+                esc_chg = true;
+            }
+            if escaped_rds.contains(&ce.src_rd) && escaped_rds.insert(ce.dst_rd) {
+                esc_chg = true;
+            }
+        }
+    }
+    for le in out.loads.values_mut() {
+        if escaped_rds.contains(&le.rd) {
+            le.also = true;
+        }
+    }
+
+    // Build `out.reg_a_packs` for register-resident `A` sites (shared across consecutive pairs in a block).
+    let mut reg_a_rds: BTreeSet<u32> = BTreeSet::new();
+    let half0_sites: Vec<usize> = out
+        .sites
+        .iter()
+        .filter_map(|(&i, s)| (s.half == 0).then_some(i))
+        .collect();
+    for &i in &half0_sites {
+        let s = &out.sites[&i];
+        if candidate.get(&i).is_some_and(|c| c.reg_a) {
+            reg_a_rds.insert(s.ra);
+            let reused = half0_sites
+                .iter()
+                .copied()
+                .rev()
+                .find(|&u| u < i && out.sites[&u].ra == s.ra)
+                .is_some_and(|u| {
+                    (u + 1..=i).all(|k| !flow.entered.contains(&k) && flow.kind[k - 1] == "plain")
+                        && !(u..i).any(|k| flow.writes_reg(src, k, s.ra) || flow.writes_reg(src, k, s.ra + 1))
+                });
+            if !reused {
+                out.reg_a_packs.insert(i, s.ra);
+            }
+        }
+    }
+    for &ra in &reg_a_rds {
+        out.layouts.insert(ra, RowLayout::Copy4);
+    }
+
+    // Determine row layout per destination `rd` (both `out.loads` and `out.copies` destinations).
     let mut rds: BTreeSet<u32> = out.loads.values().map(|v| v.rd).collect();
+    for ce in out.copies.values() {
+        rds.insert(ce.dst_rd);
+        rds.insert(ce.src_rd);
+    }
     for rd in std::mem::take(&mut rds) {
         let mut has_4 = false;
         let mut has_2 = false;
-        let mut any_also = false;
+        let mut any_also = escaped_rds.contains(&rd);
         for v in out.loads.values().filter(|v| v.rd == rd) {
             has_4 |= v.count == 4;
             has_2 |= v.count == 2;
             any_also |= v.also;
         }
+        for (&m, ce) in &out.copies {
+            if ce.dst_rd == rd || ce.src_rd == rd {
+                let (_, _, cnt) = vloads[&m].group();
+                has_4 |= cnt == 4;
+                has_2 |= cnt == 2;
+            }
+        }
         let q0_clobbered = if has_4 && !has_2 && !any_also {
             out.sites.iter().any(|(&u, s)| {
-                let uses_q0 = (s.ra == rd && s.a == 0) || (s.rb == rd && s.p == 0);
+                let uses_q0 = (!reg_a_rds.contains(&s.ra) && s.ra == rd && s.a == 0) || (s.rb == rd && s.p == 0);
                 if !uses_q0 {
                     return false;
                 }
@@ -1162,7 +2041,7 @@ fn attempt(
                     };
                     defs.is_empty()
                         || defs.iter().any(|d| match d {
-                            Some(j) => out.loads.get(j).is_none_or(|le| le.rd != rd),
+                            Some(j) => !whole_v.contains_key(j) || vloads[j].group().0 != rd,
                             None => true,
                         })
                 })
@@ -1184,13 +2063,36 @@ fn attempt(
         out.layouts.insert(rd, layout);
     }
 
+    // Unify `RowLayout` across every `CopyEntry` (`src_rd <-> dst_rd`) so word-wise `MOV` is exact.
+    let layout_rank = |l: RowLayout| -> u8 {
+        match l {
+            RowLayout::Half2 => 0,
+            RowLayout::Copy4 => 1,
+            RowLayout::Pair4 => 2,
+            RowLayout::Pair4Half => 3,
+            RowLayout::Copy8 => 4,
+        }
+    };
+    let mut lay_chg = true;
+    while lay_chg {
+        lay_chg = false;
+        for ce in out.copies.values() {
+            let la = out.layouts[&ce.src_rd];
+            let lb = out.layouts[&ce.dst_rd];
+            if la != lb {
+                let joined = if layout_rank(la) >= layout_rank(lb) { la } else { lb };
+                out.layouts.insert(ce.src_rd, joined);
+                out.layouts.insert(ce.dst_rd, joined);
+                lay_chg = true;
+            }
+        }
+    }
+
     if out.sites.is_empty() {
         return PlanWithBad { plan: out, bad: None };
     }
 
     // ---- The accumulator registers: state analysis and conversions ----
-    // of_site[i] = (read, wrote): the first product of a pair reads accumulators of both and writes
-    // both destinations; the second reads and writes the destinations.
     let of_site: BTreeMap<usize, (BTreeSet<u32>, BTreeSet<u32>)> = out
         .sites
         .iter()
@@ -1204,16 +2106,22 @@ fn attempt(
             (i, (read, wrote))
         })
         .collect();
-    let registers: Vec<u32> = {
+    let acc_set: BTreeSet<u32> = {
         let mut s = BTreeSet::new();
         for (read, wrote) in of_site.values() {
             s.extend(read.iter().copied());
             s.extend(wrote.iter().copied());
         }
-        s.into_iter().collect()
+        s
     };
+    let registers: Vec<u32> = acc_set.iter().copied().collect();
+    let (scc_id, scc_nodes, scc_is_loop) = tarjan_sccs(&flow.succ);
 
+    let reg_a_packs_ref = &out.reg_a_packs;
     let use_of = |i: usize, r: u32| -> Option<char> {
+        if reg_a_packs_ref.get(&i).is_some_and(|&ra| r == ra || r == ra + 1) {
+            return Some('t');
+        }
         if let Some((read, wrote)) = of_site.get(&i) {
             if read.contains(&r) && wrote.contains(&r) {
                 return Some('q');
@@ -1225,6 +2133,9 @@ fn attempt(
                 return Some('p');
             }
             return None;
+        }
+        if commute_scales(src, flow, i, r, &acc_set).is_some() {
+            return Some('s');
         }
         if flow.reads_reg(src, i, r)
             || (flow.kind[i] == "other" && !matches!(src[i].mnemonic, "BSSY" | "BSYNC"))
@@ -1246,7 +2157,7 @@ fn attempt(
         pending.remove(0);
         let mut again: BTreeSet<(u32, usize)> = BTreeSet::new();
 
-        // Remove conversions for this register from before/after.
+        // Remove conversions & commutes for this register before solving.
         for cs in out.before.values_mut() {
             cs.retain(|&(cr, _)| cr != r);
         }
@@ -1255,10 +2166,11 @@ fn attempt(
         }
         out.before.retain(|_, cs| !cs.is_empty());
         out.after.retain(|_, cs| !cs.is_empty());
+        out.commutes.retain(|&i, _| !flow.writes_reg(src, i, r));
 
         let uses: Vec<Option<char>> = (0..n).map(|i| use_of(i, r)).collect();
 
-        // Backward: what the register is next used as.
+        // Backward: what the register is next used as (`'s'` is transparent).
         let mut want = vec![DEAD; n];
         let mut changed = true;
         while changed {
@@ -1281,10 +2193,28 @@ fn attempt(
             }
         }
 
+        // Loop SCCs that use `r` in Tensor Core pairs (`q`/`c`/`p`) and have zero `T` uses stay in `State::Q`.
+        let pure_q_scc: Vec<bool> = (0..scc_nodes.len())
+            .map(|cid| {
+                scc_is_loop[cid]
+                    && scc_nodes[cid]
+                        .iter()
+                        .any(|&k| matches!(uses[k], Some('q') | Some('c') | Some('p')))
+                    && !scc_nodes[cid]
+                        .iter()
+                        .any(|&k| uses[k] == Some('t') || (uses[k] == Some('w') && !zero_writer(&src[k])))
+                    && !scc_nodes[cid].iter().any(|&k| forced.contains(&(r, k)))
+            })
+            .collect();
+
         // mode[0] is T whatever the register is next used as (change 4).
         let mode: Vec<State> = (0..n)
             .map(|i| {
-                if want[i] == WANTS_Q && !forced.contains(&(r, i)) && i != 0 {
+                if i != 0
+                    && !forced.contains(&(r, i))
+                    && want[i] != DEAD
+                    && (want[i] == WANTS_Q || pure_q_scc[scc_id[i]])
+                {
                     State::Q
                 } else {
                     State::T
@@ -1301,6 +2231,13 @@ fn attempt(
             }
             if u == Some('c') {
                 return if st == State::Z { State::Z } else { State::Q };
+            }
+            if u == Some('s') {
+                return if st == State::Q || (st == State::Z && mode[i] == State::Q) {
+                    State::Q
+                } else {
+                    State::T
+                };
             }
             if u == Some('w') {
                 return if zero_writer(&src[i]) { State::Z } else { State::T };
@@ -1338,7 +2275,6 @@ fn attempt(
                         mode[i]
                     }
                 };
-                // Before the instruction itself: what it requires.
                 let u = uses[i];
                 let s = if matches!(u, Some('q') | Some('c')) && s == State::T {
                     State::Q
@@ -1350,6 +2286,18 @@ fn attempt(
                 if Some(s) != state[i] {
                     state[i] = Some(s);
                     changed = true;
+                }
+            }
+        }
+
+        // Record commuting `'s'` ops that execute in `State::Q`.
+        for i in 0..n {
+            if uses[i] == Some('s') {
+                let st = state[i].unwrap_or(State::T);
+                if (st == State::Q || (st == State::Z && mode[i] == State::Q))
+                    && let Some(scales) = commute_scales(src, flow, i, r, &acc_set)
+                {
+                    out.commutes.insert(i, CommuteEntry { scales });
                 }
             }
         }
@@ -1395,9 +2343,8 @@ fn attempt(
             if want[i] == DEAD || arrives == State::Z {
                 continue;
             }
-            // Change 3: a place entered several ways where the register is taken as Turing has it
-            // (forced), and whose own instruction is a product of a pair.
-            if matches!(u, Some('q') | Some('c')) && arrives == State::T {
+            let self_before_q = matches!(u, Some('q') | Some('c')) && arrives == State::T;
+            if self_before_q {
                 if !flow.whole[i] {
                     refuse(&mut bad, r);
                 }
@@ -1413,26 +2360,39 @@ fn attempt(
                     && flow.succ[p]
                         .iter()
                         .all(|&s| want[s] != DEAD && mode[s] == arrives && !(zero[s] && state[s] == Some(State::Z)));
-                let (place_is_before, ok) = if kind == "jump" || both {
-                    (true, flow.whole[p])
+                let target_before_ok = !self_before_q
+                    && flow.whole[i]
+                    && flow.pred[i].iter().all(|&q| {
+                        let c_q = after_state(q, state[q]);
+                        c_q == came || c_q == State::Z
+                    });
+                let (place_at_i, place_is_before, ok) = if kind == "jump" || both {
+                    (false, true, flow.whole[p])
                 } else if kind == "plain" && i == p + 1 {
-                    (false, flow.goes_whole(src, p) || flow.lead[i])
+                    (false, false, flow.goes_whole(src, p) || flow.lead[i])
                 } else if kind == "cond" && i == p + 1 && flow.target(p) != Some(i) {
-                    (false, flow.goes_whole(src, p))
+                    (false, false, flow.goes_whole(src, p))
+                } else if target_before_ok {
+                    (true, true, true)
                 } else {
-                    (false, false)
+                    (false, false, false)
                 };
                 if !ok && arrives == State::Q {
                     again.insert((r, i));
+                } else if !ok && came == State::Q && pure_q_scc[scc_id[p]] {
+                    for &k in &scc_nodes[scc_id[p]] {
+                        again.insert((r, k));
+                    }
                 } else if !ok {
                     refuse(&mut bad, r);
                 } else {
+                    let at_pc = if place_at_i { i } else { p };
                     let place = if place_is_before {
                         &mut out.before
                     } else {
                         &mut out.after
                     };
-                    let entry = place.entry(p).or_default();
+                    let entry = place.entry(at_pc).or_default();
                     if !entry.contains(&(r, arrives)) {
                         entry.push((r, arrives));
                     }
@@ -1454,6 +2414,7 @@ fn attempt(
     if !bad.is_empty() {
         out.before.clear();
         out.after.clear();
+        out.commutes.clear();
         return PlanWithBad {
             plan: out,
             bad: Some(bad),
@@ -1482,24 +2443,38 @@ fn sharing(plan: &mut Plan, flow: &Flow, _src: &[Decoded]) {
             }
         }
     }
+    for (&m, ce) in &plan.copies {
+        if let Some(entry) = reads_map.get_mut(&ce.src_rd) {
+            entry.insert(m);
+        }
+    }
 
-    let mut writes_map: BTreeMap<u32, BTreeSet<usize>> = size.keys().map(|&rd| (rd, BTreeSet::new())).collect();
+    let mut kills_map: BTreeMap<u32, BTreeSet<usize>> = size.keys().map(|&rd| (rd, BTreeSet::new())).collect();
+    let mut defs_map: BTreeMap<u32, BTreeSet<usize>> = size.keys().map(|&rd| (rd, BTreeSet::new())).collect();
     for (&j, v) in &plan.loads {
-        writes_map.entry(v.rd).or_default().insert(j);
+        kills_map.entry(v.rd).or_default().insert(j);
+        defs_map.entry(v.rd).or_default().insert(j);
+    }
+    for (&p, &ra) in &plan.reg_a_packs {
+        kills_map.entry(ra).or_default().insert(p);
+        defs_map.entry(ra).or_default().insert(p);
+    }
+    for (&m, ce) in &plan.copies {
+        defs_map.entry(ce.dst_rd).or_default().insert(m);
     }
 
     let mut alive: BTreeMap<u32, Vec<bool>> = BTreeMap::new();
     for &rd in size.keys() {
         let mut out = vec![false; n];
         let reads_rd = &reads_map[&rd];
-        let writes_rd = &writes_map[&rd];
+        let kills_rd = &kills_map[&rd];
         let mut changed = true;
         while changed {
             changed = false;
             for i in (0..n).rev() {
                 let now = flow.succ[i]
                     .iter()
-                    .any(|&t| reads_rd.contains(&t) || (out[t] && !writes_rd.contains(&t)));
+                    .any(|&t| reads_rd.contains(&t) || (out[t] && !kills_rd.contains(&t)));
                 if now != out[i] {
                     out[i] = now;
                     changed = true;
@@ -1513,7 +2488,7 @@ fn sharing(plan: &mut Plan, flow: &Flow, _src: &[Decoded]) {
     for &a in size.keys() {
         for &b in size.keys() {
             if a != b
-                && writes_map[&a]
+                && defs_map[&a]
                     .iter()
                     .any(|&j| alive[&b][j] || reads_map[&b].contains(&j))
             {

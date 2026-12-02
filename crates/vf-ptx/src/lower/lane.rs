@@ -111,9 +111,15 @@ pub(super) enum Lane {
     /// For register-sourced Q-layout A rows: Turing lane holding word `word` (0..4) of row `QRow`,
     /// `(QRow << 2) | word`.
     QRow4(u32),
+    /// For 5-shuffle register-sourced Q-layout A rows: lane `4 * QRow + k1 + 2 * upper` in the
+    /// `bfly(..., 1)`-packed `(even_w, odd_w)` pair (`QForward & 29`, then `| 2` when `upper`).
+    QRowPair(bool),
     /// For register-sourced Q-layout B cols: Turing lane holding word `word` (0..4) of col `lane & 7`,
     /// `((lane & 7) << 2) | word`.
     QCol4(u32),
+    /// For 5-shuffle register-sourced Q-layout B cols: lane `4 * (lane & 7) + h + 2 * upper` in the
+    /// `bfly(..., 1)`-packed `(even_w, odd_w)` pair (`((lane & 7) << 2) | Half`, then `| 2`).
+    QColPair(bool),
     /// For BF16 paired slow-path scalar fallback in Q layout: lane holding `QCols` of
     /// `Bx`/`By` column `2*t_T + {0,1}`, `(lane & 6) | mask` (`mask` in `{0, 1, 16, 17}`).
     QSlowCol(u32),
@@ -184,7 +190,9 @@ impl Lane {
             Lane::QForward => "%vf_yq".to_string(),
             Lane::QBack => "%vf_yt".to_string(),
             Lane::QRow4(w) => format!("%vf_yr{w}"),
+            Lane::QRowPair(upper) => format!("%vf_yrp{}", upper as u32),
             Lane::QCol4(w) => format!("%vf_yk{w}"),
+            Lane::QColPair(upper) => format!("%vf_ykp{}", upper as u32),
             Lane::QSlowCol(m) => format!("%vf_ysl{m}"),
             Lane::M16Row(0) => Lane::PairOffset.name(),
             Lane::M16Row(n) => format!("%vf_m16r{n}"),
@@ -265,8 +273,12 @@ impl Lane {
             Lane::QBack => vec![Lane::Id, Lane::Shift(1), Lane::Half, Lane::Shift(3)],
             Lane::QRow4(0) => vec![Lane::QRow],
             Lane::QRow4(_) => vec![Lane::QRow4(0)],
+            Lane::QRowPair(false) => vec![Lane::QForward],
+            Lane::QRowPair(true) => vec![Lane::QRowPair(false)],
             Lane::QCol4(0) => vec![Lane::QColumnOf(0)],
             Lane::QCol4(_) => vec![Lane::QCol4(0)],
+            Lane::QColPair(false) => vec![Lane::Id, Lane::Half],
+            Lane::QColPair(true) => vec![Lane::QColPair(false)],
             Lane::QSlowCol(0) => vec![Lane::Id],
             Lane::QSlowCol(_) => vec![Lane::QSlowCol(0)],
             Lane::M16Row(_) => vec![Lane::PairOffset],
@@ -418,8 +430,12 @@ impl Lane {
             ),
             Lane::QRow4(0) => format!("shl.b32 {d}, {}, 2;", Lane::QRow.name()),
             Lane::QRow4(w) => format!("or.b32 {d}, {}, {w};", Lane::QRow4(0).name()),
+            Lane::QRowPair(false) => format!("and.b32 {d}, {}, 29;", Lane::QForward.name()),
+            Lane::QRowPair(true) => format!("or.b32 {d}, {}, 2;", Lane::QRowPair(false).name()),
             Lane::QCol4(0) => format!("shl.b32 {d}, {}, 2;", Lane::QColumnOf(0).name()),
             Lane::QCol4(w) => format!("or.b32 {d}, {}, {w};", Lane::QCol4(0).name()),
+            Lane::QColPair(false) => format!("bfi.b32 {d}, {l}, {}, 2, 3;", Lane::Half.name()),
+            Lane::QColPair(true) => format!("or.b32 {d}, {}, 2;", Lane::QColPair(false).name()),
             Lane::QSlowCol(0) => format!("and.b32 {d}, {l}, 6;"),
             Lane::QSlowCol(m) => format!("or.b32 {d}, {}, {m};", Lane::QSlowCol(0).name()),
             Lane::M16Row(n) => {

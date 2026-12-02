@@ -384,6 +384,10 @@ pub struct Options {
     /// integrated with `ldmatrix` sinking and paired `mma.m8n8k4.row.col`, keeping exact scalar
     /// `fma.rn.f32` fallback when any operand fails normal-FP16 representability.
     pub bf16_ptx_tc: bool,
+    /// Lower BF16 `mma.m16n8k16` and `mma.m16n8k8` unconditionally onto Volta FP16 Tensor Cores
+    /// by clamping finite magnitudes > 65504 to +-65504, flushing BF16 subnormals < 2^-14 to +-0,
+    /// and preserving NaNs, with zero `vote.sync` guards and zero scalar slow-path blocks.
+    pub bf16_fast_tc: bool,
     /// Replace each instruction of a form that `reported_trap_form` accepts by a reported trap,
     /// instead of making its whole function trap: a call of `__assertfail` with a message that
     /// names the form (the driver writes it, with the function, the block and the thread, when it is
@@ -506,7 +510,7 @@ pub(crate) fn body_reporting_shared(
         ),
         None => (text, items, Counts::default()),
     };
-    let group_options = if options.bf16_ptx_tc {
+    let group_options = if options.bf16_ptx_tc || options.bf16_fast_tc {
         Options {
             bf16_tc_groups: false,
             bf16_tc_tiles: false,
@@ -533,6 +537,34 @@ pub(crate) fn body_reporting_shared(
         ),
         None => (text, items, 0),
     };
+    // Volta register-file ceiling guard (`255` GPRs/thread): when a function body accumulates
+    // into > 96 distinct INT32 destination registers (e.g. CUTLASS `WarpShape<64,64,64>` with
+    // 128 accumulators + double-buffered fragments), unpacking byte operands to 2x-wider `f16x2`
+    // plus FP32 shadow accumulators exceeds 255 registers and spills to local memory. Falling
+    // back to `dp4a` + `multi_ld` keeps it strictly zero-spill (~48 TOPS), while <= 96-acc tiles
+    // (Triton `128x128` = 64 accs, SageAttention = 32-64 accs) run on Volta Tensor Cores at full speed.
+    let options = if options.int8_tc {
+        let mut int8_dst_regs: HashSet<&str> = HashSet::new();
+        for item in &items {
+            if let Kind::Statement { opcode, operands, .. } = &item.kind {
+                let op = &text[opcode.clone()];
+                if op.starts_with("mma.") && (op.contains(".s8.") || op.contains(".u8.")) {
+                    let ops = &text[operands.clone()];
+                    int8_dst_regs.extend(scan::names(types::first_operand(ops)));
+                }
+            }
+        }
+        if int8_dst_regs.len() > 96 {
+            Options {
+                int8_tc: false,
+                ..options
+            }
+        } else {
+            options
+        }
+    } else {
+        options
+    };
     let fused_i8 = if options.int8_tc {
         matrix::fuse_m8n8k16(text, &items)
     } else {
@@ -547,16 +579,26 @@ pub(crate) fn body_reporting_shared(
         ),
         None => (text, items, 0),
     };
+    let plan = Plan::new(text, &items, options, shared_aligned, whole_entry);
+    let distinct_int8_pairs = plan
+        .pairs
+        .second
+        .values()
+        .filter(|p| matches!(p.kind, pairs::PairKind::Int8 { .. }))
+        .map(|p| (p.x.clone(), p.y.clone()))
+        .collect::<HashSet<_>>()
+        .len();
     let mut body = Body {
         text,
         out: String::with_capacity(text.len() + text.len() / 2),
+        cold_out: String::new(),
         copied: 1,
         first_line: true,
         registers: 0,
         wide_registers: 0,
         half_registers: 0,
         lane: Vec::new(),
-        plan: Plan::new(text, &items, options, shared_aligned, whole_entry),
+        plan,
         loaded: HashMap::new(),
         filled: HashSet::new(),
         remembered: HashMap::new(),
@@ -586,6 +628,15 @@ pub(crate) fn body_reporting_shared(
                 .all(|item| item.kind != Kind::Line || crate::deps::debug_location(&text[item.range.clone()])),
         active_chains: BTreeMap::new(),
         kept_halves: BTreeMap::new(),
+        kept_q_halves: BTreeMap::new(),
+        active_int8_chains: BTreeMap::new(),
+        distinct_int8_pairs,
+        q_cols_byte_slots: Vec::new(),
+        q_rows_byte_slots: Vec::new(),
+        q_bf16_fast_count: 0,
+        bf16_fast_count: 0,
+        pending_cp_stores: Vec::new(),
+        pending_cp_kind: None,
         current_index: 0,
         reported_forms: Vec::new(),
     };
@@ -663,7 +714,37 @@ pub(crate) fn body_reporting_shared(
     if let Some((_, sources)) = missing.first() {
         return Err(not_loaded(&sources.join(", ")));
     }
-    body.out.push_str(&text[body.copied..]);
+    if body.cold_out.is_empty() {
+        body.out.push_str(&text[body.copied..]);
+    } else {
+        let close_pos = text.rfind('}').unwrap_or(text.len());
+        body.out.push_str(&text[body.copied..close_pos]);
+        let ends_with_terminator = items
+            .iter()
+            .rev()
+            .find(|item| item.kind != Kind::Line)
+            .is_some_and(|item| match &item.kind {
+                Kind::Statement {
+                    guarded: false, opcode, ..
+                } => matches!(
+                    text[opcode.clone()].split('.').next(),
+                    Some("ret" | "exit" | "trap" | "bra")
+                ),
+                _ => false,
+            });
+        if !ends_with_terminator {
+            if body.out.ends_with('\n') {
+                body.out.push_str("\tret;");
+            } else {
+                body.out.push_str("\n\tret;");
+            }
+        } else if body.out.ends_with('\n') {
+            body.out.pop();
+        }
+        body.out.push_str(&body.cold_out);
+        body.out.push('\n');
+        body.out.push_str(&text[close_pos..]);
+    }
     // The fast and fallback paths implement the same group of source operations.
     body.counts.tensor = body.counts.tensor + fused_i8_count - (added_products + extra.tensor);
     body.counts.other -= extra.other;

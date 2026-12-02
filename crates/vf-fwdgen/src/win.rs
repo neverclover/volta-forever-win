@@ -407,9 +407,11 @@ static BOOL CALLBACK init_bf16_runtime(PINIT_ONCE once, PVOID param, PVOID *ctx)
     (void)once; (void)param; (void)ctx;
     int is_safe = env_eq_w(L"VF_SAFE", L"1");
     int fp8_on = !is_safe && !env_eq_w(L"VF_CUBLAS_FP8", L"0");
-    if (!env_switch_on(L"VF_CUBLAS_BF16_TC") && !env_switch_on(L"VF_CUBLAS_BF16_TC_FAST") &&
+    int tcf_on = !is_safe && !env_eq_w(L"VF_CUBLAS_BF16_TC_FAST", L"0");
+    int i8_on = !is_safe && !env_eq_w(L"VF_CUBLAS_INT8_TC", L"0");
+    if (!env_switch_on(L"VF_CUBLAS_BF16_TC") && !tcf_on &&
         !env_switch_on(L"VF_CUBLAS_BF16_SKINNY") &&
-        !env_switch_on(L"VF_CUBLAS_INT8_TC") && !env_switch_on(L"VF_CUBLAS_INT8_TC_FAST") &&
+        !i8_on && !env_switch_on(L"VF_CUBLAS_INT8_TC_FAST") &&
         !env_switch_on(L"VF_CUBLAS_FP16_ACC") && !fp8_on) {
         return TRUE;
     }

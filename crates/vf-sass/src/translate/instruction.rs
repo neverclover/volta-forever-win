@@ -13,7 +13,7 @@ use super::borrowed::ConstDef;
 use super::context::{Ctx, apply_rule};
 use super::matrix::{translate_imma, translate_matrix_load, translate_matrix_product, translate_movm};
 use super::matrix::{translate_rule, translate_uniform_address};
-use super::util::{late, put_operand, put_operand_by_class, put_operand_on_word};
+use super::util::{late, put_operand, put_operand_by_class, put_operand_on_word, read_announced};
 use super::{ARRIVES, Item, Refused, with_stall};
 
 /// Try to fold a 32-bit read-only constant (`ULDC` 32-bit or `UMOV` immediate) directly into a
@@ -127,6 +127,41 @@ pub(super) fn fold_const_ur_word(d: &Decoded, u: u32, def: ConstDef) -> Option<u
 // ---- translate_one ----
 
 pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
+    if let Some(scales) = ctx.q.and_then(|p| p.commutes.get(&i)).map(|cm| cm.scales.clone()) {
+        if !scales.is_empty() {
+            let (mut prefix, mapped) = ctx.emit_commute_scales(i, &scales)?;
+            let mut cur_w = d.word & !REUSE;
+            if !prefix.is_empty() {
+                cur_w &= !(63u128 << WAIT);
+            }
+            for (op_name, tmp_reg) in mapped {
+                let op_id = match op_name {
+                    "Rb" => OP_RB,
+                    "Rc" => OP_RC,
+                    _ => return Err(Refused(format!("unexpected commute operand {op_name}"))),
+                };
+                cur_w = put_operand_on_word(d, cur_w, op_id, tmp_reg as u64, 75)?;
+            }
+            let mut dec75 = crate::decode::Decoder::new(75);
+            let patched_d = dec75
+                .decode(cur_w)
+                .ok_or_else(|| Refused(format!("cannot re-decode commuted instruction at 0x{:x}", 16 * i)))?;
+            let mut body = translate_one_inner(ctx, i, &patched_d)?;
+            for item in &mut body {
+                item.changed = true;
+            }
+            prefix.extend(body);
+            return Ok(prefix);
+        }
+    }
+    let mut out = translate_one_inner(ctx, i, d)?;
+    if let Some(ce) = ctx.q.and_then(|p| p.copies.get(&i)).copied() {
+        out.extend(ctx.emit_copy_forward(i, ce)?);
+    }
+    Ok(out)
+}
+
+fn translate_one_inner(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
     let w = d.word;
     let name = d.name;
 
@@ -241,6 +276,9 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         return translate_brxu(ctx, i, d, wait);
     }
     if let Some(items) = translate_ur_convert(ctx, i, d)? {
+        return Ok(items);
+    }
+    if let Some(items) = translate_uniform_bitop(ctx, i, d)? {
         return Ok(items);
     }
 
@@ -737,6 +775,69 @@ fn translate_ur_convert(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Option<V
     Ok(Some(vec![late(target, out, i, "ordinary registers")?]))
 }
 
+/// Uniform bit-manipulation instructions (`UFLO`, `UBREV`, `UPOPC`) lowered to their
+/// ordinary Volta equivalents (`FLO`, `BREV`, `POPC`) via `assemble_vf_class_strict`.
+fn translate_uniform_bitop(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Option<Vec<Item>>, Refused> {
+    let target = match d.name {
+        "uflo__URURUR_URURUR" => "flo__RRR_RRR",
+        "uflo__URuIUR_URuIR" => "flo__RuIR_RIR",
+        "ubrev__URURUR_URUR" => "brev__RRR_RRR",
+        "ubrev__URuIUR_URI" => "brev__RuIR_RIR",
+        "upopc__URURUR_URUUR" => "popc__RRR_RRR",
+        "upopc__URuIUR_URIR" => "popc__RuIR_RIR",
+        _ => return Ok(None),
+    };
+    let w = d.word;
+    let mut ops_owned: Vec<(String, u32)> = Vec::with_capacity(d.ops.len() + 2);
+    for &(name_id, val) in &d.ops {
+        let oname = OP_NAMES[name_id as usize];
+        if oname.starts_with("TABLES_opex_")
+            || matches!(
+                oname,
+                "req_bit_set"
+                    | "usched_info"
+                    | "batch_t"
+                    | "pm_pred"
+                    | "reuse_src_a"
+                    | "reuse_src_b"
+                    | "reuse_src_c"
+                    | "reuse_src_e"
+            )
+        {
+            continue;
+        }
+        match oname {
+            "URd" => ops_owned.push(("Rd".to_string(), ctx.r(val)?)),
+            "URb" => ops_owned.push(("Rb".to_string(), ctx.r(val)?)),
+            "UPg" => ops_owned.push(("Pg".to_string(), ctx.p(val)?)),
+            "UPg@not" => ops_owned.push(("Pg@not".to_string(), val)),
+            "UPu" => ops_owned.push(("Pu".to_string(), ctx.p(val)?)),
+            "URb@invert" => ops_owned.push(("Rb@invert".to_string(), val)),
+            "URb@not" => ops_owned.push(("Rb@not".to_string(), val)),
+            "src_rel_sb" | "dst_wr_sb" => ops_owned.push((oname.to_string(), val)),
+            _ => ops_owned.push((oname.to_string(), val)),
+        }
+    }
+    let refs: Vec<(&str, u32)> = ops_owned.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let out = assemble::assemble_vf_class_strict(target, &refs).ok_or_else(|| {
+        Refused(format!(
+            "cannot assemble {} for {} at 0x{:x}",
+            target,
+            d.name,
+            16 * i
+        ))
+    })?;
+    let out = (out & !SCHEDULING) | (w & SCHEDULING);
+    if ctx.dec70.decode(out).is_none() {
+        return Err(Refused(format!(
+            "{} at 0x{:x} has a value that sm_70 does not have",
+            d.name,
+            16 * i
+        )));
+    }
+    Ok(Some(vec![late(target, out, i, "ordinary registers")?]))
+}
+
 /// `I2IP.{U8,S8,U16,S16,U4,S4,U2,S2}.S32.SAT Rd, Ra, Rb/Sb/URb/Cb, Rc`:
 /// saturate two signed 32-bit integers (`Ra`, `B`) to the narrow target width and pack into
 /// the low bits of `Rd` (`B` lowest, then `A`, with upper bits shifted from `Rc`).
@@ -1099,6 +1200,18 @@ fn translate_stride(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<
         _ => return Err(Refused(format!("unknown stride {}", stride_val))),
     };
     let ra = d.op_or(OP_RA, 255);
+    let is_borrowed = ctx.pool_at.is_none() && ctx.borrow.is_some();
+    if ra < 255
+        && let Some(shadow) = ctx.reuse_scaled_addr(ra, shift)
+    {
+        let mut plain = put_operand(d, OP_STRIDE, 0, 75)?;
+        plain = put_operand_on_word(d, plain, OP_RA, shadow as u64, 75)?;
+        let announced = read_announced(d.name, plain & !REUSE, i)?;
+        let mut mem_item = Item::new(announced | wait, i, "on the product", true);
+        mem_item.lazy_rd_reg = Some(shadow);
+        ctx.scaled_set_this_inst = Some((ra, shift, shadow, is_borrowed));
+        return Ok(vec![mem_item]);
+    }
     // The register times the stride in the pool, then the plain instruction on it.
     let shadow = ctx.pool(1)?;
     let scale = assemble::assemble(
@@ -1115,10 +1228,11 @@ fn translate_stride(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<
     .ok_or_else(|| Refused("cannot assemble SHF for stride".into()))?;
     let mut plain = put_operand(d, OP_STRIDE, 0, 75)?;
     plain = put_operand_on_word(d, plain, OP_RA, shadow as u64, 75)?;
-    Ok(vec![
-        Item::new(scale | wait, i, "stride", true),
-        late(d.name, plain, i, "on the product")?,
-    ])
+    let announced = read_announced(d.name, plain & !REUSE, i)?;
+    let mut mem_item = Item::new(announced, i, "on the product", true);
+    mem_item.lazy_rd_reg = Some(shadow);
+    ctx.scaled_set_this_inst = Some((ra, shift, shadow, is_borrowed));
+    Ok(vec![Item::new(scale | wait, i, "stride", true), mem_item])
 }
 
 fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<Item>, Refused> {

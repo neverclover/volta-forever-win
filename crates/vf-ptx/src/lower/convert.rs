@@ -129,15 +129,46 @@ impl<'a> Body<'a> {
     /// 13 low bits of the mantissa are dropped, whatever the value (a NaN with nothing else is an
     /// infinity), and so they are here.
     pub(super) fn mma_sums(&mut self, element: Element, d: &[&str], a: &[&str], b: &[&str], c: &[&str], followed: bool) {
-        if element == Element::Bf16 && self.options.bf16_ptx_tc {
-            self.mma_bf16_unpaired_tc(d, a, b, c, followed);
-            return;
+        if element == Element::Bf16 {
+            if self.options.bf16_fast_tc {
+                self.mma_bf16_unpaired_fast(d, a, b, c);
+                return;
+            }
+            if self.options.bf16_ptx_tc {
+                self.mma_bf16_unpaired_tc(d, a, b, c, followed);
+                return;
+            }
         }
         self.mma_sums_scalar(element, d, a, b, c);
     }
 
+    /// Unpaired BF16 `m16n8k16` / `m16n8k8` fast Tensor Core path (`Options::bf16_fast_tc`):
+    /// clamps finite magnitudes > 65504 to +-65504, flushes BF16 subnormals < 2^-14 to +-0,
+    /// preserves NaNs, and runs unconditionally on Volta FP16 Tensor Cores with zero `vote.sync`
+    /// and zero scalar fallback code.
+    fn mma_bf16_unpaired_fast(&mut self, d: &[&str], a: &[&str], b: &[&str], c: &[&str]) {
+        let a_h: Vec<String> = a.iter().map(|&s| self.bf16_reg_to_f16x2_fast(s)).collect();
+        let b_h: Vec<String> = b.iter().map(|&s| self.bf16_reg_to_f16x2_fast(s)).collect();
+        let a_refs: Vec<&str> = a_h.iter().map(String::as_str).collect();
+        let b_refs: Vec<&str> = b_h.iter().map(String::as_str).collect();
+        self.mma_f32(d, &a_refs, &b_refs, c);
+    }
+
+    fn bf16_reg_to_f16x2_fast(&mut self, src: &str) -> String {
+        if let Some(found) = self.recall(Form::Bf16Fast, &[src]) {
+            return found[0].clone();
+        }
+        let dst = self.fresh();
+        self.emit_bf16_to_f16x2_clamped(&dst, src);
+        if self.bf16_fast_count < 32 {
+            self.bf16_fast_count += 1;
+            self.remember(Form::Bf16Fast, &[src], std::slice::from_ref(&dst));
+        }
+        dst
+    }
+
     /// Unpaired BF16 `m16n8k16` / `m16n8k8` with warp-uniform FP16 Tensor Core fast path and exact
-    /// scalar `fma.rn.f32` fallback when any operand fails normal-FP16 representability.
+    /// out-of-line scalar `fma.rn.f32` fallback when any operand fails normal-FP16 representability.
     fn mma_bf16_unpaired_tc(&mut self, d: &[&str], a: &[&str], b: &[&str], c: &[&str], followed: bool) {
         let mut unique: Vec<&str> = Vec::with_capacity(a.len() + b.len());
         for &src in a.iter().chain(b) {
@@ -149,6 +180,10 @@ impl<'a> Body<'a> {
         self.bf16_guards += 1;
         self.scratch_predicate = true;
         self.emit_bf16_tc_guard(&unique, id);
+
+        let saved_remembered = self.remembered.clone();
+        let saved_dependents = self.dependents.clone();
+
         // Fast path: convert each unique BF16x2 register once, then run Volta FP16 Tensor Cores.
         let mut conv: std::collections::HashMap<&str, String> = std::collections::HashMap::with_capacity(unique.len());
         let tmp = self.fresh();
@@ -161,7 +196,6 @@ impl<'a> Body<'a> {
         let b_h: Vec<String> = b.iter().map(|s| conv[s].clone()).collect();
         let a_refs: Vec<&str> = a_h.iter().map(String::as_str).collect();
         let b_refs: Vec<&str> = b_h.iter().map(String::as_str).collect();
-        // Run without relying on or polluting branch-local `Form::Wide` across the join.
         let mut acc: Vec<String> = c.iter().chain(c).map(|name| name.to_string()).collect();
         for (a_pair, &b_reg) in a_refs.chunks(2).zip(&b_refs) {
             acc = self.volta_pair::<8>("f32.f16.f16.f32", a_pair, b_reg, &acc).to_vec();
@@ -172,20 +206,45 @@ impl<'a> Body<'a> {
                 emit!(self, "selp.b32 {name}, {}, {}, {odd};", acc[4 + at], acc[at]);
             }
         }
-        emit!(self, "bra.uni $vf_bfdone{id};");
-        let _ = write!(self.out, "\n$vf_bfslow{id}:");
-        self.shuffles = 0;
-        // Slow path: clear branch-local remembered state from fast path before scalar fallback.
-        self.mma_sums_scalar(Element::Bf16, d, a, b, c);
+
+        // Out-of-line slow path emitted at the end of the function so it never pollutes I-cache.
+        self.with_cold(|body| {
+            let _ = write!(body.out, "\n$vf_bfslow{id}:");
+            body.mma_sums_scalar(Element::Bf16, d, a, b, c);
+            emit!(body, "bra.uni $vf_bfdone{id};");
+        });
+
+        self.remembered = saved_remembered;
+        self.dependents = saved_dependents;
         let _ = write!(self.out, "\n$vf_bfdone{id}:");
         self.shuffles = 0;
-        // Branch-local derived values (from either arm) are not valid past the join.
-        self.remembered.clear();
-        self.dependents.clear();
         for name in d {
             self.written(name);
         }
         self.nothing(followed);
+    }
+
+    /// Pure INT32 SIMD clamped/flushed conversion of a packed BF16x2 word `src` into `f16x2` `dst`:
+    /// - `|bf16| < 2^-14` (`< 0x3880`, zero and BF16 subnormals) -> `+-0.0h`
+    /// - `2^-14 <= |bf16| <= 65280` (`0x3880..=0x477f`) -> exact normal `f16`
+    /// - `65536 <= |bf16| <= Inf` (`0x4780..=0x7f80`) -> clamped `+-65504.0h` (`0x7bff` / `0xfbff`)
+    /// - `NaN` (`|bf16| >= 0x7f81`) -> quiet `NaN` (`0x7fff` / `0xffff`)
+    pub(super) fn emit_bf16_to_f16x2_clamped(&mut self, dst: &str, src: &str) {
+        let [abs, ge, gt, nrm, res, nan]: [String; 6] = self.fresh_n();
+        emit!(self, "and.b32 {abs}, {src}, 0x7fff7fff;");
+        emit!(self, "add.u32 {ge}, {abs}, 0x47804780;");
+        emit!(self, "prmt.b32 {ge}, {ge}, 0, 0xbb99;");
+        emit!(self, "add.u32 {gt}, {abs}, 0x38803880;");
+        emit!(self, "prmt.b32 {gt}, {gt}, 0, 0xbb99;");
+        emit!(self, "shl.b32 {nrm}, {abs}, 3;");
+        emit!(self, "and.b32 {nrm}, {nrm}, 0x3ff83ff8;");
+        emit!(self, "lop3.b32 {nrm}, {nrm}, {abs}, 0x40004000, 0xf8;");
+        emit!(self, "lop3.b32 {res}, {nrm}, {ge}, {gt}, 0x40;");
+        emit!(self, "lop3.b32 {res}, {res}, {gt}, 0x7bff7bff, 0xf8;");
+        emit!(self, "add.u32 {nan}, {abs}, 0x007f007f;");
+        emit!(self, "shr.u32 {nan}, {nan}, 5;");
+        emit!(self, "lop3.b32 {res}, {res}, {nan}, 0x04000400, 0xf8;");
+        emit!(self, "lop3.b32 {dst}, {res}, {src}, 0x80008000, 0xf8;");
     }
 
     /// Emit the warp-uniform guard checking that every packed BF16 word in `words` is either

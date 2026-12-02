@@ -41,6 +41,7 @@ use super::types::{ByteElement, Element, first_operand, integer};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PairKind {
     Fp16,
+    Fp16Half,
     Int8 {
         a: ByteElement,
         b: ByteElement,
@@ -118,6 +119,14 @@ pub(super) struct Pairs<'a> {
     pub(super) q_rows_uses: HashMap<(&'a str, &'a str), usize>,
     /// Reuse counts of each B pair `(bx, by)` across standing pairs (for byte-to-FP16 caching).
     pub(super) q_cols_uses: HashMap<(&'a str, &'a str), usize>,
+    /// `(second_item_idx, f)` where `(a0, a1)` has another byte-pair consumer later in the same block.
+    pub(super) has_later_q_rows: HashSet<(usize, usize)>,
+    /// `(second_item_idx, f)` where `(bx, by)` has another byte-pair consumer later in the same block.
+    pub(super) has_later_q_cols: HashSet<(usize, usize)>,
+    /// `second_item_idx` of `PairKind::Bf16Tc` pairs absorbed into a later tile-guarded group anchor.
+    pub(super) bf16_group_member: HashSet<usize>,
+    /// `anchor_second_item_idx` -> ordered `second_item_idx` list for a coalesced `Bf16Tc` group.
+    pub(super) bf16_groups: HashMap<usize, Vec<usize>>,
 }
 
 /// How control leaves an instruction.
@@ -482,7 +491,30 @@ fn candidate<'a>(
             a,
             b,
             c,
-        } if options.aligned_rows => (PairKind::Fp16, d, a, b, c, true, options.pair_trans_b),
+        } if options.aligned_rows => (
+            PairKind::Fp16,
+            d,
+            a,
+            b,
+            c,
+            !options.pair_trans_b,
+            options.pair_trans_b,
+        ),
+        Tensor::Product {
+            half: true,
+            d,
+            a,
+            b,
+            c,
+        } if options.pair_trans_b => (
+            PairKind::Fp16Half,
+            d,
+            a,
+            b,
+            c,
+            false,
+            options.pair_trans_b,
+        ),
         Tensor::AmpereBytes {
             types,
             satfinite,
@@ -532,10 +564,13 @@ fn candidate<'a>(
             a,
             b,
             c,
-        } if options.bf16_ptx_tc => (PairKind::Bf16Tc, d, a, b, c, false, false),
+        } if options.bf16_ptx_tc || options.bf16_fast_tc => {
+            (PairKind::Bf16Tc, d, a, b, c, false, options.pair_trans_b)
+        }
         _ => return None,
     };
-    if d.len() != 4 || c.len() != 4 || raw_a.len() != 2 * raw_b.len() || d.contains(&"_") {
+    let acc_len = if kind == PairKind::Fp16Half { 2 } else { 4 };
+    if d.len() != acc_len || c.len() != acc_len || raw_a.len() != 2 * raw_b.len() || d.contains(&"_") {
         return None;
     }
     let distinct = d.iter().collect::<HashSet<_>>().len() == d.len();
@@ -896,7 +931,7 @@ pub(super) fn plan<'a>(
                 registers.extend(destinations(ends));
                 if candidates[ends.0]
                     .as_ref()
-                    .is_some_and(|c| matches!(c.kind, PairKind::Int8 { .. }))
+                    .is_some_and(|c| matches!(c.kind, PairKind::Int8 { .. } | PairKind::Fp16Half))
                 {
                     int8_registers.extend(destinations(ends));
                 }
@@ -1059,6 +1094,8 @@ pub(super) fn plan<'a>(
             } else {
                 pairs.plain_operands.insert(a[0]);
                 pairs.plain_operands.insert(a[1]);
+                pairs.plain_operands.insert(plan.origin_reg_src(a[0]));
+                pairs.plain_operands.insert(plan.origin_reg_src(a[1]));
             }
             let both_b_ld = x.b_from_ld[f] && y.b_from_ld[f];
             b_from_ld.push(both_b_ld);
@@ -1104,5 +1141,171 @@ pub(super) fn plan<'a>(
             },
         );
     }
+
+    // Per-basic-block backward liveness of byte-pair `QRowsByte` and `QColsByte` operands so dead
+    // `A` rows and dead `B` cols are evicted immediately after their last consumer in the block.
+    let mut seen_rows: HashSet<(&'a str, &'a str)> = HashSet::new();
+    let mut seen_cols: HashSet<(&'a str, &'a str)> = HashSet::new();
+    for k in (0..n).rev() {
+        let instr = &graph.instructions[k];
+        if instr.flow != Flow::Next {
+            seen_rows.clear();
+            seen_cols.clear();
+        }
+        if let Some(p) = pairs.second.get(&instr.item)
+            && matches!(p.kind, PairKind::Int8 { .. } | PairKind::Fp8 { .. } | PairKind::Bf16Tc)
+        {
+            for f in (0..p.bx.len()).rev() {
+                let rk = (p.a[2 * f], p.a[2 * f + 1]);
+                if !seen_rows.insert(rk) {
+                    pairs.has_later_q_rows.insert((instr.item, f));
+                }
+                let ck = (p.bx[f], p.by[f]);
+                if !seen_cols.insert(ck) {
+                    pairs.has_later_q_cols.insert((instr.item, f));
+                }
+            }
+        } else if !pairs.first.contains(&instr.item) {
+            for written_name in scan::names(first_operand(instr.operands)) {
+                seen_rows.retain(|&(r0, r1)| r0 != written_name && r1 != written_name);
+                seen_cols.retain(|&(c0, c1)| c0 != written_name && c1 != written_name);
+            }
+        }
+        if k == 0 || graph.predecessors[k] != [k - 1] || instr.scope {
+            seen_rows.clear();
+            seen_cols.clear();
+        }
+    }
+
+    // Coalesce consecutive straight-line `PairKind::Bf16Tc` pairs (up to 16 pairs and <= 64 unique
+    // 32-bit operand words) into tile-guarded groups when `bf16_ptx_tc && !bf16_fast_tc`.
+    if options.bf16_ptx_tc && !options.bf16_fast_tc {
+        let mut group: Vec<usize> = Vec::new();
+        let mut group_acc: HashSet<&'a str> = HashSet::new();
+        let mut group_src: HashSet<&'a str> = HashSet::new();
+        let mut group_ld: HashSet<usize> = HashSet::new();
+        let mut group_words: HashSet<(&'a str, &'a str, bool, bool)> = HashSet::new();
+        let flush_group = |group: &mut Vec<usize>,
+                           group_acc: &mut HashSet<&'a str>,
+                           group_src: &mut HashSet<&'a str>,
+                           group_ld: &mut HashSet<usize>,
+                           group_words: &mut HashSet<(&'a str, &'a str, bool, bool)>,
+                           pairs: &mut Pairs<'a>| {
+            if let Some(&anchor) = group.last() {
+                for &member in &group[..group.len() - 1] {
+                    pairs.bf16_group_member.insert(member);
+                }
+                pairs.bf16_groups.insert(anchor, std::mem::take(group));
+                group_acc.clear();
+                group_src.clear();
+                group_ld.clear();
+                group_words.clear();
+            }
+        };
+        for (k, instr) in graph.instructions.iter().enumerate() {
+            if !group.is_empty() && (k == 0 || graph.predecessors[k] != [k - 1] || instr.scope) {
+                flush_group(
+                    &mut group,
+                    &mut group_acc,
+                    &mut group_src,
+                    &mut group_ld,
+                    &mut group_words,
+                    &mut pairs,
+                );
+            }
+            let bf16_info = pairs
+                .second
+                .get(&instr.item)
+                .filter(|p| p.kind == PairKind::Bf16Tc)
+                .map(|p| {
+                    let mut pair_words = Vec::with_capacity(p.bx.len() * 2);
+                    for f in 0..p.bx.len() {
+                        pair_words.push((p.a[2 * f], p.a[2 * f + 1], false, false));
+                        pair_words.push((p.bx[f], p.by[f], true, p.b_from_ld[f] && p.transposed[f]));
+                    }
+                    let y_cand = candidates[k].as_ref();
+                    let x_cand = partner[k].and_then(|pk| candidates[pk].as_ref());
+                    let src_regs: Vec<&'a str> = p
+                        .a
+                        .iter()
+                        .chain(&p.bx)
+                        .chain(&p.by)
+                        .chain(y_cand.into_iter().flat_map(|c| c.raw_a.iter().chain(&c.raw_b)))
+                        .chain(x_cand.into_iter().flat_map(|c| c.raw_a.iter().chain(&c.raw_b)))
+                        .copied()
+                        .collect();
+                    let acc_regs: Vec<&'a str> = p.x.iter().chain(&p.y).copied().collect();
+                    (pair_words, acc_regs, src_regs)
+                });
+            if let Some((pair_words, acc_regs, src_regs)) = bf16_info {
+                let mut combined = group_words.clone();
+                combined.extend(pair_words.iter().copied());
+                let hazard = src_regs.iter().any(|r| group_acc.contains(r))
+                    || acc_regs.iter().any(|r| group_src.contains(r));
+                if !group.is_empty() && (group.len() >= 16 || combined.len() > 32 || hazard) {
+                    flush_group(
+                        &mut group,
+                        &mut group_acc,
+                        &mut group_src,
+                        &mut group_ld,
+                        &mut group_words,
+                        &mut pairs,
+                    );
+                }
+                group_words.extend(pair_words);
+                group_acc.extend(acc_regs);
+                for r in &src_regs {
+                    group_src.insert(*r);
+                    if let Some(origin) = plan.origins.get(*r) {
+                        group_ld.insert(origin.statement);
+                    }
+                }
+                group.push(instr.item);
+                if instr.flow != Flow::Next {
+                    flush_group(
+                        &mut group,
+                        &mut group_acc,
+                        &mut group_src,
+                        &mut group_ld,
+                        &mut group_words,
+                        &mut pairs,
+                    );
+                }
+            } else if !group.is_empty() {
+                let is_bf16_first = pairs.first.contains(&instr.item)
+                    && candidates[k].as_ref().is_some_and(|c| c.kind == PairKind::Bf16Tc);
+                let safe_other = instr.flow == Flow::Next
+                    && !super::may_change_shared(instr.opcode)
+                    && !super::parse::is_tensor(instr.opcode)
+                    && !super::parse::is_later(instr.opcode)
+                    && instr.opcode != super::TANH
+                    && !pairs.before.contains_key(&instr.item)
+                    && !pairs.after.contains_key(&instr.item)
+                    && !pairs.q_alu.contains_key(&instr.item)
+                    && !group_ld.contains(&instr.item)
+                    && scan::names(instr.operands).all(|n| !group_acc.contains(n))
+                    && scan::names(first_operand(instr.operands)).all(|n| !group_src.contains(n));
+                if !is_bf16_first && !safe_other {
+                    flush_group(
+                        &mut group,
+                        &mut group_acc,
+                        &mut group_src,
+                        &mut group_ld,
+                        &mut group_words,
+                        &mut pairs,
+                    );
+                }
+            }
+        }
+        flush_group(
+            &mut group,
+            &mut group_acc,
+            &mut group_src,
+            &mut group_ld,
+            &mut group_words,
+            &mut pairs,
+        );
+    }
+
     pairs
 }

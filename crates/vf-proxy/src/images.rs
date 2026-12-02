@@ -1323,11 +1323,35 @@ fn finish(
     Some(replacement)
 }
 
+thread_local! {
+    /// Optional precomputed cache key for `(image_ptr, image_len)` passed from `cuLibraryLoadData`
+    /// so a manifest miss does not re-hash a multi-megabyte fatbin a second time inside `adapted`.
+    static PRECOMPUTED_CACHE_KEY: Cell<Option<(usize, usize, crate::cache::CacheKey)>> = const { Cell::new(None) };
+}
+
+/// Seed a precomputed `CacheKey` for `slice` to be consumed once on this thread by `adapt`.
+pub fn seed_cache_key(slice: &[u8], key: crate::cache::CacheKey) {
+    PRECOMPUTED_CACHE_KEY.set(Some((slice.as_ptr() as usize, slice.len(), key)));
+}
+
+/// Clear any unconsumed precomputed `CacheKey` on this thread.
+pub fn clear_seeded_cache_key() {
+    PRECOMPUTED_CACHE_KEY.set(None);
+}
+
 /// What `adapt` makes of `image`, a whole fat binary or cubin. The translation of machine code
 /// takes a tenth of a second a megabyte: it is kept (`cache`), and taken from there when the same
 /// image was translated by an earlier run of the same build with the same policy.
 fn adapted(who: &dyn Display, image: &[u8], adapt: impl FnOnce() -> Adapted) -> Adapted {
-    let key = crate::cache::enabled().then(|| crate::cache::key_for(image));
+    let key = crate::cache::enabled().then(|| {
+        if let Some((ptr, len, ck)) = PRECOMPUTED_CACHE_KEY.take()
+            && ptr == image.as_ptr() as usize
+            && len == image.len()
+        {
+            return ck;
+        }
+        crate::cache::key_for(image)
+    });
     let start = std::time::Instant::now();
     if let Some(key) = &key {
         if let Some(kept) = crate::cache::load_translation(key) {
@@ -1728,6 +1752,21 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
     Some(result)
 }
 
+/// Borrow the original image bytes at `ptr` in-place without copying, exactly as the adaptation
+/// would consume them: the fat binary a wrapper points to, the fat binary at `ptr`, or the PTX
+/// text (until the terminating zero).
+///
+/// # Safety
+/// `ptr` must satisfy the same contract as `adapt` for the lifetime `'a`.
+pub unsafe fn image_slice<'a>(ptr: *const c_void, len: Option<usize>) -> Option<&'a [u8]> {
+    if !config().adapt || ptr.is_null() {
+        return None;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe { image_slice_inner(ptr, len) }))
+        .ok()
+        .flatten()
+}
+
 /// Copy the original image bytes at `ptr` exactly as the adaptation would consume them: the fat
 /// binary a wrapper points to, the fat binary at `ptr`, or the PTX text (until the terminating zero).
 /// Returns `None` for a null pointer, for machine code, for a format the adaptation would not touch,
@@ -1735,18 +1774,14 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
 ///
 /// # Safety
 /// `ptr` must satisfy the same contract as `adapt`.
+#[allow(dead_code)]
 pub unsafe fn image_bytes(ptr: *const c_void, len: Option<usize>) -> Option<Vec<u8>> {
-    if !config().adapt || ptr.is_null() {
-        return None;
-    }
-    catch_unwind(AssertUnwindSafe(|| unsafe { image_bytes_inner(ptr, len) }))
-        .ok()
-        .flatten()
+    unsafe { image_slice(ptr, len) }.map(<[u8]>::to_vec)
 }
 
 /// # Safety
-/// As for `image_bytes`.
-unsafe fn image_bytes_inner(ptr: *const c_void, len: Option<usize>) -> Option<Vec<u8>> {
+/// As for `image_slice`.
+unsafe fn image_slice_inner<'a>(ptr: *const c_void, len: Option<usize>) -> Option<&'a [u8]> {
     let bytes = ptr as *const u8;
     let mut head = [0u8; 4];
     for (i, byte) in head.iter_mut().enumerate() {
@@ -1765,7 +1800,7 @@ unsafe fn image_bytes_inner(ptr: *const c_void, len: Option<usize>) -> Option<Ve
             Some(len) => unsafe { std::slice::from_raw_parts(bytes, len) },
             None => unsafe { CStr::from_ptr(ptr.cast()) }.to_bytes(),
         };
-        return Some(text.to_vec());
+        return Some(text);
     }
     if magic == fatbin::WRAPPER_MAGIC {
         let wrapper = unsafe { ptr.cast::<Wrapper>().read_unaligned() };
@@ -1774,12 +1809,12 @@ unsafe fn image_bytes_inner(ptr: *const c_void, len: Option<usize>) -> Option<Ve
         }
         let container_len =
             fatbin::container_len(unsafe { std::slice::from_raw_parts(wrapper.data, fatbin::HEADER_SIZE) }).ok()?;
-        return Some(unsafe { std::slice::from_raw_parts(wrapper.data, container_len) }.to_vec());
+        return Some(unsafe { std::slice::from_raw_parts(wrapper.data, container_len) });
     }
     if magic == fatbin::MAGIC {
         let container_len =
             fatbin::container_len(unsafe { std::slice::from_raw_parts(bytes, fatbin::HEADER_SIZE) }).ok()?;
-        return Some(unsafe { std::slice::from_raw_parts(bytes, container_len) }.to_vec());
+        return Some(unsafe { std::slice::from_raw_parts(bytes, container_len) });
     }
     // Machine code (an ELF file): how far it reaches is not known here without reading its section
     // table, and its header alone does not tell it from another. It is not cached.

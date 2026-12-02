@@ -52,6 +52,45 @@ pub(super) fn required_threads(mut info: &[u8]) -> Option<u32> {
     required
 }
 
+/// Explicit CTA thread count declared by `EIATTR_MAX_THREADS` (`0x05`) or `EIATTR_REQNTID` (`0x10`),
+/// or `None` when neither attribute is present (or malformed / > 1024).
+pub(super) fn explicit_cta_threads(mut info: &[u8]) -> Option<u32> {
+    let mut found: Option<u32> = None;
+    while !info.is_empty() {
+        let [format, kind, lo, hi] = *info.first_chunk::<4>()?;
+        let size = if format == 4 {
+            u16::from_le_bytes([lo, hi]) as usize
+        } else {
+            0
+        };
+        let (payload, rest) = info.get(4..)?.split_at_checked(size)?;
+        if matches!(kind, 0x05 | 0x10) {
+            if format != 4 || size != 12 {
+                return None;
+            }
+            let dims = payload.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+            let n = dims.into_iter().try_fold(1u32, u32::checked_mul)?;
+            if n == 0 || n > 1024 {
+                return None;
+            }
+            found = Some(found.map_or(n, |cur| cur.min(n)));
+        }
+        info = rest;
+    }
+    found
+}
+
+/// Resident CTAs per SM on Volta (GV100: 65,536 32-bit registers per SM, warp register allocation
+/// rounded up to multiples of 8 registers/thread, max 64 warps and 32 CTAs per SM).
+pub(super) fn volta_ctas_per_sm(regs: u32, cta_threads: u32) -> u32 {
+    let alloc_regs = regs.max(1).next_multiple_of(8);
+    let warps_per_cta = cta_threads.max(1).div_ceil(32);
+    let alloc_threads = warps_per_cta * 32;
+    let by_regs = 65_536 / (alloc_regs * alloc_threads);
+    let by_warps = 64 / warps_per_cta;
+    by_regs.min(by_warps).min(32)
+}
+
 /// An absent or unrecognized shape never narrows the hardware bound.
 fn declared_threads(mut info: &[u8]) -> Option<u32> {
     let mut maximum = 1024;

@@ -15,7 +15,7 @@ use super::finish::finish;
 use super::instruction::translate_one;
 use super::parse::FuncData;
 use super::return_addr::return_addresses;
-use super::schedule::schedule_with_options;
+use super::schedule::{masked, schedule_with_options};
 use super::util::{find_relative, read_announced, unmarked};
 use super::{
     AROUND, ARRIVES, HALVES, Item, Refused, Relocation, SEQUENCE, TransResult, hex, regset_empty, regset_test,
@@ -67,6 +67,8 @@ pub(super) fn translate_function(
         borrow,
         compact,
         false,
+        false,
+        8,
         &empty,
     )
 }
@@ -93,6 +95,8 @@ pub(super) fn translate_function_with_options(
     borrow: Option<&mut Borrowed>,
     compact: Option<&CompactOverlay>,
     list_schedule: bool,
+    int8_sass_tc: bool,
+    ldgsts_scratch_regs: u32,
     reloc_origins: &HashSet<usize>,
 ) -> Result<TransResult, Refused> {
     if fd.needs_lane && fd.entered_inside {
@@ -100,6 +104,7 @@ pub(super) fn translate_function_with_options(
             "matrix instructions in a function that can be entered elsewhere than at its start".into(),
         ));
     }
+    let all_entries = entries(fd);
     let row_layouts = q.map_or_else(Default::default, |p| p.layouts.clone());
     let mut ctx = Ctx {
         dec70,
@@ -112,12 +117,25 @@ pub(super) fn translate_function_with_options(
         scratch_at_reg: scratch,
         src: &fd.src,
         entered: if has_product_non_pair || q.is_some() {
-            entries(fd)
+            all_entries.clone()
         } else {
             None
         },
+        all_entries: all_entries.clone(),
+        ampere_ops: &fd.ampere_ops,
+        ldgsts_pending: Vec::new(),
+        ldgsts_next_off: 0,
         holds: None,
         holds_a: None,
+        holds_a2: None,
+        holds_b2: None,
+        int8_sass_tc,
+        ldgsts_scratch_regs,
+        last_scaled_addr: None,
+        scaled_reused_reg: None,
+        scaled_set_this_inst: None,
+        commute_pi_reg: None,
+        commute_cache: Vec::new(),
         next_register: free,
         predicates,
         at: 0,
@@ -154,6 +172,18 @@ pub(super) fn translate_function_with_options(
         ctx.mem_regs.clear();
         ctx.base_reg = None;
         ctx.folded_ur = None;
+        ctx.scaled_reused_reg = None;
+        ctx.scaled_set_this_inst = None;
+        if i == 0
+            || !crate::pairing::is_straight(&fd.src[i - 1])
+            || all_entries.as_ref().is_none_or(|e| e.contains(&i))
+        {
+            debug_assert!(ctx.ldgsts_pending.is_empty());
+            ctx.ldgsts_next_off = 0;
+            ctx.last_scaled_addr = None;
+            ctx.commute_pi_reg = None;
+            ctx.commute_cache.clear();
+        }
         if i == 0 {
             ctx.entry_sets_r1 = stack_top(d) && d.writes == [(LETTER_R, 1)] && crate::pairing::unguarded(d);
         } else if stack_top(d) && ctx.top_again.is_none() {
@@ -433,6 +463,9 @@ pub(super) fn translate_function_with_options(
             if ctx.q.is_some() && !kept_in_frame {
                 first.extend(ctx.kept_for_rows()?);
             }
+            if let Some(ref mut idx) = ctx.lower_item_idx {
+                *idx += first.len();
+            }
             around.splice(0..0, first);
         }
         // Its translation writes or saves a predicate that a late instruction of the program
@@ -457,6 +490,11 @@ pub(super) fn translate_function_with_options(
                     true,
                 ));
                 remaining = remaining.saturating_sub(15);
+            }
+            if i == 0
+                && let Some(ref mut idx) = ctx.lower_item_idx
+            {
+                *idx += nothing.len();
             }
             prefix_len += nothing.len();
             around.splice(0..0, nothing);
@@ -538,6 +576,9 @@ pub(super) fn translate_function_with_options(
                 }
                 needs_wait = true;
             }
+            if let Some(reused_r) = ctx.scaled_reused_reg {
+                mine.insert(reused_r);
+            }
             if !at_instr.is_empty() {
                 mine.extend(&at_instr);
                 needs_wait = true;
@@ -548,6 +589,61 @@ pub(super) fn translate_function_with_options(
                 }
                 for item in &mut around[prefix_len..] {
                     item.borrows.clone_from(&mine);
+                }
+            }
+        }
+        // Update / invalidate basic-block `last_scaled_addr` and `commute_cache` across `around`.
+        {
+            let is_commute_inst = ctx.q.is_some_and(|p| p.commutes.contains_key(&i));
+            let mut written_gprs: HashSet<u32> = d
+                .writes
+                .iter()
+                .filter(|&&(l, _)| l == LETTER_R)
+                .map(|&(_, r)| r)
+                .collect();
+            let mut after_stride_writes: HashSet<u32> = HashSet::new();
+            let mut seen_stride_mem = false;
+            for it in &around {
+                if let Some(d70) = ctx.dec70.decode(it.word) {
+                    for &(l, r) in d70.writes.iter().chain(&it.more_writes) {
+                        if l == LETTER_R {
+                            written_gprs.insert(r);
+                            if seen_stride_mem {
+                                after_stride_writes.insert(r);
+                            }
+                        }
+                    }
+                    for (l, r) in masked(&d70, &d70.writes) {
+                        if l == LETTER_R {
+                            written_gprs.insert(r);
+                            if seen_stride_mem {
+                                after_stride_writes.insert(r);
+                            }
+                        }
+                    }
+                }
+                if it.lazy_rd_reg.is_some() {
+                    seen_stride_mem = true;
+                }
+            }
+            if let Some((ra, shift, shadow, is_b)) = ctx.scaled_set_this_inst {
+                let d_clobbers = d.writes.contains(&(LETTER_R, ra)) || d.writes.contains(&(LETTER_R, shadow));
+                let after_clobbers = after_stride_writes.contains(&ra) || after_stride_writes.contains(&shadow);
+                if d_clobbers || after_clobbers {
+                    ctx.last_scaled_addr = None;
+                } else {
+                    ctx.last_scaled_addr = Some((ra, shift, shadow, is_b));
+                }
+            } else if let Some((ra, _, shadow, _)) = ctx.last_scaled_addr
+                && (written_gprs.contains(&ra) || written_gprs.contains(&shadow))
+            {
+                ctx.last_scaled_addr = None;
+            }
+            if !is_commute_inst {
+                ctx.commute_cache
+                    .retain(|&(sr, tr)| !written_gprs.contains(&sr) && !written_gprs.contains(&tr));
+                if ctx.commute_pi_reg.is_some_and(|pr| written_gprs.contains(&pr)) {
+                    ctx.commute_pi_reg = None;
                 }
             }
         }
@@ -653,6 +749,41 @@ pub(super) fn translate_function_with_options(
         }
     }
 
+    // Lazy `READ_BARRIER` (`SEQUENCE`) wait placement for strided `STS`/`LDS`/`ATOMS`:
+    // stamp `WAIT(board)` only on the next instruction writing `reg`, or at block exit / sync / branch.
+    let targets_set: HashSet<u64> = targets.iter().copied().collect();
+    for k in 0..items.len() {
+        let Some(reg) = items[k].lazy_rd_reg else {
+            continue;
+        };
+        let board = ((items[k].word >> READ_BARRIER) & 7) as u32;
+        if board >= 6 {
+            continue;
+        }
+        if k + 1 == items.len() {
+            return Err(Refused("a function that ends on a memory instruction".into()));
+        }
+        for m in (k + 1)..items.len() {
+            if ((items[m].word >> (WAIT + board)) & 1) != 0 {
+                break;
+            }
+            let is_target = items[m].first && targets_set.contains(&(16 * items[m].origin as u64));
+            let Some(dm) = ctx.dec70.decode(items[m].word) else {
+                items[m].word |= 1u128 << (WAIT + board);
+                break;
+            };
+            let writes_reg = dm.writes.contains(&(LETTER_R, reg))
+                || items[m].more_writes.contains(&(LETTER_R, reg))
+                || masked(&dm, &dm.writes).contains(&(LETTER_R, reg));
+            let is_sync_or_bru = dm.kind == crate::decode::Kind::BRU
+                || matches!(dm.mnemonic, "BAR" | "MEMBAR" | "DEPBAR" | "ERRBAR" | "WARPSYNC");
+            if is_target || writes_reg || is_sync_or_bru || m + 1 == items.len() {
+                items[m].word |= 1u128 << (WAIT + board);
+                break;
+            }
+        }
+    }
+
     for k in 0..items.len() {
         if items[k].late {
             // (`late`.) The instruction after it waits until it has read.
@@ -686,8 +817,21 @@ pub(super) fn translate_function_with_options(
         });
     }
 
-    let relocate = return_addresses(&mut items, &targets, fd)?;
+    let relocate = return_addresses(&mut items, &targets, fd, reloc_origins)?;
     schedule_with_options(&mut items, &targets, &fd.tables, list_schedule, reloc_origins)?;
+    let sese_zero_inner_spills = compact.is_some_and(|c| {
+        !c.in_sese_region.is_empty()
+            && items.iter().all(|it| {
+                if !c.in_sese_region.contains(&it.origin) || !it.changed {
+                    return true;
+                }
+                if it.what_detail.as_deref().is_some_and(|s| s.starts_with("region: ")) {
+                    return true;
+                }
+                let mnem = it.d.as_ref().map_or("", |d| d.mnemonic);
+                !matches!(mnem, "STL" | "LDL")
+            })
+    });
     let final_next = ctx.next_register.max(
         ctx.borrow
             .as_ref()
@@ -697,7 +841,20 @@ pub(super) fn translate_function_with_options(
     if final_next > 253 && final_next > fd.highest + 1 {
         return Err(Refused("more registers than there are".into()));
     }
-    let (code, new_of, count) = finish(&mut items, &fd.src, final_next, ctx.dec70)?;
+    let (code, mut new_of, count) = finish(&mut items, &fd.src, final_next, ctx.dec70)?;
+    if let Some(ref map) = fd.norm_to_orig {
+        let mut orig_new_of: HashMap<u64, u64> = HashMap::new();
+        for (norm_idx, &orig_idx) in map.iter().enumerate() {
+            let orig_off = 16 * orig_idx as u64;
+            if let Some(&target_off) = new_of.get(&(16 * norm_idx as u64)) {
+                orig_new_of
+                    .entry(orig_off)
+                    .and_modify(|cur| *cur = (*cur).min(target_off))
+                    .or_insert(target_off);
+            }
+        }
+        new_of = orig_new_of;
+    }
     let frame_bytes = ctx.borrow.as_ref().map_or(0, |b| b.frame_bytes);
     let lives = lives(predicates, hold_at, ctx.borrow.as_deref(), &ctx.given_at, &ctx.spilled);
     Ok(TransResult {
@@ -710,6 +867,7 @@ pub(super) fn translate_function_with_options(
         frame_bytes,
         lives,
         paired: q.is_some_and(|plan| !plan.sites.is_empty()),
+        sese_zero_inner_spills,
     })
 }
 
@@ -805,6 +963,13 @@ pub(super) fn follow(fd: &FuncData, tr: &TransResult, list: &[Relocation]) -> Re
     }
     let mut moved = Vec::with_capacity(list.len());
     for r in list {
+        if let Some(old_target) = r.self_addend
+            && !tr.new_of.contains_key(&old_target)
+        {
+            return Err(Refused(
+                "a code relocation targets an offset that is not an instruction".into(),
+            ));
+        }
         let origin = (r.offset / 16) as usize;
         if origin >= fd.src.len() {
             return Err(Refused("a relocation outside its code".into()));

@@ -27,8 +27,17 @@ static int runtime_open(void) {
         const int is_safe = safe_v && strcmp(safe_v, "1") == 0;
         const char *fp8_v = getenv("VF_CUBLAS_FP8");
         const int fp8_on = !is_safe && !(fp8_v && strcmp(fp8_v, "0") == 0);
-        if (!switch_set("VF_CUBLAS_BF16_TC") && !switch_set("VF_CUBLAS_BF16_TC_FAST") &&
-            !switch_set("VF_CUBLAS_BF16_SKINNY") && !switch_set("VF_CUBLAS_INT8_TC") &&
+#ifdef VF_BF16_CONTROL_ABORT
+        const int tcf_on = switch_set("VF_CUBLAS_BF16_TC_FAST");
+        const int i8_on = switch_set("VF_CUBLAS_INT8_TC");
+#else
+        const char *tcf_v = getenv("VF_CUBLAS_BF16_TC_FAST");
+        const int tcf_on = !is_safe && !(tcf_v && strcmp(tcf_v, "0") == 0);
+        const char *i8_v = getenv("VF_CUBLAS_INT8_TC");
+        const int i8_on = !is_safe && !(i8_v && strcmp(i8_v, "0") == 0);
+#endif
+        if (!switch_set("VF_CUBLAS_BF16_TC") && !tcf_on &&
+            !switch_set("VF_CUBLAS_BF16_SKINNY") && !i8_on &&
             !switch_set("VF_CUBLAS_INT8_TC_FAST") && !switch_set("VF_CUBLAS_FP16_ACC") && !fp8_on) {
             // No switch: nothing to load.
         } else if (!dladdr((void *)&runtime_open, &info) || !info.dli_fname) {

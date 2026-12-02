@@ -53,7 +53,7 @@ import sys
 import _thread
 
 # The version of the rules that decide which kernels are compiled for sm_80 (in the cache key).
-RULES = "4"
+RULES = "5"
 # The kinds of products that are left to 7.5 although they may be compiled for sm_80: measured
 # slower that way on a V100, through the layer, than Triton's fma code for 7.5 (below 0.97 of its
 # speed at 1, 16 or 256 rows, in one sweep; a line within the noise of such measures:
@@ -86,11 +86,11 @@ OFF_SETTINGS = (
 # The layer's settings that change what it makes of a cubin's PTX, or what its tool says of it
 # (Policy::with_environment in crates/vf-adapt, and the proxy's): their values are in the mark of
 # the caches.
-MARKED_SETTINGS = ("VF_ADAPT", "VF_ALIGNED_ROWS", "VF_AMPERE_EXTENDED", "VF_BF16_COLUMN", "VF_BF16_PTX_TC",
-                   "VF_BF16_ROW", "VF_BF16_TC_GROUPS", "VF_BF16_TC_TILES", "VF_BORROW", "VF_CAPABILITY",
-                   "VF_CAPABILITY_ALL", "VF_FAST_INT8_SAT", "VF_FIT", "VF_FIT_SHARED", "VF_INT8_TC", "VF_LAZY",
-                   "VF_LIST_SCHEDULE", "VF_PAIRS", "VF_PAIR_TRANS_B", "VF_PTX_INT8_TC", "VF_SAFE",
-                   "VF_TRANSLATE", "VF_TRITON_MAX_STAGES")
+MARKED_SETTINGS = ("VF_ADAPT", "VF_ALIGNED_ROWS", "VF_AMPERE_EXTENDED", "VF_BF16_COLUMN", "VF_BF16_FAST_TC",
+                   "VF_BF16_PTX_TC", "VF_BF16_ROW", "VF_BF16_TC_GROUPS", "VF_BF16_TC_TILES", "VF_BORROW",
+                   "VF_CAPABILITY", "VF_CAPABILITY_ALL", "VF_FAST_INT8_SAT", "VF_FIT", "VF_FIT_SHARED", "VF_INT8_TC",
+                   "VF_LAZY", "VF_LIST_SCHEDULE", "VF_PAIRS", "VF_PAIR_TRANS_B", "VF_PTX_INT8_TC", "VF_SAFE",
+                   "VF_TRANSLATE", "VF_TRITON_AUTO_WARPS", "VF_TRITON_MAX_STAGES")
 # The modules whose import is hooked: Triton's backends, whose table has the class CUDABackend in
 # its entry "nvidia" (Triton 3.3 loads the module of that class under another name), and the two
 # that define triton_key in one version or another.
@@ -476,6 +476,7 @@ def slower(ttir, ttgir, stages=None):
     if not products:
         return None
     bf16_tc = (os.environ.get("VF_BF16_PTX_TC") == "1" or
+               os.environ.get("VF_BF16_FAST_TC") == "1" or
                os.environ.get("VF_BF16_TC_GROUPS") == "1" or
                os.environ.get("VF_BF16_TC_TILES") == "1")
     storage = None

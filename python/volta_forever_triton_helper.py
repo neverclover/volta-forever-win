@@ -44,19 +44,106 @@ SEND = 60.0
 _work = {"path": None, "fd": None}
 
 
-def layer_takes(cubin):
-    """(None, False) when the layer's tool retargets the PTX that the cubin keeps, with no kernel
-    refused and no function made to trap, else (why not, whether that may be otherwise another
-    time: the tool did not run, or failed). The tool reads the switches of the layer (VF_*) as
-    the layer does."""
+_ptxas_cached = None
+
+
+def _find_ptxas():
+    """Locate ptxas binary once per helper process (Triton's bundled ptxas, CUDA_PATH, PATH, or
+    standard toolkit install directories)."""
+    global _ptxas_cached
+    if _ptxas_cached is not None:
+        return _ptxas_cached or None
+    import glob
+    import shutil
+    exe = "ptxas.exe" if sys.platform == "win32" else "ptxas"
+    cands = []
+    triton_mod = sys.modules.get("triton")
+    triton_file = getattr(triton_mod, "__file__", None) if triton_mod is not None else None
+    if triton_file:
+        cands.append(os.path.join(os.path.dirname(triton_file), "backends", "nvidia", "bin", exe))
+    for env_key in ("TRITON_PTXAS_PATH", "CUDA_PATH", "CUDA_HOME"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            cands.append(val if os.path.isfile(val) else os.path.join(val, "bin", exe))
+    which = shutil.which("ptxas")
+    if which:
+        cands.append(which)
+    if sys.platform == "win32":
+        cands.extend(sorted(glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\bin\ptxas.exe"),
+                            reverse=True))
+    else:
+        cands.append("/usr/local/cuda/bin/ptxas")
+    for path in cands:
+        if path and os.path.isfile(path):
+            _ptxas_cached = path
+            return path
+    _ptxas_cached = ""
+    return None
+
+
+def _extract_sm70_ptx(adapted_path):
+    """Extract retargeted sm_70 PTX text from vf-translate's adapted output (ELF cubin or PTX/fatbin)."""
+    try:
+        with open(adapted_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    if not data:
+        return None
+    if data[:4] == b"\x7fELF":
+        ptx = _client.kept_ptx(data)
+        return ptx if ptx and ".target sm_70" in ptx else None
+    idx = data.find(b".target sm_70")
+    if idx < 0:
+        return None
+    ver = data.rfind(b".version ", 0, idx)
+    if ver < 0:
+        return None
+    end = data.find(b"\x00", idx)
+    raw = data[ver:] if end < 0 else data[ver:end]
+    return raw.decode("utf-8", "replace")
+
+
+def _measure_sm70_spills(temp_dir, adapted_path, tool_stdout):
+    """Return total spill store bytes for the adapted sm_70 PTX via `ptxas --gpu-name=sm_70 -v`."""
+    import re
+    import subprocess
+    spills_in_out = [int(x) for x in re.findall(r"(\d+)\s+bytes\s+spill\s+stores", tool_stdout)]
+    if spills_in_out:
+        return sum(spills_in_out)
+    ptx = _extract_sm70_ptx(adapted_path)
+    if not ptx:
+        return 0
+    ptxas = _find_ptxas()
+    if not ptxas:
+        return 0
+    ptx_path = os.path.join(temp_dir, "sm70_check.ptx")
+    cubin_path = os.path.join(temp_dir, "sm70_check.cubin")
+    try:
+        with open(ptx_path, "w", encoding="utf-8") as f:
+            f.write(ptx)
+        r = subprocess.run([ptxas, "--gpu-name=sm_70", "-v", ptx_path, "-o", cubin_path],
+                           capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if r.returncode != 0:
+        return 0
+    log = (r.stdout + r.stderr).decode("utf-8", "replace")
+    return sum(int(x) for x in re.findall(r"(\d+)\s+bytes\s+spill\s+stores", log))
+
+
+def _layer_takes_with_spills(cubin):
+    """Like layer_takes(cubin), also returning total sm_70 spill store bytes: (refused, transient, spills)."""
     import subprocess
     import tempfile
     tool = _core._tool()
     if tool is None:
-        return "the layer's tool vf-translate was not found", True
+        return "the layer's tool vf-translate was not found", True, 0
     env = {k: v for k, v in os.environ.items() if k not in ("VF_LOG", "VF_LOG_LEVEL", "LD_AUDIT", "LD_PRELOAD")}
+    spills = 0
     with tempfile.TemporaryDirectory(prefix="vf-triton-") as d:
         path = os.path.join(d, "kernel.cubin")
+        adapted = os.path.join(d, "adapted")
         if sys.platform == "win32":
             with open(path, "wb") as f:
                 f.write(cubin)
@@ -65,20 +152,30 @@ def layer_takes(cubin):
             with open(fd, "wb") as f:
                 f.write(cubin)
         try:
-            r = subprocess.run([tool, "adapt", path, os.path.join(d, "adapted")], env=env, capture_output=True,
+            r = subprocess.run([tool, "adapt", path, adapted], env=env, capture_output=True,
                                timeout=300, check=False)
         except (OSError, subprocess.SubprocessError) as e:
-            return "the layer's tool did not run (%s)" % e, True
-    out = r.stdout.decode("utf-8", "replace")
-    if r.returncode != 0:
-        return "the layer's tool failed: %s" % (out + r.stderr.decode("utf-8", "replace")).strip()[:300], True
-    if "PTX for sm_80 retargeted" not in out:
-        return "the layer would not retarget its PTX: %s" % out.strip()[:300], False
-    for line in out.splitlines():
-        s = line.strip()
-        if s.startswith("refused") or s.startswith("trap:"):
-            return "the layer would not run it all: %s" % s[:300], False
-    return None, False
+            return "the layer's tool did not run (%s)" % e, True, 0
+        out = r.stdout.decode("utf-8", "replace")
+        if r.returncode != 0:
+            return "the layer's tool failed: %s" % (out + r.stderr.decode("utf-8", "replace")).strip()[:300], True, 0
+        if "PTX for sm_80 retargeted" not in out:
+            return "the layer would not retarget its PTX: %s" % out.strip()[:300], False, 0
+        for line in out.splitlines():
+            s = line.strip()
+            if s.startswith("refused") or s.startswith("trap:"):
+                return "the layer would not run it all: %s" % s[:300], False, 0
+        spills = _measure_sm70_spills(d, adapted, out)
+    return None, False, spills
+
+
+def layer_takes(cubin):
+    """(None, False) when the layer's tool retargets the PTX that the cubin keeps, with no kernel
+    refused and no function made to trap, else (why not, whether that may be otherwise another
+    time: the tool did not run, or failed). The tool reads the switches of the layer (VF_*) as
+    the layer does."""
+    refused, transient, _ = _layer_takes_with_spills(cubin)
+    return refused, transient
 
 
 def _parse(text, context, suffix):
@@ -114,36 +211,79 @@ def compile80(backend, ttir, context, metadata, options):
     """The sm_80 kernel of a TTIR: (what each stage makes, None, False), or (None, why not,
     whether that may be otherwise another time). Done on a copy of the module, with a copy of the
     metadata: what fails leaves both as they were. The metadata of the kernel says how many
-    stages it was compiled with."""
+    stages (and warps, when auto-adjusted) it was compiled with."""
     import dataclasses
     why = None
     asked = max(1, options.num_stages)
     cap = _max_stages()
     start = min(asked, cap) if cap is not None else asked
-    for stages in range(start, 0, -1):
-        md = dict(metadata)
-        opt = dataclasses.replace(options, arch="sm80", num_stages=stages)
-        ttgir = backend.make_ttgir(_parse(ttir, context, "ttir"), md, opt, 80)
-        ttgir_text = str(ttgir)
-        rule = slower(ttir, ttgir_text, asked)
-        if rule:
-            return None, rule, False
-        llir = backend.make_llir(ttgir, md, opt, 80)
-        shared = md.get("shared")
-        if not isinstance(shared, int):
-            return None, "the size of its shared memory is not known (%r)" % (shared,), False
-        if shared > VOLTA_SHARED:
-            why = "%d bytes of shared memory with %d stages" % (shared, stages)
-            continue
-        ptx = backend.make_ptx(llir, md, opt, 80)
-        cubin = backend.make_cubin(ptx, md, opt, 80)
-        if not keeps_ptx(cubin):
-            return None, "its cubin does not keep its PTX", False
-        refused, transient = layer_takes(cubin)
-        if refused:
-            return None, refused, transient
-        md["num_stages"] = stages
-        return dict(ttgir=ttgir_text, llir=llir, ptx=ptx, cubin=cubin, metadata=md, stages=stages), None, False
+
+    products = _core._products(ttir)
+    base_warps = max(1, getattr(options, "num_warps", 4) or 4)
+    if products:
+        acc_regs = max(((m * n) // (2 if acc == "f16" else 1)) // (base_warps * 32)
+                       for _, acc, m, n, _ in products)
+        max_mn = max(m * n for _, _, m, n, _ in products)
+    else:
+        acc_regs = 0
+        max_mn = 0
+
+    if max_mn >= 16384 and os.environ.get("VF_TRITON_MAX_STAGES", "").strip() == "":
+        start = min(start, 2)
+
+    auto_warps_on = os.environ.get("VF_TRITON_AUTO_WARPS", "1").strip() != "0"
+    can_bump_warps = (base_warps <= 4
+                      and getattr(options, "maxnreg", None) is None
+                      and "elementwise_inline_asm" not in ttir)
+    initial_warps = base_warps * 2 if (auto_warps_on and can_bump_warps and acc_regs >= 128) else base_warps
+    opt_fields = {f.name for f in dataclasses.fields(type(options))} if dataclasses.is_dataclass(options) else set()
+
+    warp_plan = [(initial_warps, start)]
+    if auto_warps_on and can_bump_warps and initial_warps < 8:
+        warp_plan.append((8, min(start, 2)))
+
+    best = None
+    for warps, stage_top in warp_plan:
+        acc_regs_after = (max(((m * n) // (2 if acc == "f16" else 1)) // (warps * 32)
+                              for _, acc, m, n, _ in products)
+                          if products else 0)
+        for stages in range(stage_top, 0, -1):
+            md = dict(metadata)
+            rep = dict(arch="sm80", num_stages=stages)
+            if warps != base_warps:
+                rep["num_warps"] = warps
+            if acc_regs_after >= 64 and "sched4reg" in opt_fields:
+                rep["sched4reg"] = True
+            opt = dataclasses.replace(options, **rep)
+            ttgir = backend.make_ttgir(_parse(ttir, context, "ttir"), md, opt, 80)
+            ttgir_text = str(ttgir)
+            rule = slower(ttir, ttgir_text, asked)
+            if rule:
+                return None, rule, False
+            llir = backend.make_llir(ttgir, md, opt, 80)
+            shared = md.get("shared")
+            if not isinstance(shared, int):
+                return None, "the size of its shared memory is not known (%r)" % (shared,), False
+            if shared > VOLTA_SHARED:
+                why = "%d bytes of shared memory with %d stages" % (shared, stages)
+                continue
+            ptx = backend.make_ptx(llir, md, opt, 80)
+            cubin = backend.make_cubin(ptx, md, opt, 80)
+            if not keeps_ptx(cubin):
+                return None, "its cubin does not keep its PTX", False
+            refused, transient, spills = _layer_takes_with_spills(cubin)
+            if refused:
+                return None, refused, transient
+            md["num_stages"] = stages
+            if warps != base_warps:
+                md["num_warps"] = warps
+            cand = dict(ttgir=ttgir_text, llir=llir, ptx=ptx, cubin=cubin, metadata=md, stages=stages)
+            if spills == 0:
+                return cand, None, False
+            if best is None or spills < best[0]:
+                best = (spills, cand)
+    if best is not None:
+        return best[1], None, False
     return None, why, False
 
 

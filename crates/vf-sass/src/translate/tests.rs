@@ -299,6 +299,7 @@ fn make_borrow_func(instrs: &[Uses], registers: u32, uniform: &[u32], pairs: &[u
         entered_inside: false,
         ampere: false,
         ampere_ops: HashMap::new(),
+        norm_to_orig: None,
     }
 }
 
@@ -862,6 +863,7 @@ fn r1_depth_through_iadd3() {
         entered_inside: false,
         ampere: false,
         ampere_ops: HashMap::new(),
+        norm_to_orig: None,
     };
     let b = Borrowed::new(&fd, false, None).unwrap();
     // After instruction 0 (which sets R1), depth at instruction 1 should be 0.
@@ -1903,6 +1905,7 @@ fn uldc_subword_uses_single_prmt_and_matches_all_selectors_on_host_model() {
             let word = put_sm75_op("uldc_const__RCR", word, "Sa_addr", u64::from(0x160 + at));
             let d = dec75.decode(word).unwrap();
             let src = [d.clone()];
+            let empty_ampere = HashMap::new();
             let mut ctx = Ctx {
                 dec70: &mut dec70,
                 place: &place,
@@ -1914,8 +1917,21 @@ fn uldc_subword_uses_single_prmt_and_matches_all_selectors_on_host_model() {
                 scratch_at_reg: None,
                 src: &src,
                 entered: None,
+                all_entries: None,
+                ampere_ops: &empty_ampere,
+                ldgsts_pending: Vec::new(),
+                ldgsts_next_off: 0,
                 holds: None,
                 holds_a: None,
+                holds_a2: None,
+                holds_b2: None,
+                int8_sass_tc: false,
+                ldgsts_scratch_regs: 0,
+                last_scaled_addr: None,
+                scaled_reused_reg: None,
+                scaled_set_this_inst: None,
+                commute_pi_reg: None,
+                commute_cache: Vec::new(),
                 next_register: 12,
                 predicates: &predicates,
                 at: 0,
@@ -2005,6 +2021,7 @@ fn shared_uniform_address_emits_iadd3_and_lea() {
         word = put_sm75_op(cls, word, "stride", u64::from(stride));
         let d = dec75.decode(word).unwrap();
         let src = [d.clone()];
+        let empty_ampere = HashMap::new();
         let mut ctx = Ctx {
             dec70: &mut dec70,
             place: &place,
@@ -2016,8 +2033,21 @@ fn shared_uniform_address_emits_iadd3_and_lea() {
             scratch_at_reg: None,
             src: &src,
             entered: None,
+            all_entries: None,
+            ampere_ops: &empty_ampere,
+            ldgsts_pending: Vec::new(),
+            ldgsts_next_off: 0,
             holds: None,
             holds_a: None,
+            holds_a2: None,
+            holds_b2: None,
+            int8_sass_tc: false,
+            ldgsts_scratch_regs: 0,
+            last_scaled_addr: None,
+            scaled_reused_reg: None,
+            scaled_set_this_inst: None,
+            commute_pi_reg: None,
+            commute_cache: Vec::new(),
             next_register: 16,
             predicates: &predicates,
             at: 0,
@@ -2149,6 +2179,7 @@ fn exact_scratch_needs_hole_packing_and_ur_coloring() {
         entered_inside: false,
         ampere: false,
         ampere_ops: HashMap::new(),
+        norm_to_orig: None,
     };
     let c_disjoint = color_uniforms(&fd_disjoint, &[4, 6], &[]);
     assert_eq!(c_disjoint.num_singles, 1, "disjoint URs should share 1 virtual single");
@@ -2298,6 +2329,7 @@ fn ldsm_x2_paired_function_translates_to_valid_sm70() {
         entered_inside: false,
         ampere: false,
         ampere_ops: HashMap::new(),
+        norm_to_orig: None,
     };
     let preds = stand_ins(&fd).unwrap();
     let rows = plan.rows();
@@ -2782,7 +2814,8 @@ fn assemble_tu_class(name: &str, operands: &[(&str, u32)]) -> u128 {
         let value = match given {
             Some(v) => v,
             None => match op_name {
-                "Pg" | "Pp" | "Pu" | "Pv" | "Pr" | "UPg" | "UPp" | "UPu" | "UPv" | "src_rel_sb" | "dst_wr_sb" => 7,
+                "Pg" | "Pp" | "Pu" | "Pv" | "Pr" | "Pd" | "UPg" | "UPp" | "UPu" | "UPv" | "src_rel_sb"
+                | "dst_wr_sb" => 7,
                 "Rd" | "Ra" | "Rb" | "Rc" => 255,
                 "URd" | "URa" | "URb" | "URc" | "Ra_URb" | "Ra_URc" => 63,
                 "PixMaskU04" => 0xf,
@@ -2795,6 +2828,14 @@ fn assemble_tu_class(name: &str, operands: &[(&str, u32)]) -> u128 {
             value
         };
         word = field::put(field_id, word, actual as u64);
+    }
+    for &(fid, domain_id) in &SM75_DOMAIN_CHECKS[cls.8 as usize..(cls.8 + cls.9) as usize] {
+        let val = field::get(fid, word);
+        let (doff, dlen) = SM75_DOMAIN_OFFSETS[domain_id as usize];
+        let domain = &SM75_DOMAIN_VALUES[doff as usize..(doff as usize + dlen as usize)];
+        if !domain.is_empty() && !domain.iter().any(|&d| d as u64 == val) {
+            word = field::put(fid, word, domain[0] as u64);
+        }
     }
     word |= 1u128 << USCHED;
     word
@@ -2872,6 +2913,8 @@ fn translate_sm75_snippet(
         None,
         None,
         list_schedule,
+        false,
+        8,
         &empty_relocs,
     )
     .expect("translate_function_with_options");
@@ -3781,3 +3824,1538 @@ fn list_scheduler_preserves_mio_fifo_loop_header_entry_floor_war_and_native_reus
     let after_words: Vec<u128> = items3.iter().map(|it| it.word).collect();
     assert_eq!(after_words, orig_words, "unmodified native subregion must keep exact order and REUSE marks");
 }
+
+// ---- Phase 2 Extreme Microarchitecture Unit & 32-Lane Volta SASS Simulator Tests ----
+
+fn f16_to_f32_sim(h: u16) -> f32 {
+    let sign = u32::from(h >> 15) << 31;
+    let exp = u32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x3ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn f32_to_f16_sim(val: f32) -> u16 {
+    let b = val.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let mant = b & 0x007f_ffff;
+    if exp == 0xff {
+        if mant != 0 {
+            return 0x7e00;
+        }
+        return sign | 0x7c00;
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let half_bit = 1u32 << (shift - 1);
+        let mask = (1u32 << shift) - 1;
+        let rem = m & mask;
+        let mut out_m = (m >> shift) as u16;
+        if rem > half_bit || (rem == half_bit && (out_m & 1) != 0) {
+            out_m += 1;
+        }
+        return sign | out_m;
+    }
+    let rem = mant & 0x1fff;
+    let mut out = sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16);
+    if rem > 0x1000 || (rem == 0x1000 && (out & 1) != 0) {
+        out += 1;
+    }
+    out
+}
+
+/// Full 32-lane Volta (`sm_70`) warp simulator executing real translated `sm_70` SASS bytes!
+/// Supports predicates (`P0..P6`, `PT`), PC-relative `@Pg BRA`, `S2R SR_LANEID`, `MOV`, `SEL`,
+/// `LOP3`, `PLOP3`, `SHF` (`L`/`R`, `U32`/`S32`, `.W`), `LEA`, `IADD3`, `IMAD` (`MOV`/`U32`/`S32`),
+/// `ISETP`, `FADD`, `FMUL`, `FFMA`, `HADD2`, `PRMT`, `SHFL` (`IDX` & `BFLY`), `LDS` (`U.32`/`U.64`/`U.128`),
+/// `STS` (`32`/`64`/`128`), and hardware-accurate 4-step `HMMA.884.F32.F16` (`tnspA=0`, `tnspB=0|1`)!
+pub(super) fn simulate_volta_warp(
+    code: &[u8],
+    regs: &mut [[u32; 256]; 32],
+    preds: &mut [u8; 32],
+    smem: &mut [u8],
+) {
+    let mut dec70 = Decoder::new(70);
+    let words: Vec<u128> = code
+        .chunks_exact(16)
+        .map(|c| u128::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let decoded: Vec<Decoded> = words.iter().map(|&w| dec70.decode(w).expect("valid sm_70")).collect();
+    let signed_shf_fmt = dec70
+        .decode(
+            assemble::assemble(
+                "shf__RuIR_RIR",
+                &[
+                    ("Rd", assemble::OpVal::Int(0)),
+                    ("Ra", assemble::OpVal::Int(255)),
+                    ("Sb", assemble::OpVal::Int(1)),
+                    ("Rc", assemble::OpVal::Int(0)),
+                    ("dir", assemble::OpVal::Str("R")),
+                    ("hilo", assemble::OpVal::Str("HI")),
+                    ("fmt", assemble::OpVal::Str("S32")),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .op(OP_FMT);
+    let wrap_cw = dec70
+        .decode(
+            assemble::assemble(
+                "shf__RuIR_RIR",
+                &[
+                    ("Rd", assemble::OpVal::Int(0)),
+                    ("Ra", assemble::OpVal::Int(0)),
+                    ("Sb", assemble::OpVal::Int(16)),
+                    ("Rc", assemble::OpVal::Int(0)),
+                    ("dir", assemble::OpVal::Str("L")),
+                    ("cw", assemble::OpVal::Str("W")),
+                    ("hilo", assemble::OpVal::Str("HI")),
+                    ("fmt", assemble::OpVal::Str("U32")),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .op_or_name("cw", 99);
+
+    let sz_of = |dec: &mut Decoder, cls: &str, s: &str| -> u32 {
+        dec.decode(
+            assemble::assemble(
+                cls,
+                &[
+                    ("sz", assemble::OpVal::Str(s)),
+                    ("Rd", assemble::OpVal::Int(0)),
+                    ("Rb", assemble::OpVal::Int(0)),
+                    ("Ra", assemble::OpVal::Int(0)),
+                    ("Ra_offset", assemble::OpVal::Int(0)),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .op_or(OP_SZ, 999)
+    };
+    let lds_sz_32 = sz_of(&mut dec70, "lds__sImmOffset", "U.32");
+    let lds_sz_64 = sz_of(&mut dec70, "lds__sImmOffset", "U.64");
+    let lds_sz_128 = sz_of(&mut dec70, "lds__sImmOffset", "U.128");
+    let sts_sz_32 = sz_of(&mut dec70, "sts__sImmOffset", "_32");
+    let sts_sz_64 = sz_of(&mut dec70, "sts__sImmOffset", "_64");
+    let sts_sz_128 = sz_of(&mut dec70, "sts__sImmOffset", "_128");
+
+    let pred_val = |preds: &[u8; 32], lane: usize, p: u32, inv: u32| -> bool {
+        let base = if p >= 7 { true } else { ((preds[lane] >> p) & 1) != 0 };
+        if inv != 0 { !base } else { base }
+    };
+    let guard_on = |preds: &[u8; 32], lane: usize, d: &Decoded| -> bool {
+        pred_val(preds, lane, d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0))
+    };
+    let reg_v = |regs: &[[u32; 256]; 32], lane: usize, r: u32| -> u32 {
+        if r >= 255 { 0 } else { regs[lane][r as usize] }
+    };
+    let apply_fmod = |bits: u32, abs: u32, neg: u32| -> f32 {
+        let mut b = bits;
+        if abs != 0 {
+            b &= 0x7fff_ffff;
+        }
+        if neg != 0 {
+            b ^= 0x8000_0000;
+        }
+        f32::from_bits(b)
+    };
+
+    let mut pc = 0usize;
+    let mut steps_budget = 200_000usize;
+    while pc < decoded.len() {
+        assert!(steps_budget > 0, "32-lane Volta simulator exceeded step budget at pc={pc}");
+        steps_budget -= 1;
+        let d = &decoded[pc];
+        match d.mnemonic {
+            "EXIT" => {
+                if (0..32).all(|l| guard_on(preds, l, d)) {
+                    break;
+                }
+                pc += 1;
+                continue;
+            }
+            "NOP" => {
+                pc += 1;
+                continue;
+            }
+            "BRA" => {
+                // Warp-uniform branch check across active lanes.
+                let taken0 = guard_on(preds, 0, d)
+                    && pred_val(preds, 0, d.op_or(OP_PP, 7), d.op_or(OP_PP_AT_NOT, 0));
+                for l in 1..32 {
+                    let tl = guard_on(preds, l, d)
+                        && pred_val(preds, l, d.op_or(OP_PP, 7), d.op_or(OP_PP_AT_NOT, 0));
+                    assert_eq!(tl, taken0, "divergent BRA in uniform test simulator at pc={pc}");
+                }
+                if taken0 {
+                    let (fid, scale) = super::util::find_relative(d, 70).expect("BRA relative target");
+                    let target_bytes = (16 * pc as i64) + 16 + crate::field::signed(fid, d.word) * i64::from(scale);
+                    assert!(target_bytes >= 0 && target_bytes % 16 == 0);
+                    pc = (target_bytes / 16) as usize;
+                } else {
+                    pc += 1;
+                }
+                continue;
+            }
+            "S2R" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            regs[l][rd as usize] = l as u32;
+                        }
+                    }
+                }
+            }
+            "MOV" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let val = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            regs[l][rd as usize] = val;
+                        }
+                    }
+                }
+            }
+            "SEL" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let choose_a = pred_val(preds, l, d.op_or(OP_PP, 7), d.op_or(OP_PP_AT_NOT, 0));
+                            let a = reg_v(regs, l, d.op_or(OP_RA, 255));
+                            let b = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            regs[l][rd as usize] = if choose_a { a } else { b };
+                        }
+                    }
+                }
+            }
+            "LOP3" => {
+                let rd = d.op_or(OP_RD, 255);
+                let lut = d.op_or_name("imm8", 0);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let a = reg_v(regs, l, d.op_or(OP_RA, 255));
+                            let b = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            let c = reg_v(regs, l, d.op_or(OP_RC, 255));
+                            let mut out = 0u32;
+                            for bit in 0..32 {
+                                let idx = (((a >> bit) & 1) << 2) | (((b >> bit) & 1) << 1) | ((c >> bit) & 1);
+                                out |= ((lut >> idx) & 1) << bit;
+                            }
+                            regs[l][rd as usize] = out;
+                        }
+                    }
+                }
+            }
+            "PLOP3" => {
+                let pu = d.op_or(OP_PU, 7);
+                let pv = d.op_or_name("Pv", 7);
+                let uimm = d.op_or_name("uimm8", 0);
+                let vimm = d.op_or_name("vimm8", 0);
+                for l in 0..32 {
+                    if guard_on(preds, l, d) {
+                        let a = u32::from(pred_val(preds, l, d.op_or(OP_PP, 7), d.op_or(OP_PP_AT_NOT, 0)));
+                        let b = u32::from(pred_val(
+                            preds,
+                            l,
+                            d.op_or_name("Pq", 7),
+                            d.op_or_name("Pq@not", 0),
+                        ));
+                        let c = u32::from(pred_val(
+                            preds,
+                            l,
+                            d.op_or_name("Pr", 7),
+                            d.op_or_name("Pr@not", 0),
+                        ));
+                        let idx = (a << 2) | (b << 1) | c;
+                        if pu < 7 {
+                            if ((uimm >> idx) & 1) != 0 {
+                                preds[l] |= 1 << pu;
+                            } else {
+                                preds[l] &= !(1 << pu);
+                            }
+                        }
+                        if pv < 7 {
+                            if ((vimm >> idx) & 1) != 0 {
+                                preds[l] |= 1 << pv;
+                            } else {
+                                preds[l] &= !(1 << pv);
+                            }
+                        }
+                    }
+                }
+            }
+            "SHF" => {
+                let rd = d.op_or(OP_RD, 255);
+                let sh = if d.has_op(OP_SB) {
+                    d.op_or(OP_SB, 0) & 31
+                } else {
+                    reg_v(regs, 0, d.op_or(OP_RB, 255)) & 31
+                };
+                let is_wrap = d.op_or_name("cw", 0) == wrap_cw;
+                let is_left = d.op(OP_RC) == Some(255) || (is_wrap && d.op_or_name("dir", 0) == 0);
+                let is_signed = d.op(OP_FMT) == signed_shf_fmt;
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let a = reg_v(regs, l, d.op_or(OP_RA, 255));
+                            let c = reg_v(regs, l, d.op_or(OP_RC, 255));
+                            regs[l][rd as usize] = if is_wrap {
+                                let pair = (u64::from(c) << 32) | u64::from(a);
+                                ((pair << sh) >> 32) as u32
+                            } else if is_left {
+                                if sh == 0 { a } else { a << sh }
+                            } else if is_signed {
+                                if sh == 0 { c } else { ((c as i32) >> sh) as u32 }
+                            } else if sh == 0 {
+                                c
+                            } else {
+                                c >> sh
+                            };
+                        }
+                    }
+                }
+            }
+            "LEA" => {
+                let rd = d.op_or(OP_RD, 255);
+                let sc = d.op_or_name("scaleU5", 0);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let a = reg_v(regs, l, d.op_or(OP_RA, 255));
+                            let b = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            regs[l][rd as usize] = a.wrapping_shl(sc).wrapping_add(b);
+                        }
+                    }
+                }
+            }
+            "IADD3" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let mut a = reg_v(regs, l, d.op_or(OP_RA, 255));
+                            if d.op_or_name("Ra@negate", 0) != 0 {
+                                a = a.wrapping_neg();
+                            }
+                            let mut b = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            if d.op_or_name("Rb@negate", 0) != 0 {
+                                b = b.wrapping_neg();
+                            }
+                            let mut c = reg_v(regs, l, d.op_or(OP_RC, 255));
+                            if d.op_or_name("Rc@negate", 0) != 0 {
+                                c = c.wrapping_neg();
+                            }
+                            regs[l][rd as usize] = a.wrapping_add(b).wrapping_add(c);
+                        }
+                    }
+                }
+            }
+            "IMAD" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let a = reg_v(regs, l, d.op_or(OP_RA, 255));
+                            let b = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            let c = if d.has_op(OP_SC) {
+                                d.op_or(OP_SC, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RC, 255))
+                            };
+                            regs[l][rd as usize] = a.wrapping_mul(b).wrapping_add(c);
+                        }
+                    }
+                }
+            }
+            "ISETP" => {
+                let pu = d.op_or(OP_PU, 7);
+                let icmp = d.op_or_name("icmp", 0);
+                let signed = d.op_or(OP_FMT, 0) != 0;
+                for l in 0..32 {
+                    if guard_on(preds, l, d) && pu < 7 {
+                        let a = reg_v(regs, l, d.op_or(OP_RA, 255));
+                        let b = if d.has_op(OP_SB) {
+                            d.op_or(OP_SB, 0)
+                        } else {
+                            reg_v(regs, l, d.op_or(OP_RB, 255))
+                        };
+                        let cmp = if signed {
+                            let (sa, sb) = (a as i32, b as i32);
+                            match icmp {
+                                1 => sa < sb,
+                                2 => sa == sb,
+                                3 => sa <= sb,
+                                4 => sa > sb,
+                                5 => sa != sb,
+                                6 => sa >= sb,
+                                _ => panic!("unsupported ISETP icmp={icmp}"),
+                            }
+                        } else {
+                            match icmp {
+                                1 => a < b,
+                                2 => a == b,
+                                3 => a <= b,
+                                4 => a > b,
+                                5 => a != b,
+                                6 => a >= b,
+                                _ => panic!("unsupported ISETP icmp={icmp}"),
+                            }
+                        };
+                        if cmp {
+                            preds[l] |= 1 << pu;
+                        } else {
+                            preds[l] &= !(1 << pu);
+                        }
+                    }
+                }
+            }
+            "FADD" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let fa = apply_fmod(
+                                reg_v(regs, l, d.op_or(OP_RA, 255)),
+                                d.op_or_name("Ra@absolute", 0),
+                                d.op_or_name("Ra@negate", 0),
+                            );
+                            let fc_bits = if d.has_op(OP_SC) {
+                                d.op_or(OP_SC, 0)
+                            } else if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RC, 255))
+                            };
+                            let fc = apply_fmod(
+                                fc_bits,
+                                d.op_or_name("Rc@absolute", d.op_or_name("Sc@absolute", 0)),
+                                d.op_or_name("Rc@negate", d.op_or_name("Sc@negate", 0)),
+                            );
+                            regs[l][rd as usize] = (fa + fc).to_bits();
+                        }
+                    }
+                }
+            }
+            "FMUL" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let fa = apply_fmod(
+                                reg_v(regs, l, d.op_or(OP_RA, 255)),
+                                d.op_or_name("Ra@absolute", 0),
+                                d.op_or_name("Ra@negate", 0),
+                            );
+                            let fb_bits = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            let fb = apply_fmod(
+                                fb_bits,
+                                d.op_or_name("Rb@absolute", d.op_or_name("Sb@absolute", 0)),
+                                d.op_or_name("Rb@negate", d.op_or_name("Sb@negate", 0)),
+                            );
+                            regs[l][rd as usize] = (fa * fb).to_bits();
+                        }
+                    }
+                }
+            }
+            "FFMA" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let fa = apply_fmod(
+                                reg_v(regs, l, d.op_or(OP_RA, 255)),
+                                d.op_or_name("Ra@absolute", 0),
+                                d.op_or_name("Ra@negate", 0),
+                            );
+                            let fb_bits = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            let fb = apply_fmod(
+                                fb_bits,
+                                d.op_or_name("Rb@absolute", 0),
+                                d.op_or_name("Rb@negate", 0),
+                            );
+                            let fc_bits = if d.has_op(OP_SC) {
+                                d.op_or(OP_SC, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RC, 255))
+                            };
+                            let fc = apply_fmod(
+                                fc_bits,
+                                d.op_or_name("Rc@absolute", 0),
+                                d.op_or_name("Rc@negate", 0),
+                            );
+                            regs[l][rd as usize] = fa.mul_add(fb, fc).to_bits();
+                        }
+                    }
+                }
+            }
+            "HADD2" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    let c_imm = ((d.word >> 32) & 0xffff_ffff) as u32;
+                    let use_imm = d.name == "hadd2__RI";
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let a_w = reg_v(regs, l, d.op_or(OP_RA, 255));
+                            let c_w = if use_imm {
+                                c_imm
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RC, 255))
+                            };
+                            let lo = f32_to_f16_sim(f16_to_f32_sim(a_w as u16) + f16_to_f32_sim(c_w as u16));
+                            let hi =
+                                f32_to_f16_sim(f16_to_f32_sim((a_w >> 16) as u16) + f16_to_f32_sim((c_w >> 16) as u16));
+                            regs[l][rd as usize] = u32::from(lo) | (u32::from(hi) << 16);
+                        }
+                    }
+                }
+            }
+            "PRMT" => {
+                let rd = d.op_or(OP_RD, 255);
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let a = reg_v(regs, l, d.op_or(OP_RA, 255));
+                            let sel = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(regs, l, d.op_or(OP_RB, 255))
+                            };
+                            let c = reg_v(regs, l, d.op_or(OP_RC, 255));
+                            let bytes = u64::from(a) | (u64::from(c) << 32);
+                            let mut out = 0u32;
+                            for k in 0..4 {
+                                let code_k = (sel >> (4 * k)) & 0xf;
+                                let byte_v = if code_k < 8 {
+                                    ((bytes >> (8 * code_k)) & 0xff) as u32
+                                } else {
+                                    let b = ((bytes >> (8 * (code_k & 7))) & 0xff) as u8 as i8;
+                                    if b < 0 { 0xff } else { 0x00 }
+                                };
+                                out |= byte_v << (8 * k);
+                            }
+                            regs[l][rd as usize] = out;
+                        }
+                    }
+                }
+            }
+            "SHFL" => {
+                let rd = d.op_or(OP_RD, 255);
+                let mode = d.op_or_name("shflmd", 0);
+                let snap = *regs;
+                if rd < 255 {
+                    for l in 0..32 {
+                        if guard_on(preds, l, d) {
+                            let b_val = if d.has_op(OP_SB) {
+                                d.op_or(OP_SB, 0)
+                            } else {
+                                reg_v(&snap, l, d.op_or(OP_RB, 255))
+                            };
+                            let src_l = match mode {
+                                0 => (b_val & 31) as usize,          // IDX
+                                3 => ((l as u32 ^ b_val) & 31) as usize, // BFLY
+                                _ => panic!("unsupported SHFL mode {mode}"),
+                            };
+                            regs[l][rd as usize] = reg_v(&snap, src_l, d.op_or(OP_RA, 255));
+                        }
+                    }
+                }
+            }
+            "LDS" => {
+                let rd = d.op_or(OP_RD, 255);
+                let sz = d.op_or(OP_SZ, lds_sz_32);
+                let n_words = if sz == lds_sz_32 || sz == 4 {
+                    1usize
+                } else if sz == lds_sz_64 || sz == 5 {
+                    2
+                } else if sz == lds_sz_128 || sz == 6 {
+                    4
+                } else {
+                    panic!("unsupported LDS sz={sz} in simulator");
+                };
+                let off = d.op_or(OP_RA_OFFSET, 0);
+                let snap = *regs;
+                for l in 0..32 {
+                    if guard_on(preds, l, d) && rd < 255 {
+                        let addr = reg_v(&snap, l, d.op_or(OP_RA, 255)).wrapping_add(off) as usize;
+                        for w_i in 0..n_words {
+                            let a = addr + 4 * w_i;
+                            regs[l][rd as usize + w_i] = u32::from_le_bytes(smem[a..a + 4].try_into().unwrap());
+                        }
+                    }
+                }
+            }
+            "STS" => {
+                let rb = d.op_or(OP_RB, 255);
+                let sz = d.op_or(OP_SZ, sts_sz_32);
+                let n_words = if sz == sts_sz_32 || sz == 4 {
+                    1usize
+                } else if sz == sts_sz_64 || sz == 5 {
+                    2
+                } else if sz == sts_sz_128 || sz == 6 {
+                    4
+                } else {
+                    panic!("unsupported STS sz={sz} in simulator");
+                };
+                let off = d.op_or(OP_RA_OFFSET, 0);
+                for l in 0..32 {
+                    if guard_on(preds, l, d) {
+                        let addr = reg_v(regs, l, d.op_or(OP_RA, 255)).wrapping_add(off) as usize;
+                        for w_i in 0..n_words {
+                            let a = addr + 4 * w_i;
+                            let v = if rb == 255 { 0 } else { regs[l][rb as usize + w_i] };
+                            smem[a..a + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            "HMMA" => {
+                // Volta `HMMA.884.F32.F16`: 2 independent 8x16x4 quadpairs (`qp = (lane >> 3) & 1`).
+                let step = d.op_or_name("step", 0) as usize;
+                let tnsp_a = d.op_or_name("tnspA", 0);
+                let tnsp_b = d.op_or_name("tnspB", 1);
+                assert_eq!(tnsp_a, 0, "simulator expects tnspA=0 for HMMA.884.F32");
+                let rd = d.op_or(OP_RD, 255) as usize;
+                let ra = d.op_or(OP_RA, 255) as usize;
+                let rb = d.op_or(OP_RB, 255) as usize;
+                let rc = d.op_or(OP_RC, 255);
+                let snap = *regs;
+
+                // Reconstruct `M_A[16][4]` and `M_B[4][16]` from the warp registers:
+                // Row `r_A(L) = 8*b1 + 4*b3 + 2*b4 + b0` (taken from `b2 = 0` lanes).
+                let mut m_a = [[0.0f32; 4]; 16];
+                for l in 0..32usize {
+                    if (l & 4) == 0 {
+                        let b0 = l & 1;
+                        let b1 = (l >> 1) & 1;
+                        let b3 = (l >> 3) & 1;
+                        let b4 = (l >> 4) & 1;
+                        let row = 8 * b1 + 4 * b3 + 2 * b4 + b0;
+                        let w0 = snap[l][ra];
+                        let w1 = snap[l][ra + 1];
+                        m_a[row][0] = f16_to_f32_sim(w0 as u16);
+                        m_a[row][1] = f16_to_f32_sim((w0 >> 16) as u16);
+                        m_a[row][2] = f16_to_f32_sim(w1 as u16);
+                        m_a[row][3] = f16_to_f32_sim((w1 >> 16) as u16);
+                    }
+                }
+                // `M_B[4][16]` per quadpair `qp = b3` (lanes with `(l >> 3) & 1 == qp`).
+                let mut m_b = [[[0.0f32; 16]; 4]; 2];
+                for qp in 0..2usize {
+                    for l in 0..32usize {
+                        if ((l >> 3) & 1) != qp {
+                            continue;
+                        }
+                        let b0 = l & 1;
+                        let b1 = (l >> 1) & 1;
+                        let b2 = (l >> 2) & 1;
+                        let b4 = (l >> 4) & 1;
+                        let w0 = snap[l][rb];
+                        let w1 = snap[l][rb + 1];
+                        if tnsp_b != 0 {
+                            let col = 8 * b4 + 4 * b2 + 2 * b1 + b0;
+                            m_b[qp][0][col] = f16_to_f32_sim(w0 as u16);
+                            m_b[qp][1][col] = f16_to_f32_sim((w0 >> 16) as u16);
+                            m_b[qp][2][col] = f16_to_f32_sim(w1 as u16);
+                            m_b[qp][3][col] = f16_to_f32_sim((w1 >> 16) as u16);
+                        } else {
+                            let k = 2 * b1 + b0;
+                            let c_base = 8 * b4 + 4 * b2;
+                            m_b[qp][k][c_base] = f16_to_f32_sim(w0 as u16);
+                            m_b[qp][k][c_base + 1] = f16_to_f32_sim((w0 >> 16) as u16);
+                            m_b[qp][k][c_base + 2] = f16_to_f32_sim(w1 as u16);
+                            m_b[qp][k][c_base + 3] = f16_to_f32_sim((w1 >> 16) as u16);
+                        }
+                    }
+                }
+                for l in 0..32usize {
+                    let b0 = l & 1;
+                    let b1 = (l >> 1) & 1;
+                    let b2 = (l >> 2) & 1;
+                    let b3 = (l >> 3) & 1;
+                    let b4 = (l >> 4) & 1;
+                    let row = (if (step & 1) != 0 { 8 } else { 0 }) + 4 * b3 + 2 * b4 + b0;
+                    let col0 = (if (step & 2) != 0 { 8 } else { 0 }) + 4 * b2 + 2 * b1;
+                    for sub_c in 0..2usize {
+                        let c_init = if rc == 255 {
+                            0.0f32
+                        } else {
+                            f32::from_bits(snap[l][rc as usize + sub_c])
+                        };
+                        let mut acc = c_init;
+                        for k in 0..4usize {
+                            acc += m_a[row][k] * m_b[b3][k][col0 + sub_c];
+                        }
+                        regs[l][rd + sub_c] = acc.to_bits();
+                    }
+                }
+            }
+            other => panic!("unhandled sm_70 instruction in 32-lane Volta simulator: {other} ({})", d.name),
+        }
+        pc += 1;
+    }
+}
+
+/// Phase 2 Contract: `Options::default()` preserves backwards-compatible defaults while exposing
+/// `compact_occupancy`, `int8_sass_tc`, and `threads`.
+#[test]
+fn options_phase2_contract_defaults() {
+    let def = Options::default();
+    assert!(!def.compact_occupancy);
+    assert!(!def.int8_sass_tc);
+    assert_eq!(def.threads, 1);
+    let custom = Options {
+        compact_occupancy: true,
+        int8_sass_tc: true,
+        threads: 8,
+        ..Options::default()
+    };
+    assert!(custom.compact_occupancy);
+    assert!(custom.int8_sass_tc);
+    assert_eq!(custom.threads, 8);
+}
+
+/// Phase 2 Task 2: `State::Q` commutation across lane-wise scalar ops (`FMUL`, `FADD`, `FFMA`)
+/// inside a loop + predicated diamond branch (`@P0 BRA bypass` around 8× `FMUL`), verified
+/// bit-exact in the 32-lane Volta SASS simulator with zero inner-loop `Q <-> T` conversions!
+#[test]
+fn state_q_commutation_diamond_and_loop_32lane_simulator() {
+    use super::context::stand_ins;
+    use super::function::translate_function_with_options;
+    use super::parse::{parse_function, placement_with_holes};
+
+    let ldsm_a: u128 = 0x000fc20000000200_000000000004783b; // LDSM.16.M88.4 R4, [R0]
+    let ldsm_b: u128 = 0x000fc20000000100_000000000208783b; // LDSM.16.M88.2 R8, [R2] (x2 col-major)
+    let ldsm_b2: u128 = 0x000fc20000000100_00000000030a783b; // LDSM.16.M88.2 R10, [R3]
+    let base_hmma: u128 = 0x000fc200000010ff_000000080410723c;
+    let make_hmma = |rd: u128, ra: u128, rb: u128, rc: u128| {
+        (base_hmma & !(0xff << 16) & !(0xff << 24) & !(0xff << 32) & !(0xff << 64))
+            | (rd << 16)
+            | (ra << 24)
+            | (rb << 32)
+            | (rc << 64)
+    };
+    let make_fmul = |rd: u32, ra: u32, rb: u32| {
+        assemble_tu_class("fmul__RRR_RR", &[("Rd", rd), ("Ra", ra), ("Rb", rb)])
+    };
+    let make_bra = |pg: u32, pg_not: u32, rel_insns: i32| -> u128 {
+        let base = 0x000fc20003800000_0000000000007947u128;
+        let mut d_dec = Decoder::new(75);
+        let d0 = d_dec.decode(base).unwrap();
+        let (fid, scale) = super::util::find_relative(&d0, 75).unwrap();
+        let mask = (1u64 << crate::field::width(fid)) - 1;
+        let encoded = (((rel_insns as i64) * 16).div_euclid(scale as i64) as u64) & mask;
+        let mut w = (base & !(0xf << 12)) | (u128::from(pg) << 12) | (u128::from(pg_not) << 15);
+        w = crate::field::put(fid, w, encoded);
+        w
+    };
+
+    // Kernel layout:
+    //  0: MOV R1, c[0x0][0x28]
+    //  1: LDSM.16.M88.4 R4, [R0]          (A: 16x16)
+    //  2: LDSM.16.M88.2 R8, [R1]          (B0: 8x16)
+    //  3: LDSM.16.M88.2 R10, [R2]         (B1: 8x16)
+    //  4..8: zero-init O accumulators R16..R23 via MOV Rd, RZ
+    //  --- Loop header at PC = 12 ---
+    // 12: @P0 BRA +8 (jumps to PC = 21, bypassing 8x FMUL!)
+    // 13..21: 8x FMUL R16..23, R16..23, R24/R25 (only 2 unique per-row scale regs R24, R25!)
+    // 21..25: 4x paired HMMA.1688.F32 accumulating into O (R16..R19, R20..R23)
+    // 25: IADD3 R26, R26, -1, RZ
+    // 26: ISETP.GT.S32.AND P1, PT, R26, RZ, PT
+    // 27: @P1 BRA -16 (back to PC = 12!)
+    // 28: EXIT (reads R16..R23 live-out in State::T!)
+    let mut words: Vec<u128> = vec![
+        0x000fe40000000f00_00000a0000017a02,
+        ldsm_a,
+        ldsm_b,
+        ldsm_b2,
+    ];
+    for r in 16..24u32 {
+        words.push(assemble::assemble("mov__RRR_RR", &[("Rd", assemble::OpVal::Int(r)), ("Rb", assemble::OpVal::Int(255))]).unwrap());
+    }
+    // PC 12: MOV R26, 2 (2 KV-tile iterations, warp-uniform loop counter!)
+    words.push(assemble::assemble_vf_class("mov__RuIR_RI", &[("Rd", 26), ("Sb", 2)]).unwrap());
+    assert_eq!(words.len(), 13);
+    // PC 13: @P0 BRA to PC 22 (rel_insns = 22 - 14 = +8)
+    words.push(make_bra(0, 0, 8));
+    // PC 14..22: 8x FMUL sharing R24 (rows 0..7: R16, R17, R20, R21) and R25 (rows 8..15: R18, R19, R22, R23)
+    for &(r_o, r_sc) in &[
+        (16u32, 24u32),
+        (17, 24),
+        (18, 25),
+        (19, 25),
+        (20, 24),
+        (21, 24),
+        (22, 25),
+        (23, 25),
+    ] {
+        words.push(make_fmul(r_o, r_o, r_sc));
+    }
+    assert_eq!(words.len(), 22);
+    // PC 22..26: paired HMMA.1688.F32 onto O (R16..R19, R20..R23)
+    words.push(make_hmma(16, 4, 8, 16));
+    words.push(make_hmma(20, 4, 9, 20));
+    words.push(make_hmma(16, 6, 10, 16));
+    words.push(make_hmma(20, 6, 11, 20));
+    // PC 26: IADD3 R26, R26, -1, RZ
+    words.push(
+        assemble::assemble(
+            "iadd3_imm__RsIR_RIR",
+            &[
+                ("Rd", assemble::OpVal::Int(26)),
+                ("Ra", assemble::OpVal::Int(26)),
+                ("Sb", assemble::OpVal::Int((-1i32) as u32)),
+                ("Rc", assemble::OpVal::Int(255)),
+            ],
+        )
+        .unwrap(),
+    );
+    // PC 27: ISETP.GT.S32.AND P1, PT, R26, RZ, PT
+    words.push(
+        assemble::assemble(
+            "isetp__RRR_RR",
+            &[
+                ("Pu", assemble::OpVal::Int(1)),
+                ("Pv", assemble::OpVal::Int(7)),
+                ("Pp", assemble::OpVal::Int(7)),
+                ("Ra", assemble::OpVal::Int(26)),
+                ("Rb", assemble::OpVal::Int(255)),
+                ("icmp", assemble::OpVal::Str("GT")),
+                ("fmt", assemble::OpVal::Str("S32")),
+                ("bop", assemble::OpVal::Str("AND")),
+            ],
+        )
+        .unwrap(),
+    );
+    // PC 28: @P1 BRA to PC 13 (rel_insns = 13 - 29 = -16)
+    words.push(make_bra(1, 0, -16));
+    // PC 28..32: touch R16..R23 with FADD R_o, R_o, R27 ( wait: use STS [R3 + off], R_o so State::T is required at exit! )
+    for k in 0..2u32 {
+        words.push(
+            assemble::assemble(
+                "sts__sImmOffset",
+                &[
+                    ("sz", assemble::OpVal::Str("_128")),
+                    ("Ra", assemble::OpVal::Int(28)),
+                    ("Ra_offset", assemble::OpVal::Int(0x300 + 16 * k)),
+                    ("Rb", assemble::OpVal::Int(16 + 4 * k)),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    words.push(0x000fea0003800000_000000000000794d);
+
+    let mut raw = Vec::with_capacity(words.len() * 16);
+    for &w in &words {
+        raw.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let fd = parse_function(&mut dec75, "q_commute_sim", &raw, 48, Vec::new()).unwrap();
+    let preds_info = stand_ins(&fd).unwrap();
+    let ent = super::context::entries(&fd);
+    let plan = crate::pairing::plan_with_options(&fd.src, &fd.tables, &ent, true).expect("must pair");
+    assert_eq!(plan.commutes.len(), 8, "all 8 FMULs must commute in State::Q");
+
+    let rows = plan.rows();
+    let row_kept: Vec<&'static str> = crate::pairing::ROW_KEPT
+        .iter()
+        .copied()
+        .filter(|&k| plan.kept().contains(k))
+        .collect();
+    let mut holes = regset_empty();
+    let (place, pool, save, lane, kept, gathered, scratch, free, rows_at, kept_rows, hold_at) =
+        placement_with_holes(
+            fd.highest + 1,
+            &mut holes,
+            &[],
+            &[],
+            fd.pool_need,
+            preds_info.save_slots,
+            true,
+            4,
+            2,
+            false,
+            Some(&rows),
+            &row_kept,
+            &preds_info.held_predicates,
+        )
+        .unwrap();
+    let empty_relocs = HashSet::new();
+    let tr = translate_function_with_options(
+        &mut dec70,
+        &fd,
+        &preds_info,
+        &place,
+        pool,
+        save,
+        lane,
+        kept,
+        gathered,
+        scratch,
+        free,
+        Some(&plan),
+        rows_at,
+        kept_rows,
+        true,
+        false,
+        &hold_at,
+        None,
+        None,
+        true,
+        false,
+        0,
+        &empty_relocs,
+    )
+    .unwrap();
+
+    // Verify ZERO accumulator conversions physically inside the KV-tile loop (`[loop_hdr_idx..=loop_back_idx]`)!
+    // Note: `plan.after[28]` (`origin == 28`, `"from pairs"`) is emitted *after* `@P1 BRA -16`,
+    // on the loop-exit fallthrough edge to PC 29 (`idx > loop_back_idx`).
+    let loop_hdr_idx = tr.items.iter().position(|it| it.origin == 13).unwrap();
+    let loop_back_idx = tr
+        .items
+        .iter()
+        .rposition(|it| it.origin == 28 && it.what != "from pairs" && it.what != "to pairs")
+        .unwrap();
+    let inner_convs: Vec<_> = tr.items[loop_hdr_idx..=loop_back_idx]
+        .iter()
+        .filter(|it| matches!(it.what, "to pairs" | "from pairs"))
+        .collect();
+    assert!(
+        inner_convs.is_empty(),
+        "expected ZERO inner-loop Q<->T accumulator conversions, got {}",
+        inner_convs.len()
+    );
+    // Verify deduplication: 8 FMULs sharing 2 scale regs (R24, R25) emit ONLY 2 scale SHFLs!
+    let scale_shfls = tr
+        .items
+        .iter()
+        .filter(|it| (14..=21).contains(&it.origin) && it.what == "commute: scale")
+        .count();
+    assert_eq!(scale_shfls, 2, "8 FMULs sharing R24 & R25 must deduplicate to 2 SHFL.IDXs");
+
+    // Populate 16x16 FP16 matrices A and B in shared memory and run 2 loop iterations
+    // for BOTH bypass=false (P0=0: rescales every iteration!) and bypass=true (P0=1)!
+    let mut a_mat = [[0.0f32; 16]; 16];
+    let mut b_mat = [[0.0f32; 16]; 16];
+    let mut smem = vec![0u8; 8192];
+    for r in 0..16usize {
+        for k in 0..16usize {
+            let ha = f32_to_f16_sim(((r as i32 - 5) as f32) * 0.25 + (k as f32) * 0.125);
+            a_mat[r][k] = f16_to_f32_sim(ha);
+            // LDSM.16.M88.4 A layout: matrix m (0..4) = (r/8) + 2*(k/8), row in matrix = r%8, col = k%8
+            let m = (r / 8) + 2 * (k / 8);
+            let off = m * 128 + (r % 8) * 16 + (k % 8) * 2;
+            smem[off..off + 2].copy_from_slice(&ha.to_le_bytes());
+        }
+    }
+    for col in 0..16usize {
+        for k in 0..16usize {
+            let hb = f32_to_f16_sim(((col as i32 - 7) as f32) * 0.125 + ((k as i32 - 3) as f32) * 0.25);
+            b_mat[k][col] = f16_to_f32_sim(hb);
+            // B0 (k=0..8) at 0x200 (2 matrices for cols 0..8 and 8..16); B1 (k=8..16) at 0x300 -> use 0x1000 & 0x1100!
+            let base = if k < 8 { 0x800 } else { 0x900 };
+            let m = col / 8;
+            let off = base + m * 128 + (col % 8) * 16 + (k % 8) * 2;
+            smem[off..off + 2].copy_from_slice(&hb.to_le_bytes());
+        }
+    }
+
+    for bypass in [false, true] {
+        let mut regs = [[0u32; 256]; 32];
+        let mut preds = [if bypass { 1u8 } else { 0u8 }; 32]; // P0 = bypass
+        for l in 0..32usize {
+            regs[l][0] = (l * 16) as u32;
+            regs[l][2] = 0x800 + ((l % 16) * 16) as u32;
+            regs[l][3] = 0x900 + ((l % 16) * 16) as u32;
+            regs[l][28] = 0x1000 + (l * 32) as u32; // per-lane output scratch in smem
+            let g = l / 4;
+            // Distinct per-row scales (exact powers/eighths so FP32 FMA order is bit-exact!)
+            regs[l][24] = (0.5f32 + (g as f32) * 0.125).to_bits();
+            regs[l][25] = (1.25f32 - (g as f32) * 0.0625).to_bits();
+        }
+        simulate_volta_warp(&tr.code, &mut regs, &mut preds, &mut smem);
+
+        // Compute exact reference `C = A * B` (16x16), then apply 2 iterations of `(if !bypass { O *= scale }); O += C`!
+        let mut ref_o = [[0.0f32; 16]; 16];
+        for _iter in 0..2 {
+            for r in 0..16usize {
+                let sc = if bypass {
+                    1.0f32
+                } else if r < 8 {
+                    0.5f32 + (r as f32) * 0.125
+                } else {
+                    1.25f32 - ((r - 8) as f32) * 0.0625
+                };
+                for c in 0..16usize {
+                    // Match Volta's 4-element FP32 accumulation order `(k=0..4) + (k=4..8) + (k=8..12) + (k=12..16)`!
+                    let mut tile = ref_o[r][c] * sc;
+                    for chunk in 0..4usize {
+                        for kk in 0..4usize {
+                            let k = 4 * chunk + kk;
+                            tile += a_mat[r][k] * b_mat[k][c];
+                        }
+                    }
+                    ref_o[r][c] = tile;
+                }
+            }
+        }
+        for l in 0..32usize {
+            let g = l / 4;
+            let t = l % 4;
+            let expected = [
+                ref_o[g][2 * t],
+                ref_o[g][2 * t + 1],
+                ref_o[g + 8][2 * t],
+                ref_o[g + 8][2 * t + 1],
+                ref_o[g][8 + 2 * t],
+                ref_o[g][8 + 2 * t + 1],
+                ref_o[g + 8][8 + 2 * t],
+                ref_o[g + 8][8 + 2 * t + 1],
+            ];
+            for (idx, &exp) in expected.iter().enumerate() {
+                let got = f32::from_bits(regs[l][16 + idx]);
+                assert_eq!(
+                    got.to_bits(),
+                    exp.to_bits(),
+                    "State::Q commute mismatch at bypass={bypass} lane={l} reg=R{}: got {got} vs {exp}",
+                    16 + idx
+                );
+            }
+        }
+    }
+}
+
+/// Phase 2 Task 4: `MOV`/`IMAD Rd, RZ, RZ, Rc` copy forwarding (4 `MOV`s, 0 `SHFL`s) AND
+/// Register-Resident `A` (`State::T -> LoadRole::A`, zero-`PRMT`, shared across multiple `B` pairs)
+/// verified 100% bit-exact in the 32-lane Volta SASS simulator!
+#[test]
+fn register_resident_a_and_copy_forwarding_32lane_simulator() {
+    let base_hmma: u128 = 0x000fc200000010ff_000000080410723c;
+    let make_hmma = |rd: u128, ra: u128, rb: u128| {
+        (base_hmma & !(0xff << 16) & !(0xff << 24) & !(0xff << 32)) | (rd << 16) | (ra << 24) | (rb << 32)
+    };
+    let mov_rr = |rd: u32, rb: u32| assemble_tu_class("mov__RR", &[("Rd", rd), ("Rb", rb)]);
+    let imad_copy = |rd: u32, rc: u32| {
+        assemble_tu_class("imad__RRR_RRR", &[("Rd", rd), ("Ra", 255), ("Rb", 255), ("Rc", rc), ("fmt", 0)])
+    };
+
+    // Part A: Pipelined LDSM outputs copied via MOV & IMAD Rd, RZ, RZ, Rc (including 2-aligned R14..R17!)
+    // -> pairs both q=0 (R14..R15) and q=1 (R16..R17) with 6 whole-row MOVs and 0 SHFLs at copies!
+    let words_copy = [
+        0x000fe40000000f00_00000a0000017a02,
+        0x000fc20000000200_000000000004783b, // LDSM.16.M88.4 R4, [R0]
+        0x000fc20000000100_000000000108783b, // LDSM.16.M88.2 R8, [R1]
+        mov_rr(14, 4),
+        mov_rr(15, 5),
+        imad_copy(16, 6),
+        imad_copy(17, 7),
+        mov_rr(10, 8),
+        imad_copy(11, 9),
+        make_hmma(20, 14, 10),
+        make_hmma(24, 14, 11),
+        make_hmma(28, 16, 10),
+        make_hmma(32, 16, 11),
+        0x000fea0003800000_000000000000794d,
+    ];
+    let tr_copy = translate_sm75_snippet(&words_copy, 48, Vec::new(), true, false);
+    assert!(tr_copy.paired, "MOV/IMAD copy-forwarded LDSM outputs must pair!");
+    let copy_movs = tr_copy.items.iter().filter(|it| it.what == "whole row: copy").count();
+    let copy_shfls = tr_copy
+        .items
+        .iter()
+        .filter(|it| (3..=8).contains(&it.origin) && it.d.as_ref().is_some_and(|d| d.mnemonic == "SHFL"))
+        .count();
+    assert_eq!(copy_movs, 6, "expected 6 whole-row MOVs on 6 copy-forwarded registers, got {copy_movs}");
+    assert_eq!(copy_shfls, 0, "copy forwarding must emit ZERO SHFLs");
+
+    // Part B: Register-resident A (`R4, R5` NOT from LDSM!) multiplied by `LDSM.16.MT88.4 R8, [R1]`
+    // across TWO B pairs: `(R8, R9) -> R16..19` and `(R10, R11) -> R20..23`, plus STS to force State::T!
+    let ldsm_bt4: u128 = 0x000fc20000004200_000000000308783b; // LDSM.16.MT88.4 R8, [R3]
+    let make_sts128 = |off: u32, rb: u32| {
+        assemble::assemble(
+            "sts__sImmOffset",
+            &[
+                ("sz", assemble::OpVal::Str("_128")),
+                ("Ra", assemble::OpVal::Int(2)),
+                ("Ra_offset", assemble::OpVal::Int(off)),
+                ("Rb", assemble::OpVal::Int(rb)),
+            ],
+        )
+        .unwrap()
+    };
+    let words_reg_a = [
+        0x000fe40000000f00_00000a0000017a02,
+        ldsm_bt4,
+        // Pair 0: N = 0..16 using (R8, R9)
+        make_hmma(16, 4, 8),
+        make_hmma(28, 4, 9), // R28..R31 for second half of pair 0
+        // Pair 1: N = 16..32 reusing the EXACT SAME register-resident A `(R4, R5)` with `(R10, R11)`!
+        make_hmma(20, 4, 10),
+        make_hmma(24, 4, 11),
+        make_sts128(0x400, 16),
+        make_sts128(0x410, 20),
+        make_sts128(0x420, 24),
+        make_sts128(0x430, 28),
+        0x000fea0003800000_000000000000794d,
+    ];
+    let tr_ra = translate_sm75_snippet(&words_reg_a, 44, Vec::new(), true, false);
+    assert!(tr_ra.paired, "register-resident A + LDSM B must pair when pair_trans_b=true");
+    let hmma_cnt = tr_ra
+        .items
+        .iter()
+        .filter(|it| it.d.as_ref().is_some_and(|d| d.mnemonic == "HMMA"))
+        .count();
+    assert_eq!(hmma_cnt, 16, "2 pairs (4 HMMA.1688) must lower to 16 HMMA.884 steps");
+    let prmt_cnt = tr_ra
+        .items
+        .iter()
+        .filter(|it| it.d.as_ref().is_some_and(|d| d.mnemonic == "PRMT"))
+        .count();
+    assert_eq!(prmt_cnt, 0, "register-resident A pack must use ZERO PRMT instructions");
+    let bfly_cnt = tr_ra
+        .items
+        .iter()
+        .filter(|it| {
+            it.d.as_ref()
+                .is_some_and(|d| d.mnemonic == "SHFL" && d.op_or_name("shflmd", 99) == 3)
+        })
+        .count();
+    assert_eq!(
+        bfly_cnt, 1,
+        "register-resident A pack must execute ONCE (1 SHFL.BFLY) and share W0..W3 across both B pairs!"
+    );
+
+    // Run 32-lane Volta SASS simulator on `tr_ra` and verify bit-exact 16x32 FP32 output!
+    let mut regs = [[0u32; 256]; 32];
+    let mut preds = [0u8; 32];
+    let mut smem = vec![0u8; 8192];
+    let mut a_mat = [[0.0f32; 8]; 16];
+    let mut b_mat = [[0.0f32; 32]; 8];
+    for r in 0..16usize {
+        for k in 0..8usize {
+            let h = f32_to_f16_sim(((r as i32 - 6) as f32) * 0.5 + (k as f32) * 0.25);
+            a_mat[r][k] = f16_to_f32_sim(h);
+        }
+    }
+    for k in 0..8usize {
+        for c in 0..32usize {
+            let h = f32_to_f16_sim(((c as i32 - 11) as f32) * 0.125 - (k as f32) * 0.25);
+            b_mat[k][c] = f16_to_f32_sim(h);
+            // LDSM.16.MT88.4: 4 matrices m=0..4 covering cols 0..8, 8..16, 16..24, 24..32; row=k (0..8)
+            let m = c / 8;
+            let off = m * 128 + k * 16 + (c % 8) * 2;
+            smem[off..off + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    for l in 0..32usize {
+        let g = l / 4;
+        let t = l % 4;
+        let a00 = f32_to_f16_sim(a_mat[g][2 * t]);
+        let a01 = f32_to_f16_sim(a_mat[g][2 * t + 1]);
+        let a10 = f32_to_f16_sim(a_mat[g + 8][2 * t]);
+        let a11 = f32_to_f16_sim(a_mat[g + 8][2 * t + 1]);
+        regs[l][4] = u32::from(a00) | (u32::from(a01) << 16);
+        regs[l][5] = u32::from(a10) | (u32::from(a11) << 16);
+        regs[l][3] = (l * 16) as u32;
+        regs[l][2] = 0x1000 + (l * 64) as u32;
+    }
+    simulate_volta_warp(&tr_ra.code, &mut regs, &mut preds, &mut smem);
+
+    for l in 0..32usize {
+        let g = l / 4;
+        let t = l % 4;
+        let dot = |row: usize, col: usize| -> f32 {
+            let mut s = 0.0f32;
+            for chunk in 0..2usize {
+                for kk in 0..4usize {
+                    let k = 4 * chunk + kk;
+                    s += a_mat[row][k] * b_mat[k][col];
+                }
+            }
+            s
+        };
+        let check_tile = |base_reg: usize, col_off: usize| {
+            let exp = [
+                dot(g, col_off + 2 * t),
+                dot(g, col_off + 2 * t + 1),
+                dot(g + 8, col_off + 2 * t),
+                dot(g + 8, col_off + 2 * t + 1),
+            ];
+            for (k, &e) in exp.iter().enumerate() {
+                let got = f32::from_bits(regs[l][base_reg + k]);
+                assert_eq!(got.to_bits(), e.to_bits(), "reg_a mismatch lane={l} R{}", base_reg + k);
+            }
+        };
+        check_tile(16, 0);
+        check_tile(28, 8);
+        check_tile(20, 16);
+        check_tile(24, 24);
+    }
+}
+
+/// Phase 2 Task 3: Per-block scaled-address reuse across strided `STS`, lazy `SEQUENCE` wait
+/// placement (not stamped onto immediate non-writing ALU ops), and `PLOP3` boolean implication
+/// tracking in `Flow::escapes` (`!P2 => P5` kills `R9` before `@!P2 FADD` -> `also == false`)!
+#[test]
+fn scaled_addr_reuse_lazy_sequence_wait_and_plop3_implication_escape() {
+    // Part A: 3 consecutive strided `STS.32 [R2.X4 + off], R10..R12` separated by independent `FADD`s!
+    // Base `STS.32 [R2.X4 + off], Rb` in Turing sm_75:
+    let make_strided_sts = |off: u32, rb: u32| -> u128 {
+        assemble_tu_class(
+            "sts__sImmOffset",
+            &[("Ra", 2), ("Ra_offset", off), ("Rb", rb), ("sz", 4), ("stride", 1)],
+        )
+    };
+    let fadd_indep = assemble::assemble_vf_class("fadd__RRR_RR", &[("Rd", 20), ("Ra", 20), ("Rc", 21)]).unwrap();
+    let fadd_indep2 = assemble::assemble_vf_class("fadd__RRR_RR", &[("Rd", 22), ("Ra", 22), ("Rc", 21)]).unwrap();
+    let words_stride = [
+        0x000fe40000000f00_00000a0000017a02,
+        make_strided_sts(0x00, 10),
+        fadd_indep,
+        make_strided_sts(0x10, 11),
+        fadd_indep2,
+        make_strided_sts(0x20, 12),
+        0x000fea0003800000_000000000000794d,
+    ];
+    let tr_s = translate_sm75_snippet(&words_stride, 26, Vec::new(), true, false);
+    let shf_count = tr_s
+        .items
+        .iter()
+        .filter(|it| it.d.as_ref().is_some_and(|d| d.mnemonic == "SHF"))
+        .count();
+    assert_eq!(shf_count, 1, "3 strided STSs with same (R2, X4) must emit ONLY 1 SHF.L");
+    // Verify the FADD immediately after the first strided STS (`origin == 2`) does NOT carry WAIT(SEQUENCE)!
+    let fadd1_item = tr_s.items.iter().find(|it| it.origin == 2).unwrap();
+    assert_eq!(
+        (fadd1_item.word >> (WAIT + SEQUENCE)) & 1,
+        0,
+        "lazy SEQUENCE wait must NOT block independent FADD right after strided STS!"
+    );
+    // And EXIT (`origin == 6`) at block end MUST carry WAIT(SEQUENCE)!
+    let exit_item = tr_s.items.iter().find(|it| it.origin == 6).unwrap();
+    assert_eq!(
+        (exit_item.word >> (WAIT + SEQUENCE)) & 1,
+        1,
+        "lazy SEQUENCE wait must still drain at basic-block exit!"
+    );
+
+    // Part B: `PLOP3` implication `!P2 => P5`:
+    // LDSM.16.M88.4 R4, [R0]; LDSM.16.M88.2 R8, [R1]; paired HMMA using (R8, R9);
+    // PLOP3 P5, PT, P2, PT, PT, 0x3f, 0x0 (`!P2 => P5` since `~A` has truth table 0x0f -> wait:
+    // bit idx = 4*a + 2*b + c; for `a=0, b=1, c=1` (idx=3), `0x0f` has bit 3 == 1 (`P5 = !P2`)!);
+    // `@P5 MOV R9, R20` kills `R9` on all `!P2` worlds, so `@!P2 FADD R22, R9, R21` does NOT escape `LDSM R8`!
+    let plop_not_p2_to_p5 = assemble::assemble_vf_class(
+        "plop3_lut_2out_",
+        &[
+            ("Pu", 5),
+            ("Pv", 7),
+            ("Pp", 2),
+            ("Pp@not", 0),
+            ("Pq", 7),
+            ("Pq@not", 0),
+            ("Pr", 7),
+            ("Pr@not", 0),
+            ("uimm8", 0x0f), // ~Pp = !P2
+            ("vimm8", 0x00),
+        ],
+    )
+    .unwrap();
+    let write_r9_at_p5 = assemble::assemble(
+        "mov__RRR_RR",
+        &[
+            ("Pg", assemble::OpVal::Int(5)),
+            ("Pg_not", assemble::OpVal::Int(0)),
+            ("Rd", assemble::OpVal::Int(9)),
+            ("Rb", assemble::OpVal::Int(20)),
+        ],
+    )
+    .unwrap();
+    let read_r9_at_not_p2 = assemble::assemble(
+        "fadd__RRR_RR",
+        &[
+            ("Pg", assemble::OpVal::Int(2)),
+            ("Pg_not", assemble::OpVal::Int(1)),
+            ("Rd", assemble::OpVal::Int(22)),
+            ("Ra", assemble::OpVal::Int(9)),
+            ("Rc", assemble::OpVal::Int(21)),
+        ],
+    )
+    .unwrap();
+    let base_hmma: u128 = 0x000fc200000010ff_000000080410723c;
+    let make_hmma = |rd: u128, ra: u128, rb: u128| {
+        (base_hmma & !(0xff << 16) & !(0xff << 24) & !(0xff << 32)) | (rd << 16) | (ra << 24) | (rb << 32)
+    };
+    let words_plop = [
+        0x000fe40000000f00_00000a0000017a02,
+        0x000fc20000000200_000000000004783b, // [1] LDSM A R4
+        0x000fc20000000100_000000000108783b, // [2] LDSM B R8..R9
+        make_hmma(12, 4, 8),
+        make_hmma(16, 4, 9),
+        plop_not_p2_to_p5,
+        write_r9_at_p5,
+        read_r9_at_not_p2,
+        0x000fea0003800000_000000000000794d,
+    ];
+    let mut dec75 = Decoder::new(75);
+    let src_plop: Vec<Decoded> = words_plop.iter().map(|&w| dec75.decode(w).unwrap()).collect();
+    let mut ent = HashSet::new();
+    ent.insert(0);
+    let plan = crate::pairing::plan_with_options(&src_plop, &[], &Some(ent), true).expect("must pair");
+    assert!(
+        !plan.loads[&2].also,
+        "PLOP3 !P2 => P5 implication must prove @P5 MOV R9 kills R9 before @!P2 FADD (also=false)"
+    );
+}
+
+/// Phase 2 Task 6: Bit-Exact SASS INT8-in-FP16-TC (`Options::int8_sass_tc`) on `IMMA.8816`
+/// verified 100% bit-exact across all 4 sign combinations (`U8/S8`), `-128*-128`, `255*255`,
+/// `Rc = RZ`, `Rd` aliasing `Ra`/`Rb`/`Rc`, and `Rc` near `i32::MAX` / `i32::MIN`!
+#[test]
+fn int8_sass_tc_8816_32lane_bit_exact_all_signs_extremes_and_aliasing() {
+    use super::context::stand_ins;
+    use super::function::translate_function_with_options;
+    use super::parse::{parse_function, placement_with_holes};
+
+    // Build IMMA.8816 words for all 4 sign combos + aliasing:
+    // bit 76 (0x1000 in hi) = srcFmtA signed, bit 78 (0x4000 in hi) = srcFmtB signed, bit 74 (0x0400 in hi) = col_B=1.
+    let make_imma8816 = |rd: u32, ra: u32, rb: u32, rc: u32, a_sig: u32, b_sig: u32| -> u128 {
+        let hi_flags = 0x0400u128 | (u128::from(a_sig) << 12) | (u128::from(b_sig) << 14);
+        0x000fe20000000000_0000000000007237u128
+            | (u128::from(rd) << 16)
+            | (u128::from(ra) << 24)
+            | (u128::from(rb) << 32)
+            | (u128::from(rc) << 64)
+            | (hi_flags << 64)
+    };
+
+    for (a_sig, b_sig) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)] {
+        // Test 1: Normal + `Rc = RZ` (`R10 = A*B + 0`) + `Rc != RZ` (`R12 = A*B + R6`) +
+        //         aliased `Rd == Ra` (`R4 = R4*R8 + R6`) + aliased `Rd == Rb` (`R8 = R2*R8 + R6`)!
+        let words = [
+            0x000fe40000000f00_00000a0000017a02,
+            make_imma8816(10, 4, 8, 255, a_sig, b_sig), // zero-C
+            make_imma8816(12, 4, 8, 6, a_sig, b_sig),   // with Rc = R6..R7 (huge i32 extremes!)
+            make_imma8816(14, 14, 8, 6, a_sig, b_sig),  // Rd == Ra aliasing!
+            make_imma8816(16, 4, 16, 16, a_sig, b_sig), // Rd == Rb == Rc aliasing!
+            0x000fea0003800000_000000000000794d,
+        ];
+        let mut raw = Vec::with_capacity(words.len() * 16);
+        for &w in &words {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut dec75 = Decoder::new(75);
+        let mut dec70 = Decoder::new(70);
+        let fd = parse_function(&mut dec75, "imma_tc_test", &raw, 40, Vec::new()).unwrap();
+        let preds_info = stand_ins(&fd).unwrap();
+        let mut holes = regset_empty();
+        let (place, pool, save, lane, kept, gathered, scratch, free, rows_at, kept_rows, hold_at) =
+            placement_with_holes(
+                fd.highest + 1,
+                &mut holes,
+                &[],
+                &[],
+                0,
+                0,
+                true,
+                12, // <= 12 scratch regs!
+                2,
+                false,
+                None,
+                &[],
+                &[],
+            )
+            .unwrap();
+        let empty_relocs = HashSet::new();
+        let tr = translate_function_with_options(
+            &mut dec70,
+            &fd,
+            &preds_info,
+            &place,
+            pool,
+            save,
+            lane,
+            kept,
+            gathered,
+            scratch,
+            free,
+            None,
+            rows_at,
+            kept_rows,
+            true,
+            false,
+            &hold_at,
+            None,
+            None,
+            true,
+            true, // int8_sass_tc = true!
+            0,
+            &empty_relocs,
+        )
+        .unwrap();
+
+        let idp_cnt = tr
+            .items
+            .iter()
+            .filter(|it| it.d.as_ref().is_some_and(|d| d.mnemonic == "IDP"))
+            .count();
+        let hmma_cnt = tr
+            .items
+            .iter()
+            .filter(|it| it.d.as_ref().is_some_and(|d| d.mnemonic == "HMMA"))
+            .count();
+        assert_eq!(idp_cnt, 0, "int8_sass_tc must emit ZERO IDP.4A instructions");
+        assert_eq!(hmma_cnt, 4 * 8, "each IMMA.8816 uses 2x 4-step HMMA.884.F32 = 8 HMMA steps");
+
+        // Test extreme matrices (row 0 = all 0x80 (-128 / 128), row 1 = all 0xff (-1 / 255),
+        // row 2 = all 0x7f (127), rows 3..7 = dense pseudo-random bytes) + i32::MAX / i32::MIN Rc!
+        let mut a_bytes = [[0u8; 16]; 8];
+        let mut b_bytes = [[0u8; 16]; 8];
+        for k in 0..16usize {
+            a_bytes[0][k] = 0x80;
+            b_bytes[0][k] = 0x80;
+            a_bytes[1][k] = 0xff;
+            b_bytes[1][k] = 0xff;
+            a_bytes[2][k] = 0x7f;
+            b_bytes[2][k] = 0x80;
+        }
+        let mut rng = 0x9e37_79b9u32 ^ (a_sig * 17 + b_sig * 31);
+        for r in 3..8usize {
+            for k in 0..16usize {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                a_bytes[r][k] = rng as u8;
+                b_bytes[r][k] = (rng >> 8) as u8;
+            }
+        }
+        let c_extremes: [i32; 8] = [
+            i32::MAX - 1_200_000,
+            i32::MIN + 1_200_000,
+            0,
+            -1,
+            1,
+            0x4000_0000,
+            -0x4000_0000,
+            123_456_789,
+        ];
+
+        let mut regs = [[0u32; 256]; 32];
+        let mut preds = [0u8; 32];
+        let mut smem = vec![0u8; 64];
+        for l in 0..32usize {
+            let g = l / 4;
+            let t = l % 4;
+            let pack4 = |arr: &[u8; 16]| -> u32 {
+                u32::from_le_bytes(arr[4 * t..4 * t + 4].try_into().unwrap())
+            };
+            let aw = pack4(&a_bytes[g]);
+            let bw = pack4(&b_bytes[g]);
+            regs[l][4] = aw;
+            regs[l][8] = bw;
+            regs[l][14] = aw; // for Rd == Ra
+            regs[l][15] = 0xdead_beef;
+            regs[l][16] = bw; // for Rd == Rb == Rc
+            regs[l][17] = c_extremes[(g + 3) & 7] as u32;
+            regs[l][6] = c_extremes[(2 * t + g) & 7] as u32;
+            regs[l][7] = c_extremes[(2 * t + g + 1) & 7] as u32;
+        }
+        let orig_regs = regs;
+        simulate_volta_warp(&tr.code, &mut regs, &mut preds, &mut smem);
+
+        let as_i32 = |b: u8, sig: u32| -> i32 {
+            if sig != 0 { i32::from(b as i8) } else { i32::from(b) }
+        };
+        for l in 0..32usize {
+            let g = l / 4;
+            let t = l % 4;
+            for sub in 0..2usize {
+                let col = 2 * t + sub;
+                let mut dot = 0i32;
+                for k in 0..16usize {
+                    dot += as_i32(a_bytes[g][k], a_sig) * as_i32(b_bytes[col][k], b_sig);
+                }
+                assert_eq!(regs[l][10 + sub] as i32, dot, "zero-C IMMA.8816 ({a_sig},{b_sig}) lane={l} sub={sub}");
+                let exp_c = (orig_regs[l][6 + sub] as i32).wrapping_add(dot);
+                assert_eq!(regs[l][12 + sub] as i32, exp_c, "extreme-C IMMA.8816 ({a_sig},{b_sig}) lane={l} sub={sub}");
+                assert_eq!(regs[l][14 + sub] as i32, exp_c, "Rd==Ra IMMA.8816 ({a_sig},{b_sig}) lane={l} sub={sub}");
+                let exp_alias_bc = (orig_regs[l][16 + sub] as i32).wrapping_add(dot);
+                assert_eq!(
+                    regs[l][16 + sub] as i32,
+                    exp_alias_bc,
+                    "Rd==Rb==Rc IMMA.8816 ({a_sig},{b_sig}) lane={l} sub={sub}"
+                );
+            }
+        }
+    }
+}
+
+
+

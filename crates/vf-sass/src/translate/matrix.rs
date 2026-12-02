@@ -14,7 +14,7 @@ use crate::rule;
 
 use super::context::{Ctx, apply_rule};
 use super::util::{late, put_operand_by_class};
-use super::{Item, REUSE_A, REUSE_B, Refused, SEQUENCE, with_no_yield, with_stall};
+use super::{ARRIVES, Item, REUSE_A, REUSE_B, Refused, SEQUENCE, with_no_yield, with_stall};
 
 // ---- Turing's matrix instructions -----------------------------------------------------------------------
 // Volta has neither. What stands for them is what the layer already does in program text
@@ -75,7 +75,7 @@ pub(super) fn translate_matrix_load(
     };
     let lane = ctx.lane()?;
     let s = ctx.scratch_n(super::parse::ldsm_scratch_need(d))?;
-    ctx.holds_a = None;
+    ctx.clear_scratch_caches();
     let (part, group) = (s, s + 1);
     let result = d.op_or(OP_DST_WR_SB, 7);
     let w = d.word;
@@ -476,7 +476,7 @@ pub(super) fn translate_movm(
 
     let lane = ctx.lane()?;
     let s = ctx.scratch_n(super::parse::movm_scratch_need())?;
-    ctx.holds_a = None;
+    ctx.clear_scratch_caches();
     let (s0, s1, s2, s3) = (s, s + 1, s + 2, s + 3);
 
     let mut new: Vec<Item> = Vec::new();
@@ -939,6 +939,308 @@ pub(super) fn emit_imma_8816_core(
     Ok(())
 }
 
+/// Bit-exact INT8-in-FP16-TC (`HMMA.884.F32.F16`) engine for `8×8×(16*N)` (`K = 16` or `K = 32`):
+/// packs `k_even (4B)` into top-left `[0..8, 0..8]` and `k_odd (4B)` into bottom-right `[8..16, 8..16]`
+/// of Volta's `16×16×4` `HMMA.884.F32.F16` (`tnspA=0, tnspB=1`), unpacks `S8`/`U8` bytes to normal
+/// FP16 via zero-MIO `PRMT(0x6400) + HADD2(-1152/-1024)` (`+ LOP3 0x80808080` for `S8`), accumulates
+/// all `K` slices directly on Tensor Cores (`Rc = RZ` on pass 0, `Rc = s0/s6` on pass > 0), sums
+/// `s0 += s6, s1 += s7`, shuffles via `inv` to Turing's `IMMA` lane layout, and converts to exact
+/// two's-complement `S32` via `FADD.RN(0x4b400000) + IADD3(-0x4b400000, Rc)` (`12` scratch regs `s..s+12`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_imma_88k_tc(
+    out: &mut Vec<Item>,
+    i: usize,
+    wait_first: u128,
+    lane: u32,
+    s: u32,
+    slices: &[(u32, u32)],
+    c0: u32,
+    c1: u32,
+    out0: u32,
+    out1: u32,
+    src_a_signed: u32,
+    src_b_signed: u32,
+) -> Result<(), Refused> {
+    use assemble::OpVal::{Int, Str};
+    let asm = assemble::assemble;
+    let (s0, s1, s2, s4, s6, s7) = (s, s + 1, s + 2, s + 4, s + 6, s + 7);
+    let (a0, a1, b0, b1) = (s + 8, s + 9, s + 10, s + 11);
+    let mut first_wait = wait_first;
+    let err = || Refused("cannot assemble instruction for IMMA FP16-TC".into());
+
+    let push = |out: &mut Vec<Item>, first_wait: &mut u128, word: u128, what: &'static str, extra_wait: u128| {
+        let w = *first_wait;
+        *first_wait = 0;
+        out.push(Item::new(word | w | extra_wait, i, what, true));
+    };
+    let shf = |rd_: u32, ra_: u32, sb_: u32, rc_: u32, dir_: &str, hilo_: &str| {
+        asm(
+            "shf__RuIR_RIR",
+            &[
+                ("Rd", Int(rd_)),
+                ("Ra", Int(ra_)),
+                ("Sb", Int(sb_)),
+                ("Rc", Int(rc_)),
+                ("dir", Str(dir_)),
+                ("hilo", Str(hilo_)),
+                ("fmt", Str("U32")),
+            ],
+        )
+    };
+    let lut_imm = |rd_: u32, ra_: u32, sb_: u32, imm8_: u32| {
+        asm(
+            "lop3_lut__RuIR_RIR",
+            &[
+                ("Pu", Int(7)),
+                ("Pp", Int(7)),
+                ("Pp_not", Int(1)),
+                ("Rd", Int(rd_)),
+                ("Ra", Int(ra_)),
+                ("Sb", Int(sb_)),
+                ("Rc", Int(255)),
+                ("imm8", Int(imm8_)),
+            ],
+        )
+    };
+    let lut_or = |rd_: u32, ra_: u32, rb_: u32| {
+        asm(
+            "lop3_lut__RRR_RRR",
+            &[
+                ("Pu", Int(7)),
+                ("Pp", Int(7)),
+                ("Pp_not", Int(1)),
+                ("Rd", Int(rd_)),
+                ("Ra", Int(ra_)),
+                ("Rb", Int(rb_)),
+                ("Rc", Int(255)),
+                ("imm8", Int(0xfc)),
+            ],
+        )
+    };
+    let hbias = |dst: u32, bias16: u32| -> Option<u128> {
+        let packed = (bias16 << 16) | bias16;
+        ["hadd2__RI", "hadd2__RRI_RI"]
+            .into_iter()
+            .find_map(|cls| assemble::assemble_vf_class(cls, &[("Rd", dst), ("Ra", dst)]))
+            .map(|w| (w & !(0xffff_ffffu128 << 32)) | (u128::from(packed) << 32))
+    };
+
+    let bias_a = if src_a_signed != 0 { 0xe480u32 } else { 0xe400u32 };
+    let bias_b = if src_b_signed != 0 { 0xe480u32 } else { 0xe400u32 };
+
+    let mut pass_idx = 0usize;
+    for &(ra_in, rb_in) in slices {
+        for sub in 0..2u32 {
+            // Wait for previous HMMA step 3 before reusing `a0..b1`.
+            let mut seq_wait = if pass_idx > 0 { 1u128 << (WAIT + SEQUENCE) } else { 0 };
+
+            // 1. Compute `src_A = 16*b3 + 8*b4 + 4*b0 + 2*sub + b1` into `a0` (using `a1` temp).
+            for w in [
+                shf(a0, 255, 1, lane, "R", "HI"),
+                lut_imm(a0, a0, 0x09, 0xc0),
+                shf(a1, lane, 1, 255, "L", "LO"),
+                lut_imm(a1, a1, 0x10, 0xc0),
+                lut_or(a0, a0, a1),
+                shf(a1, lane, 2, 255, "L", "LO"),
+                lut_imm(a1, a1, 0x04, 0xc0),
+                lut_or(a0, a0, a1),
+            ] {
+                push(out, &mut first_wait, w.ok_or_else(err)?, "imma_tc: idx_a", seq_wait);
+                seq_wait = 0;
+            }
+            if sub == 1 {
+                push(
+                    out,
+                    &mut first_wait,
+                    lut_imm(a0, a0, 2, 0xfc).ok_or_else(err)?,
+                    "imma_tc: idx_a",
+                    0,
+                );
+            }
+
+            // 2. Compute `src_B = 16*b2 + 8*b1 + 4*b0 + 2*sub + b4` into `b0` (using `b1` temp).
+            for w in [
+                shf(b0, lane, 2, 255, "L", "LO"),
+                lut_imm(b0, b0, 0x1c, 0xc0),
+                shf(b1, 255, 4, lane, "R", "HI"),
+                lut_or(b0, b0, b1),
+            ] {
+                push(out, &mut first_wait, w.ok_or_else(err)?, "imma_tc: idx_b", 0);
+            }
+            if sub == 1 {
+                push(
+                    out,
+                    &mut first_wait,
+                    lut_imm(b0, b0, 2, 0xfc).ok_or_else(err)?,
+                    "imma_tc: idx_b",
+                    0,
+                );
+            }
+
+            // 3. Shuffle 4-byte INT8 slices into `a0` and `b0` on `ARRIVES`, load `0x0000_6400` in shadow.
+            for (dst, src_r, idx_r) in [(a0, ra_in, a0), (b0, rb_in, b0)] {
+                let shfl = asm(
+                    "shfl__RRI",
+                    &[
+                        ("shflmd", Int(0)),
+                        ("Pu", Int(7)),
+                        ("Rd", Int(dst)),
+                        ("Ra", Int(src_r)),
+                        ("Rb", Int(idx_r)),
+                        ("Sc", Int(31)),
+                        ("dst_wr_sb", Int(ARRIVES)),
+                    ],
+                )
+                .ok_or_else(err)?;
+                push(out, &mut first_wait, shfl, "imma_tc: shfl", 0);
+            }
+            let mov_c =
+                assemble::assemble_vf_class("mov__RuIR_RI", &[("Rd", a1), ("Sb", 0x0000_6400)]).ok_or_else(err)?;
+            push(out, &mut first_wait, mov_c, "imma_tc: const", 0);
+
+            // 4. Zero-MIO byte unpack to exact normal FP16 in `(a0, a1)` and `(b0, b1)`.
+            let mut arr_wait = 1u128 << (WAIT + ARRIVES);
+            if src_a_signed != 0 {
+                let flip = lut_imm(a0, a0, 0x8080_8080, 0x3c).ok_or_else(err)?;
+                push(out, &mut first_wait, flip, "imma_tc: sign_a", arr_wait);
+                arr_wait = 0;
+            }
+            if src_b_signed != 0 {
+                let flip = lut_imm(b0, b0, 0x8080_8080, 0x3c).ok_or_else(err)?;
+                push(out, &mut first_wait, flip, "imma_tc: sign_b", arr_wait);
+                arr_wait = 0;
+            }
+            // Extract `b1` (bytes 2,3 of `b0`) and `b0` (bytes 0,1 of `b0`) using `a1 = 0x0000_6400`,
+            // then `a1` and `a0` using `b1` (whose byte 1 is guaranteed `0x64`!).
+            for (dst, src_r, sel, rc_r) in [
+                (b1, b0, 0x5352u32, a1),
+                (b0, b0, 0x5150u32, a1),
+                (a1, a0, 0x5352u32, b1),
+                (a0, a0, 0x5150u32, b1),
+            ] {
+                let prmt = asm(
+                    "prmt__RuIR_RIR",
+                    &[("Rd", Int(dst)), ("Ra", Int(src_r)), ("Sb", Int(sel)), ("Rc", Int(rc_r))],
+                )
+                .ok_or_else(err)?;
+                push(out, &mut first_wait, prmt, "imma_tc: prmt", arr_wait);
+                arr_wait = 0;
+            }
+            for (dst, bias16) in [(b1, bias_b), (b0, bias_b), (a1, bias_a), (a0, bias_a)] {
+                let hb = hbias(dst, bias16).ok_or_else(err)?;
+                push(out, &mut first_wait, hb, "imma_tc: hbias", 0);
+            }
+
+            // 5. 4-step `HMMA.884.F32.F16` (`tnspA=0, tnspB=1`): step 0 -> `s0..s1`, step 3 -> `s6..s7`.
+            let to_steps = [s0, s2, s4, s6];
+            let rc_steps = if pass_idx == 0 {
+                [255, 255, 255, 255]
+            } else {
+                [s0, 255, 255, s6]
+            };
+            for n in 0..4u32 {
+                let mut ops = vec![
+                    ("size", Int(0)),
+                    ("dstfmt", Int(1)),
+                    ("srcfmt", Int(1)),
+                    ("step", Int(n)),
+                    ("satfinite", Int(0)),
+                    ("Rd", Int(to_steps[n as usize])),
+                    ("Ra", Int(a0)),
+                    ("tnspA", Int(0)),
+                    ("Rb", Int(b0)),
+                    ("tnspB", Int(1)),
+                    ("Rc", Int(rc_steps[n as usize])),
+                ];
+                if n == 3 {
+                    ops.push(("dst_wr_sb", Int(SEQUENCE)));
+                }
+                let word = asm("hmma__884_f32", &ops).ok_or_else(err)?;
+                let reuse = if n < 3 { REUSE_A | REUSE_B } else { 0 };
+                let step_wait = if n == 0 { 1u128 << (WAIT + SEQUENCE) } else { 0 };
+                let mut item = Item::new(with_no_yield(word, 2, reuse) | step_wait, i, "imma_tc: hmma", true);
+                item.covered = true;
+                out.push(item);
+            }
+            pass_idx += 1;
+        }
+    }
+
+    // 6. Fold diagonal blocks `s0 += s6`, `s1 += s7`, shuffle via `inv`, and convert to exact `S32`.
+    {
+        let last_hmma = out.last_mut().unwrap();
+        last_hmma.word = with_stall(last_hmma.word & !(16u128 << USCHED), 8, true);
+    }
+    // Compute `inv(L) = 16*b3 + 8*b4 + 4*b1 + 2*b0 + b2` into `a0` in the 8-cycle HMMA shadow!
+    for w in [
+        shf(a0, lane, 1, 255, "L", "LO"),
+        lut_imm(a0, a0, 0x16, 0xc0),
+        shf(a1, 255, 1, lane, "R", "HI"),
+        lut_imm(a1, a1, 8, 0xc0),
+        lut_or(a0, a0, a1),
+        shf(a1, 255, 2, lane, "R", "HI"),
+        lut_imm(a1, a1, 1, 0xc0),
+        lut_or(a0, a0, a1),
+    ] {
+        push(out, &mut first_wait, w.ok_or_else(err)?, "imma_tc: inv", 0);
+    }
+    let fadd0 = asm("fadd__RRR_RR", &[("Rd", Int(s0)), ("Ra", Int(s0)), ("Rc", Int(s6))]).ok_or_else(err)?;
+    let fadd1 = asm("fadd__RRR_RR", &[("Rd", Int(s1)), ("Ra", Int(s1)), ("Rc", Int(s7))]).ok_or_else(err)?;
+    push(out, &mut first_wait, fadd0, "imma_tc: sum", 1u128 << (WAIT + SEQUENCE));
+    push(out, &mut first_wait, fadd1, "imma_tc: sum", 0);
+
+    for (dst, src_r) in [(a1, s0), (b0, s1)] {
+        let shfl = asm(
+            "shfl__RRI",
+            &[
+                ("shflmd", Int(0)),
+                ("Pu", Int(7)),
+                ("Rd", Int(dst)),
+                ("Ra", Int(src_r)),
+                ("Rb", Int(a0)),
+                ("Sc", Int(31)),
+                ("dst_wr_sb", Int(ARRIVES)),
+            ],
+        )
+        .ok_or_else(err)?;
+        push(out, &mut first_wait, shfl, "imma_tc: out_shfl", 0);
+    }
+    let fadd_magic = |dst: u32| -> Option<u128> {
+        ["fadd__RRI_RI", "fadd__RI", "fadd_imm__RRI_RI"]
+            .into_iter()
+            .find_map(|cls| assemble::assemble_vf_class(cls, &[("Rd", dst), ("Ra", dst)]))
+            .map(|w| (w & !(0xffff_ffffu128 << 32)) | (0x4b40_0000u128 << 32))
+    };
+    let mag0 = fadd_magic(a1).ok_or_else(err)?;
+    let mag1 = fadd_magic(b0).ok_or_else(err)?;
+    push(out, &mut first_wait, mag0, "imma_tc: magic", 1u128 << (WAIT + ARRIVES));
+    push(out, &mut first_wait, mag1, "imma_tc: magic", 0);
+
+    let add_c0 = asm(
+        "iadd3_imm__RsIR_RIR",
+        &[
+            ("Rd", Int(out0)),
+            ("Ra", Int(a1)),
+            ("Sb", Int(0xb4c0_0000)),
+            ("Rc", Int(c0)),
+        ],
+    )
+    .ok_or_else(err)?;
+    let add_c1 = asm(
+        "iadd3_imm__RsIR_RIR",
+        &[
+            ("Rd", Int(out1)),
+            ("Ra", Int(b0)),
+            ("Sb", Int(0xb4c0_0000)),
+            ("Rc", Int(c1)),
+        ],
+    )
+    .ok_or_else(err)?;
+    push(out, &mut first_wait, add_c0, "imma_tc: epilogue", 0);
+    push(out, &mut first_wait, add_c1, "imma_tc: epilogue", 0);
+    Ok(())
+}
+
 /// Turing's `IMMA.8816.{S8,U8}.{S8,U8}[.SAT]` (`mma.sync.aligned.m8n8k16.row.col.s32.*`).
 pub(super) fn translate_imma(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<Vec<Item>, Refused> {
     if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_PG_AT_NOT, 0) != 0 {
@@ -969,8 +1271,32 @@ pub(super) fn translate_imma(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -
     }
 
     let lane = ctx.lane()?;
+    if ctx.int8_sass_tc && !sat {
+        let s = ctx.scratch_n(12)?;
+        ctx.clear_scratch_caches();
+        let mut new: Vec<Item> = Vec::new();
+        let (c0, c1) = if zero_c { (255, 255) } else { (rc, rc + 1) };
+        emit_imma_88k_tc(
+            &mut new,
+            i,
+            wait,
+            lane,
+            s,
+            &[(ra, rb)],
+            c0,
+            c1,
+            rd,
+            rd + 1,
+            src_a,
+            src_b,
+        )?;
+        let last = new.last_mut().unwrap();
+        last.word = (last.word & !(31u128 << USCHED)) | (d.word & (31u128 << USCHED));
+        return Ok(new);
+    }
+
     let s = ctx.scratch_n(super::parse::imma_scratch_need())?;
-    ctx.holds_a = None;
+    ctx.clear_scratch_caches();
 
     let mut new: Vec<Item> = Vec::new();
     let do_sat = sat && !zero_c;
@@ -1000,6 +1326,16 @@ pub(super) fn translate_imma(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -
 /// other way to it, does not gather again (`Ctx::kept_gathering`). In floats: 25 instructions
 /// when it gathers, 14 when it does not (33 every time until 2026-11-18).
 pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<Vec<Item>, Refused> {
+    translate_matrix_product_slot(ctx, i, d, wait, false)
+}
+
+pub(super) fn translate_matrix_product_slot(
+    ctx: &mut Ctx,
+    i: usize,
+    d: &Decoded,
+    wait: u128,
+    second_half: bool,
+) -> Result<Vec<Item>, Refused> {
     use assemble::OpVal::Int;
     let w = d.word;
     let asm = assemble::assemble;
@@ -1091,30 +1427,49 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
                 "a product in a function that was not given the registers it keeps".into(),
             ));
         };
-        let s = ctx.scratch_n(if floats { 6 } else { 8 })?;
+        let s = ctx.scratch_n(match (second_half, floats) {
+            (false, true) => 6,
+            (false, false) => 8,
+            (true, true) => 12,
+            (true, false) => 14,
+        })?;
         low = low_r;
         high = low_r + 1;
         half = low_r + 2;
-        let b2_r = b1_r + 2;
         // Of the scratch registers: the four of the sums, three of which first hold what is being
         // gathered of B; A with its halves swapped; and, for halves, all ones in the threads 2
-        // and 3 of a group.
+        // and 3 of a group. For an unpaired `HMMA.16816`'s second half (`second_half == true`),
+        // `swapped` and `b1..b2+1` use separate scratch slots (`s+6..s+12` for F32, `s+8..s+14`
+        // for F16) so the two halves never thrash `holds`/`holds_a` against each other!
         sums = s;
         sums_hi = s + 2;
         near = s;
         even = s + 1;
         other = s + 2;
-        swapped = s + 4;
         pair = s + 6;
-        b1 = b1_r;
-        b2 = b2_r;
         s_all = [s, s + 1, s + 2, s + 3];
-        takes = ctx.kept_gathering(i, rb);
-        if !takes {
-            ctx.holds = Some((i, rb));
+        if second_half {
+            let off = if floats { 6 } else { 8 };
+            swapped = s + off;
+            b1 = s + off + 2;
+            b2 = s + off + 4;
+            takes = ctx.kept_gathering_b2(i, rb);
+            if !takes {
+                ctx.holds_b2 = Some((i, rb));
+            }
+            takes_a = ctx.kept_swapped_a2(i, ra);
+            ctx.holds_a2 = Some((i, ra));
+        } else {
+            swapped = s + 4;
+            b1 = b1_r;
+            b2 = b1_r + 2;
+            takes = ctx.kept_gathering(i, rb);
+            if !takes {
+                ctx.holds = Some((i, rb));
+            }
+            takes_a = ctx.kept_swapped(i, ra);
+            ctx.holds_a = Some((i, ra));
         }
-        takes_a = ctx.kept_swapped(i, ra);
-        ctx.holds_a = Some((i, ra));
     }
 
     let mut new: Vec<Item> = Vec::new();

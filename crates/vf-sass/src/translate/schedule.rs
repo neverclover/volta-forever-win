@@ -1358,7 +1358,7 @@ fn all_predicates(d: &Decoded, reads: &[(u8, u32, u8)]) -> Vec<(u8, u32, u8)> {
 /// other for what the translation reads after it: a predicate saved (P2R) one to four cycles
 /// after the program's R2P gave it a value was saved as it was before (cuDNN's kernels had the
 /// case, found by validate.py on the held-out corpus the day R2P was measured).
-fn masked(d: &Decoded, writes: &[(u8, u32)]) -> Vec<(u8, u32)> {
+pub(super) fn masked(d: &Decoded, writes: &[(u8, u32)]) -> Vec<(u8, u32)> {
     if d.mnemonic != "R2P" {
         return Vec::new();
     }

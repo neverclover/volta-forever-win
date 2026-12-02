@@ -99,7 +99,7 @@ use crate::{generated, log};
 /// Magic at the start of every cached file.
 const FILE_MAGIC: [u8; 4] = *b"S70C";
 /// Format version; bump to invalidate all entries when the on-disk layout changes.
-const FORMAT_VERSION: u32 = 9;
+const FORMAT_VERSION: u32 = 10;
 /// File header: magic(4) + format_version(4) + key(16) + content_len(4) + checksum(8) = 36.
 const HEADER_LEN: usize = 36;
 /// Default size limit for the whole cache directory.
@@ -456,8 +456,16 @@ fn checked_read(path: &Path, key: u128, uid: u32) -> Option<Vec<u8>> {
     }
     #[cfg(windows)]
     {
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
-            let _ = f.set_modified(std::time::SystemTime::now());
+        // Throttle NTFS timestamp updates to at most once per hour so warm-start cache hits never
+        // trigger synchronous GENERIC_WRITE opens, USN journal flushes, or Defender real-time scans.
+        let now = std::time::SystemTime::now();
+        let stale_mtime = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age.as_secs() >= 3600);
+        if stale_mtime && let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.set_modified(now);
         }
     }
     Some(data.to_vec())
@@ -968,7 +976,8 @@ fn encode_translation(adapted: &vf_adapt::Adapted) -> Option<Vec<u8>> {
         return None;
     };
     let image = adapted.image.as_ref()?;
-    let mut buf = Vec::with_capacity(image.len() + 256);
+    let compressed = lz4_flex::compress_prepend_size(image);
+    let mut buf = Vec::with_capacity(compressed.len() + 256);
     put_usize(&mut buf, *entries);
     put_usize(&mut buf, *from_sm as usize);
     put_usize(&mut buf, *functions);
@@ -978,7 +987,7 @@ fn encode_translation(adapted: &vf_adapt::Adapted) -> Option<Vec<u8>> {
     for name in paired {
         put_str(&mut buf, name);
     }
-    buf.extend_from_slice(image);
+    buf.extend_from_slice(&compressed);
     Some(buf)
 }
 
@@ -993,6 +1002,18 @@ fn decode_translation(data: &[u8]) -> Option<vf_adapt::Adapted> {
     for _ in 0..take_usize(data, &mut pos)? {
         paired.push(take_str(data, &mut pos)?);
     }
+    let payload = data.get(pos..)?;
+    let raw_len = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?) as usize;
+    if raw_len > MAX_RETARGETED_IMAGE_BYTES {
+        return None;
+    }
+    let mut image = Vec::new();
+    image.try_reserve_exact(raw_len).ok()?;
+    image.resize(raw_len, 0);
+    let written = lz4_flex::block::decompress_into(&payload[4..], &mut image).ok()?;
+    if written != raw_len {
+        return None;
+    }
     Some(vf_adapt::Adapted {
         outcome: vf_adapt::Outcome::Translated {
             entries,
@@ -1004,7 +1025,7 @@ fn decode_translation(data: &[u8]) -> Option<vf_adapt::Adapted> {
             stubs,
             paired,
         },
-        image: Some(data.get(pos..)?.to_vec()),
+        image: Some(image),
     })
 }
 
@@ -1318,10 +1339,16 @@ mod tests {
             }
             _ => panic!("not a translation"),
         }
-        // Cut short anywhere before the image, it is nothing.
-        for cut in 0..data.len() - 7 {
+        // Cut short anywhere (metadata or LZ4 stream), it is nothing.
+        for cut in 0..data.len() {
             assert!(decode_translation(&data[..cut]).is_none(), "{cut}");
         }
+        // Oversized declared uncompressed length (> 1 GiB) must be rejected without allocating.
+        let stream_len = lz4_flex::compress_prepend_size(adapted.image.as_ref().unwrap()).len();
+        let hdr_at = data.len() - stream_len;
+        let mut oversized = data.clone();
+        oversized[hdr_at..hdr_at + 4].copy_from_slice(&((MAX_RETARGETED_IMAGE_BYTES as u32) + 1).to_le_bytes());
+        assert!(decode_translation(&oversized).is_none());
         // Only a translation with an image is kept.
         let native = vf_adapt::Adapted {
             outcome: vf_adapt::Outcome::Native,

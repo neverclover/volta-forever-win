@@ -17,16 +17,115 @@ import sys as _volta_forever_sys
 
 
 def _volta_forever_triton():
-    """Install the hook, once in a process; False when this file runs again (importlib.reload,
+    """Install the hooks, once in a process; False when this file runs again (importlib.reload,
     another copy of it). Nothing is imported here but what Python has imported already."""
     os, sys = _volta_forever_os, _volta_forever_sys
     if getattr(sys, "_volta_forever_site", None) is not None:
         return False
     here = sys._volta_forever_site = os.path.dirname(os.path.abspath(__file__))
-    if os.environ.get("VF_TRITON_TC", "").strip() not in ("", "0") and os.environ.get("VF_SAFE") != "1" \
-            and sys.version_info >= (3, 9) and not any(getattr(f, "volta_forever_triton", False) for f in sys.meta_path):
-        sys.meta_path.insert(0, _volta_forever_Finder(here))
+    is_safe = os.environ.get("VF_SAFE") == "1"
+    if not is_safe and sys.version_info >= (3, 9):
+        if os.environ.get("VF_TRITON_TC", "").strip() not in ("", "0") \
+                and not any(getattr(f, "volta_forever_triton", False) for f in sys.meta_path):
+            sys.meta_path.insert(0, _volta_forever_Finder(here))
+        if os.environ.get("VF_TORCH_SCALED_MM", "1").strip() != "0":
+            existing_torch = sys.modules.get("torch")
+            if existing_torch is not None and getattr(existing_torch, "__spec__", None) is not None:
+                try:
+                    _volta_forever_torch_module(here).install(existing_torch)
+                except Exception as e:  # noqa: BLE001
+                    if not getattr(sys, "_volta_forever_torch_said", False):
+                        sys._volta_forever_torch_said = True
+                        sys.stderr.write("[volta-forever] VF_TORCH_SCALED_MM is not used: %s: %s\n" % (type(e).__name__, e))
+            elif not any(getattr(f, "volta_forever_torch", False) for f in sys.meta_path):
+                sys.meta_path.insert(0, _volta_forever_TorchFinder(here))
     return True
+
+
+class _volta_forever_TorchLoader(object):
+    """Wraps torch's original loader once, restoring __loader__ before exec_module so TorchScript
+    and inspect see the original SourceFileLoader, then installing the V100 _scaled_mm bridge."""
+
+    def __init__(self, orig_loader, spec, here):
+        self._orig = orig_loader
+        self._spec = spec
+        self._here = here
+
+    def create_module(self, spec):
+        create = getattr(self._orig, "create_module", None)
+        return create(spec) if create is not None else None
+
+    def exec_module(self, module):
+        self._spec.loader = self._orig
+        module.__loader__ = self._orig
+        self._orig.exec_module(module)
+        try:
+            _volta_forever_torch_module(self._here).install(module)
+        except Exception as e:  # noqa: BLE001 (PyTorch is left as it is)
+            sys = _volta_forever_sys
+            if not getattr(sys, "_volta_forever_torch_said", False):
+                sys._volta_forever_torch_said = True
+                sys.stderr.write("[volta-forever] VF_TORCH_SCALED_MM is not used: %s: %s\n" % (type(e).__name__, e))
+
+
+class _volta_forever_TorchFinder(object):
+    """On sys.meta_path: intercepts top-level `torch` import to install the V100 _scaled_mm bridge."""
+    volta_forever_torch = True
+
+    def __init__(self, here):
+        self.here = here
+        self._in_find = False
+
+    def find_spec(self, name, path=None, target=None):
+        if name != "torch" or self._in_find:
+            return None
+        sys = _volta_forever_sys
+        self._in_find = True
+        try:
+            seen = False
+            for finder in list(sys.meta_path):
+                if finder is self:
+                    seen = True
+                    continue
+                if not seen:
+                    continue
+                find = getattr(finder, "find_spec", None)
+                if find is None:
+                    continue
+                spec = find(name, path, target)
+                if spec is not None and spec.loader is not None:
+                    spec.loader = _volta_forever_TorchLoader(spec.loader, spec, self.here)
+                    return spec
+            return None
+        except Exception as e:  # noqa: BLE001
+            if not getattr(sys, "_volta_forever_torch_said", False):
+                sys._volta_forever_torch_said = True
+                sys.stderr.write("[volta-forever] VF_TORCH_SCALED_MM is not used: %s: %s\n" % (type(e).__name__, e))
+            return None
+        finally:
+            self._in_find = False
+
+
+def _volta_forever_torch_module(here):
+    """volta_forever_torch of this file's directory, read once, without writing its bytecode."""
+    sys = _volta_forever_sys
+    module = sys.modules.get("volta_forever_torch")
+    path = _volta_forever_os.path.join(here, "volta_forever_torch.py")
+    if module is not None and getattr(module, "__file__", None) == path:
+        return module
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("volta_forever_torch", path)
+    module = importlib.util.module_from_spec(spec)
+    written, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        sys.modules["volta_forever_torch"] = module
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop("volta_forever_torch", None)
+        raise
+    finally:
+        sys.dont_write_bytecode = written
+    return module
 
 
 class _volta_forever_Finder(object):
@@ -92,7 +191,7 @@ def _volta_forever_hidden():
         sys.path[:] = kept
         for finder in list(sys.meta_path):
             find = getattr(finder, "find_spec", None)
-            if find is None or getattr(finder, "volta_forever_triton", False):
+            if find is None or getattr(finder, "volta_forever_triton", False) or getattr(finder, "volta_forever_torch", False):
                 continue
             try:
                 spec = find("sitecustomize", None, None)

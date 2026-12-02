@@ -82,6 +82,8 @@ pub(super) struct CompactOverlay {
     pub(super) regions_by_exit: HashMap<usize, Vec<usize>>,
     /// All SESE region plans.
     pub(super) regions: Vec<RegionPlan>,
+    /// All source instruction indices strictly inside validated SESE regions (`lo..=hi`).
+    pub(super) in_sese_region: HashSet<usize>,
 }
 
 /// Result of `plan_compact`: the overlay plus the reduced resources that still need
@@ -263,14 +265,15 @@ pub(super) fn plan_compact(
     }
     let mut raw_regions: Vec<RawRegion> = Vec::new();
     if let Some(p) = plan
-        && !p.loads.is_empty()
+        && (!p.loads.is_empty() || !p.reg_a_packs.is_empty())
     {
         let mut per_rd_alive: BTreeMap<u32, Vec<bool>> = BTreeMap::new();
         let mut any_row_active = vec![false; n];
         let mut rds_at: Vec<Vec<u32>> = vec![Vec::new(); n];
         for (&rd, &layout) in &p.layouts {
             let mut r_reads = vec![false; n];
-            let mut r_writes = vec![false; n];
+            let mut r_kills = vec![false; n];
+            let mut r_defs = vec![false; n];
             for (&i, s) in &p.sites {
                 for &(srd, q_idx) in &[(s.ra, s.a), (s.rb, s.p)] {
                     if srd == rd {
@@ -285,9 +288,24 @@ pub(super) fn plan_compact(
                     }
                 }
             }
+            for (&m, ce) in &p.copies {
+                if ce.src_rd == rd {
+                    r_reads[m] = true;
+                }
+                if ce.dst_rd == rd {
+                    r_defs[m] = true;
+                }
+            }
             for (&j, le) in &p.loads {
                 if le.rd == rd {
-                    r_writes[j] = true;
+                    r_kills[j] = true;
+                    r_defs[j] = true;
+                }
+            }
+            for (&pk, &ra) in &p.reg_a_packs {
+                if ra == rd {
+                    r_kills[pk] = true;
+                    r_defs[pk] = true;
                 }
             }
             let mut out_l = vec![false; n];
@@ -297,7 +315,7 @@ pub(super) fn plan_compact(
                 for i in (0..n).rev() {
                     let nw = flow.succ[i]
                         .iter()
-                        .any(|&t| r_reads[t] || (out_l[t] && !r_writes[t]));
+                        .any(|&t| r_reads[t] || (out_l[t] && !r_kills[t]));
                     if nw != out_l[i] {
                         out_l[i] = nw;
                         ch = true;
@@ -306,7 +324,7 @@ pub(super) fn plan_compact(
             }
             let mut act = vec![false; n];
             for i in 0..n {
-                if r_reads[i] || r_writes[i] || out_l[i] {
+                if r_reads[i] || r_defs[i] || out_l[i] {
                     act[i] = true;
                     any_row_active[i] = true;
                     rds_at[i].push(rd);
@@ -323,6 +341,14 @@ pub(super) fn plan_compact(
             }
             if p.layouts.contains_key(&s.rb) && !rds_at[i].contains(&s.rb) {
                 rds_at[i].push(s.rb);
+            }
+        }
+        for (&m, ce) in &p.copies {
+            any_row_active[m] = true;
+            for rd in [ce.src_rd, ce.dst_rd] {
+                if p.layouts.contains_key(&rd) && !rds_at[m].contains(&rd) {
+                    rds_at[m].push(rd);
+                }
             }
         }
 
@@ -443,14 +469,16 @@ pub(super) fn plan_compact(
     // 2. Decide which unhomed URs stay above `base` vs go into `borrow.slots` (`R1` frame).
     let target_next_reg = target_regs.saturating_sub(2);
     let base = fd.highest + 1;
-    let pairs_set: HashSet<u32> = fd.pairs.iter().copied().collect();
+    let pairs_set: HashSet<u32> = borrow.unhomed_pairs.clone();
 
     // Check if all paired loads and sites lie inside validated SESE regions so `kept_rows`,
     // `rows_at`, `lane`, and region `scratch` can be handled entirely by the regions + R1 frame.
     let all_loads_in_regions = plan.is_some_and(|p| {
-        !p.loads.is_empty()
+        (!p.loads.is_empty() || !p.reg_a_packs.is_empty())
             && p.loads.keys().all(|&i| in_region_id[i].is_some())
             && p.sites.keys().all(|&i| in_region_id[i].is_some())
+            && p.copies.keys().all(|&i| in_region_id[i].is_some())
+            && p.reg_a_packs.keys().all(|&i| in_region_id[i].is_some())
     });
     let all_matrix_in_regions = all_loads_in_regions
         && !has_product_non_pair
@@ -460,7 +488,7 @@ pub(super) fn plan_compact(
         });
     let frame_back_kept = all_loads_in_regions && !base_row_kept.is_empty();
     let region_scratch = all_matrix_in_regions && effective_scratch_need > 0;
-    // Check if `i == 0` (`kept_for_rows_to_frame`) and every `converted()` site can get scratch
+    // Check if `i == 0` (`kept_for_rows_to_frame`) and every `converted()`/`commutes` site can get scratch
     // without reserving permanent scratch registers above `base`.
     let entry_scratch_r = if region_scratch && frame_back_kept {
         let mut blocked0 = regset_or(&borrow.busy[0], &borrow.taken[0]);
@@ -479,6 +507,7 @@ pub(super) fn plan_compact(
         p.before
             .keys()
             .chain(p.after.keys())
+            .chain(p.commutes.keys())
             .all(|&i| in_region_id[i].is_some())
     });
     let zero_perm_scratch = region_scratch
@@ -538,6 +567,16 @@ pub(super) fn plan_compact(
         outside_touches: u32,
         total_touches: u32,
     }
+    let is_elided_write = |i: usize, d: &crate::decode::Decoded, x: u32| -> bool {
+        let half = if d.name == "uldc_const__RCR"
+            && x == d.op_or(crate::generated::fields::OP_URD, 63) + 1
+        {
+            1u8
+        } else {
+            0u8
+        };
+        borrow.remat_def_halves.get(&i).is_some_and(|&m| (m >> half) & 1 != 0)
+    };
     let mut unhomed_units: Vec<UrUnit> = Vec::new();
     for &u in &fd.uniform {
         let is_homed = |x: u32| borrow.fully_homed.contains(&x) || borrow.homes.contains_key(&x);
@@ -555,13 +594,19 @@ pub(super) fn plan_compact(
         let mut outside_touches = 0u32;
         let mut total_touches = 0u32;
         for (i, d) in fd.src.iter().enumerate() {
-            let touched = d
-                .reads
-                .iter()
-                .any(|&(l, x, _)| l == LETTER_U && x >= u && x < u + width)
-                || d.writes
-                    .iter()
-                    .any(|&(l, x)| l == LETTER_U && x >= u && x < u + width);
+            let touched = d.reads.iter().any(|&(l, x, _)| {
+                l == LETTER_U
+                    && x >= u
+                    && x < u + width
+                    && borrow.home_at(i, x).is_none()
+                    && !borrow.remat_uses.contains_key(&(i, x))
+            }) || d.writes.iter().any(|&(l, x)| {
+                l == LETTER_U
+                    && x >= u
+                    && x < u + width
+                    && borrow.home_at(i, x).is_none()
+                    && !is_elided_write(i, d, x)
+            });
             if touched {
                 total_touches += 1;
                 if in_region_id[i].is_none() {
@@ -630,14 +675,31 @@ pub(super) fn plan_compact(
     kept_uniform.sort_unstable();
     kept_pairs.sort_unstable();
 
-    // 3. Put held uniform predicates in the R1 frame (0 regs above `base`).
+    // 3. Put held uniform predicates in the R1 frame unless touched inside a SESE region.
+    let mut remaining_held: Vec<u32> = Vec::new();
     for &q in &predicates.held_predicates {
-        borrow.predicate_slots.insert(q, next_slot);
-        next_slot += 1;
+        let in_sese = (0..n).any(|i| {
+            in_region_id[i].is_some()
+                && predicates
+                    .held
+                    .get(&i)
+                    .is_some_and(|hs| hs.iter().any(|&(hq, _, _, _)| hq == q))
+        });
+        if in_sese {
+            remaining_held.push(q);
+        } else {
+            borrow.predicate_slots.insert(q, next_slot);
+            next_slot += 1;
+        }
     }
 
     // 4. Put `kept_rows` (and `"lane"` if needed by `load.also`) in the R1 frame when all paired loads are covered.
     let mut overlay = CompactOverlay::default();
+    for r in &raw_regions {
+        for i in r.lo..=r.hi {
+            overlay.in_sese_region.insert(i);
+        }
+    }
     if zero_perm_scratch
         && let Some(r0) = entry_scratch_r
     {
@@ -675,12 +737,26 @@ pub(super) fn plan_compact(
         let (lo, hi, exit) = (reg.lo, reg.hi, reg.exit);
         let p = plan.unwrap();
 
-        // Registers touched by `converted()` inside `lo..=hi` must never be treated as dead/untouched.
+        // Registers touched by `converted()` / `commutes` inside `lo..=hi` must never be treated as dead/untouched.
         let mut conv_regs = regset_empty();
         for i in lo..=hi {
             for &(r, _) in p.before.get(&i).into_iter().flatten().chain(p.after.get(&i).into_iter().flatten()) {
                 if r < 255 {
                     regset_set(&mut conv_regs, r);
+                }
+            }
+            if let Some(cm) = p.commutes.get(&i) {
+                for &(_, sr) in &cm.scales {
+                    if sr < 255 {
+                        regset_set(&mut conv_regs, sr);
+                    }
+                }
+            }
+            if let Some(&ra) = p.reg_a_packs.get(&i) {
+                for r in [ra, ra + 1] {
+                    if r < 255 {
+                        regset_set(&mut conv_regs, r);
+                    }
                 }
             }
         }
@@ -749,6 +825,16 @@ pub(super) fn plan_compact(
                 writes_in.get_mut(&le.rd).unwrap().push(j);
             }
         }
+        for (&pk, &ra) in &p.reg_a_packs {
+            if pk >= lo && pk <= hi && reg.rds.contains(&ra) {
+                writes_in.get_mut(&ra).unwrap().push(pk);
+            }
+        }
+        for (&m, ce) in &p.copies {
+            if m >= lo && m <= hi && reg.rds.contains(&ce.dst_rd) {
+                writes_in.get_mut(&ce.dst_rd).unwrap().push(m);
+            }
+        }
         for &a in &reg.rds {
             for &b in &reg.rds {
                 if a != b && writes_in[&a].iter().any(|&j| reg.row_alive[&b][j]) {
@@ -789,6 +875,8 @@ pub(super) fn plan_compact(
                 for i in lo..=hi {
                     if p.loads.get(&i).is_some_and(|le| le.rd == rd)
                         || p.sites.get(&i).is_some_and(|s| s.ra == rd || s.rb == rd)
+                        || p.copies.get(&i).is_some_and(|ce| ce.src_rd == rd || ce.dst_rd == rd)
+                        || p.reg_a_packs.get(&i) == Some(&rd)
                     {
                         overlay.region_rows_at.insert((i, rd), base_r);
                     }
@@ -799,18 +887,26 @@ pub(super) fn plan_compact(
             break;
         }
 
-        // 5b0. Region scratch block (for `whole_rows`, `load.also`, and in-region `converted()`).
+        // 5b0. Region scratch block (for `whole_rows`, `load.also`, `reg_a_packs`, `commutes`, and `converted()`).
         if region_scratch {
             let mut reg_need = 2u32;
             for i in lo..=hi {
+                if p.commutes.contains_key(&i) {
+                    reg_need = reg_need.max(4);
+                }
                 if let Some(le) = p.loads.get(&i) {
                     let d = &fd.src[i];
                     let wr = match le.role {
-                        LoadRole::A | LoadRole::B => 2,
-                        LoadRole::BT => {
+                        LoadRole::A | LoadRole::B | LoadRole::B2 => 2,
+                        LoadRole::BT | LoadRole::BT2 => {
                             let has_u = d.name == "ldsm__URsIR"
                                 && d.op_or(crate::generated::fields::OP_RA_URB, 63) != 63;
-                            if le.count == 2 {
+                            let q_cnt = if matches!(le.role, LoadRole::BT2) {
+                                2
+                            } else {
+                                le.count / 2
+                            };
+                            if q_cnt <= 1 {
                                 if has_u { 4 } else { 2 }
                             } else if has_u {
                                 6
@@ -835,16 +931,35 @@ pub(super) fn plan_compact(
         }
 
         // 5b. Promote all `borrow.slots` URs touched inside `lo..=hi` into region dead/parked regs!
+        let is_elided_reg_write = |i: usize, x: u32| -> bool {
+            let d = &fd.src[i];
+            let half = if d.name == "uldc_const__RCR"
+                && x == d.op_or(crate::generated::fields::OP_URD, 63) + 1
+            {
+                1u8
+            } else {
+                0u8
+            };
+            borrow.remat_def_halves.get(&i).is_some_and(|&m| (m >> half) & 1 != 0)
+        };
         let mut touched_slots: BTreeSet<u32> = BTreeSet::new();
         let mut written_slots: HashSet<u32> = HashSet::new();
         for i in lo..=hi {
             for &(l, u, _) in &fd.src[i].reads {
-                if l == LETTER_U && borrow.slots.contains_key(&u) {
+                if l == LETTER_U
+                    && borrow.slots.contains_key(&u)
+                    && borrow.home_at(i, u).is_none()
+                    && !borrow.remat_uses.contains_key(&(i, u))
+                {
                     touched_slots.insert(u);
                 }
             }
             for &(l, u) in &fd.src[i].writes {
-                if l == LETTER_U && borrow.slots.contains_key(&u) {
+                if l == LETTER_U
+                    && borrow.slots.contains_key(&u)
+                    && borrow.home_at(i, u).is_none()
+                    && !is_elided_reg_write(i, u)
+                {
                     touched_slots.insert(u);
                     written_slots.insert(u);
                 }
@@ -880,12 +995,20 @@ pub(super) fn plan_compact(
                     continue;
                 };
                 for i in lo..=hi {
-                    overlay.region_ur_map.insert((i, uk), rk);
+                    if borrow.home_at(i, uk).is_none()
+                        && !borrow.remat_uses.contains_key(&(i, uk))
+                        && !is_elided_reg_write(i, uk)
+                    {
+                        overlay.region_ur_map.insert((i, uk), rk);
+                    }
                 }
-                if (borrow.live_in_u[lo] >> uk) & 1 != 0 {
+                if (borrow.live_in_u[lo] >> uk) & 1 != 0 && borrow.home_at(lo, uk).is_none() {
                     ur_loads.push((slot_w, rk, uk));
                 }
-                if written_slots.contains(&uk) && (borrow.live_in_u[exit] >> uk) & 1 != 0 {
+                if written_slots.contains(&uk)
+                    && (borrow.live_in_u[exit] >> uk) & 1 != 0
+                    && borrow.home_at(exit, uk).is_none()
+                {
                     ur_stores.push((slot_w, rk, uk));
                 }
             }
@@ -894,7 +1017,7 @@ pub(super) fn plan_compact(
             break;
         }
 
-        // 5c. Region-cached `kept_rows` (`kA, kA2, kB, kB2, kBT, cB`, and `"lane"` if `load.also`) inside `lo..=hi`.
+        // 5c. Region-cached `kept_rows` (including `"pi"`/`"inv"`/`"kRA"`/`"kB_s2"`/...) inside `lo..=hi`.
         let mut kept_loads: Vec<(u32, u32, &'static str)> = Vec::new();
         if frame_back_kept {
             let mut needed_kept: BTreeSet<&'static str> = BTreeSet::new();
@@ -921,7 +1044,24 @@ pub(super) fn plan_compact(
                             needed_kept.insert("kBT");
                             needed_kept.insert("cB");
                         }
+                        LoadRole::B2 => {
+                            needed_kept.insert("kB_s2");
+                            needed_kept.insert("kB2_s2");
+                        }
+                        LoadRole::BT2 => {
+                            needed_kept.insert("kBT_s2");
+                            needed_kept.insert("cB");
+                        }
                     }
+                }
+                if p.reg_a_packs.contains_key(&i) {
+                    needed_kept.insert("kRA");
+                }
+                if p.commutes.get(&i).is_some_and(|cm| !cm.scales.is_empty()) {
+                    needed_kept.insert("pi");
+                }
+                for &(_, to) in p.before.get(&i).into_iter().flatten().chain(p.after.get(&i).into_iter().flatten()) {
+                    needed_kept.insert(if to == crate::pairing::State::Q { "pi" } else { "inv" });
                 }
             }
             if needs_lane_here
@@ -949,9 +1089,7 @@ pub(super) fn plan_compact(
                 };
                 kept_loads.push((slot_w, r, name));
                 for i in lo..=hi {
-                    if p.loads.contains_key(&i) {
-                        overlay.region_kept_rows.insert((i, name), r);
-                    }
+                    overlay.region_kept_rows.insert((i, name), r);
                 }
             }
             if !all_regions_ok {
@@ -1072,7 +1210,7 @@ pub(super) fn plan_compact(
         remaining_rows,
         remaining_row_kept,
         remaining_saves,
-        remaining_held: Vec::new(),
+        remaining_held,
         remaining_scratch,
         omit_lane,
     })

@@ -73,6 +73,9 @@ pub(super) struct FuncData {
     pub(super) entered_inside: bool,
     pub(super) ampere: bool,
     pub(super) ampere_ops: HashMap<usize, super::ampere::Operation>,
+    /// Mapping from normalized `src` instruction index back to original cubin instruction index
+    /// when `ampere` expands `HMMA.16816` pairs into `HMMA.1688` instructions.
+    pub(super) norm_to_orig: Option<Vec<usize>>,
 }
 
 /// Exact scratch registers (even: 2, 4, 6, or 8) required by `translate_matrix_load` for `d`.
@@ -255,6 +258,7 @@ pub(super) fn parse_function(
         entered_inside: false,
         ampere: false,
         ampere_ops: HashMap::new(),
+        norm_to_orig: None,
     })
 }
 

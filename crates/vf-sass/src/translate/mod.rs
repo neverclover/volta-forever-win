@@ -55,6 +55,9 @@ struct Item {
     d: Option<Decoded>,
     /// It reads, some time after it is issued, registers the translation gave it (`late`).
     late: bool,
+    /// Lazy `READ_BARRIER` register (`shadow` / `pool`): its `READ_BARRIER` scoreboard is waited
+    /// on only when `lazy_rd_reg` is next overwritten or at a barrier / basic-block exit.
+    lazy_rd_reg: Option<u32>,
     /// A scoreboard that the instruction after it waits for.
     then: Option<u32>,
     /// Other scoreboards the next instruction waits for (borrowed registers: a late result of
@@ -90,6 +93,7 @@ impl Item {
             fix: None,
             d: None,
             late: false,
+            lazy_rd_reg: None,
             then: None,
             also: Vec::new(),
             says: false,
@@ -171,6 +175,7 @@ const AROUND: &[&str] = &[
     "settled",
     "to pairs",
     "from pairs",
+    "commute: scale",
 ];
 /// The relocations that write the lower and the upper half of an address into the 32 bits of an
 /// immediate (R_CUDA_ABS32_LO_32, R_CUDA_ABS32_HI_32).
@@ -350,6 +355,20 @@ pub struct Options {
     /// SHFL/IADD3 instructions into `HMMA.884` and `LDS`/`SHFL` latency slots (`VF_LIST_SCHEDULE=0`
     /// or `VF_SAFE=1` disables it).
     pub list_schedule: bool,
+    /// Whether `compact` cold-register frame parking (`STL.128`/`LDL.128` outside SESE matrix
+    /// loops) is enabled automatically when a `<= 128`-thread CTA kernel falls to `<= 2` CTAs/SM
+    /// and `tier_ceiling` recovers strictly more CTAs/SM with zero inner-loop spills.
+    pub compact_occupancy: bool,
+    /// Whether non-saturating `IMMA.8816`, `IMMA.16816`, and `IMMA.16832` (`S8`/`U8`) are lowered
+    /// via bit-exact split-octet `HMMA.884.F32.F16` tensor-core instructions instead of `IDP.4A`.
+    pub int8_sass_tc: bool,
+    /// Number of worker threads for intra-cubin parallel connected-component translation (`1` =
+    /// single-threaded). Output bytes are 100% deterministic and identical across thread counts.
+    pub threads: usize,
+    /// Optional single entry-point kernel name to translate (`VF_ONLY_KERNEL`): only functions in
+    /// the call-graph connected component of `.text.<only_kernel>` are parsed and translated, while
+    /// unrequested functions are emitted directly as valid `sm_70` trap stubs.
+    pub only_kernel: Option<String>,
 }
 
 /// The value of `Options::borrow` when nothing says otherwise (`VF_BORROW` unset or empty).
@@ -369,13 +388,18 @@ impl Default for Options {
             ampere_extended: false,
             pair_trans_b: true,
             list_schedule: false,
+            compact_occupancy: false,
+            int8_sass_tc: false,
+            threads: 1,
+            only_kernel: None,
         }
     }
 }
 
 impl Options {
     /// Read `VF_PAIRS`, `VF_ALIGNED_ROWS`, `VF_BORROW`, `VF_AMPERE_EXTENDED`,
-    /// `VF_PAIR_TRANS_B`, and `VF_LIST_SCHEDULE` from the environment.
+    /// `VF_PAIR_TRANS_B`, `VF_LIST_SCHEDULE`, `VF_COMPACT_OCCUPANCY`, `VF_SASS_INT8_TC`,
+    /// and `VF_THREADS` from the environment.
     pub fn from_environment() -> Self {
         let mut opts = Self::default();
         if let Ok(v) = std::env::var("VF_PAIRS") {
@@ -398,6 +422,26 @@ impl Options {
             Ok(v) => v != "0",
             Err(_) => !safe,
         };
+        opts.compact_occupancy = match std::env::var("VF_COMPACT_OCCUPANCY") {
+            Ok(v) => v == "1" && !safe,
+            Err(_) => false,
+        };
+        opts.int8_sass_tc = match std::env::var("VF_SASS_INT8_TC") {
+            Ok(v) => v != "0" && !safe,
+            Err(_) => !safe,
+        };
+        if let Ok(v) = std::env::var("VF_THREADS")
+            && let Ok(n) = v.trim().parse::<usize>()
+            && n >= 1
+        {
+            opts.threads = n;
+        }
+        if let Ok(v) = std::env::var("VF_ONLY_KERNEL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                opts.only_kernel = Some(trimmed.to_string());
+            }
+        }
         opts
     }
 }
@@ -417,13 +461,18 @@ struct TransResult {
     lives: Vec<(i64, i64, &'static str, Vec<u64>)>,
     /// Products made two at a time on whole rows (a plan with sites).
     paired: bool,
+    /// Whether `compact` mode validated at least one SESE matrix region and emitted zero
+    /// inner-loop frame load/store operations inside every SESE region.
+    sese_zero_inner_spills: bool,
 }
 
 /// A relocation on a section of code: the section of relocations it is in and where in it, the
-/// offset in the code it applies at, its kind.
+/// offset in the code it applies at, its kind, and (for self-targeting `SHT_RELA` return-PC
+/// relocations `R_CUDA_ABS32_LO_32` / `HI_32`) the original byte offset in this function to remap.
 struct Relocation {
     section: usize,
     at: usize,
     offset: u64,
     kind: u32,
+    self_addend: Option<u64>,
 }

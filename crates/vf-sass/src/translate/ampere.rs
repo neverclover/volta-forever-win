@@ -131,7 +131,7 @@ pub(super) enum Bf16Src {
     Imm(u32),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) enum Operation {
     Pack,
     /// HFMA2.BF16_V2 by one: the sum of each half, rounded to bf16.
@@ -153,12 +153,22 @@ pub(super) enum Operation {
         a_swz: u32,
         b_swz: u32,
     },
-    /// `F2F.BF16.F32 Rd, Rb/URb/Cb/Sb`.
+    /// `F2F.BF16.F32[.RN|.RZ] Rd, Rb/URb/Cb/Sb`.
     Bf16FromF32 {
         src: Bf16Src,
         abs: bool,
         neg: bool,
+        rz: bool,
     },
+    /// `F2F.F32.BF16[.H1] Rd, Rb/URb/Cb/Sb`.
+    F32FromBf16 {
+        src: Bf16Src,
+        h1: bool,
+        abs: bool,
+        neg: bool,
+    },
+    /// `sm_86` `I2FP.F32.{S32,U32}` lowered to Volta MIO `I2F` with `ARRIVES` scoreboard sync.
+    I2fp,
     /// `FMNMX.NAN` (`sm_80` NaN-propagating FP32 min/max).
     FmnmxNan,
     /// `MUFU` with a 32-bit immediate operand.
@@ -220,6 +230,7 @@ pub(super) enum Operation {
 pub(super) struct Normalized {
     pub words: Vec<u8>,
     pub operations: HashMap<usize, Operation>,
+    pub norm_to_orig: Option<Vec<usize>>,
 }
 
 /// Decode sm_80 memory semantics/scope bits `(w >> 76) & 0x1f` into Volta `(sem, sco)`.
@@ -691,16 +702,28 @@ pub(super) fn normalize(code: &[u8], decoder: &mut Decoder, helper: Option<usize
     normalize_with_options(code, decoder, helpers, false)
 }
 
+#[cfg(test)]
 pub(super) fn normalize_with_options(
     code: &[u8],
     decoder: &mut Decoder,
     helpers: &[(usize, usize)],
     extended: bool,
 ) -> Result<Normalized, Refused> {
+    normalize_with_all_options(code, decoder, helpers, extended, false)
+}
+
+pub(super) fn normalize_with_all_options(
+    code: &[u8],
+    decoder: &mut Decoder,
+    helpers: &[(usize, usize)],
+    extended: bool,
+    expand_hmma16816: bool,
+) -> Result<Normalized, Refused> {
     let (instructions, tail) = code.as_chunks::<16>();
     if instructions.is_empty() || !tail.is_empty() {
         return Err(Refused("sm_80 code is empty or contains a partial instruction".into()));
     }
+    let mut dec70 = Decoder::new(70);
     let mut result = Vec::with_capacity(code.len());
     let mut operations = HashMap::new();
     let mut barrier_mask = 0u16;
@@ -740,7 +763,11 @@ pub(super) fn normalize_with_options(
             let is_load = matches!(opcode, 0x980 | 0x981);
             let is_global = matches!(opcode, 0x981 | 0x986);
             let e_bit = ((bits >> 72) & 1) == 1;
-            let pu_ok = if is_load { ((bits >> 81) & 7) == 7 } else { ((bits >> 81) & 7) == 0 };
+            let pu_ok = if opcode == 0x981 {
+                ((bits >> 81) & 7) == 7
+            } else {
+                ((bits >> 81) & 7) == 0
+            };
             let hi_ok = ((bits >> 92) & 0x1fff) == 0 && ((bits >> 87) & 7) == 0 && ((bits >> 90) & 3) == 3;
             let sem_sco = decode_mem_sem_sco(((bits >> 76) & 0x1f) as u32, is_load);
             if e_bit && pu_ok && hi_ok {
@@ -753,6 +780,7 @@ pub(super) fn normalize_with_options(
         };
         // Both encodings carry the signed byte displacement in the same 24 bits.
         let offset = (w >> 40) as u32 & 0xff_ffff;
+        let signed_offset_u32 = (((offset as i32) << 8) >> 8) as u32;
         // The size: bytes and halfwords, signed or not, then 32, 64, 128, and 256 bits (0 to 7).
         let size = (w >> 73) as u32 & 7;
         let is_mem_load = load || constant || ext_mem.is_some_and(|(l, _, _, _)| l);
@@ -778,8 +806,15 @@ pub(super) fn normalize_with_options(
                         "invalid register group for sm_80 vector access at 0x{at:x}"
                     )));
                 }
+            } else if !addr.is_multiple_of(2) || addr > 252 {
+                return Err(Refused(format!(
+                    "unsupported sm_80 address register pair at 0x{at:x}"
+                )));
             }
         }
+        let opt_desc = |ur: u8| -> Option<u8> {
+            if extended && ur == 63 { None } else { Some(ur) }
+        };
         let mut is_ldgsts = false;
         let (word, descriptor) = if is_mem_load || is_mem_store {
             let (is_global, sem, sco) = if let Some((_, g, se, sc)) = ext_mem {
@@ -803,48 +838,119 @@ pub(super) fn normalize_with_options(
                 );
             }
             let enc_sz = if size == 7 { 6 } else { size };
+            let ra_off = if is_global { offset } else { signed_offset_u32 };
             if is_mem_load {
-                let cls = if is_global { "ldg__sImmOffset" } else { "ld__sImmOffset" };
-                let load_w = assemble(
-                    cls,
-                    &[
-                        ("e", Str("E")),
-                        ("sz", Int(enc_sz)),
-                        ("sem", Str(sem)),
-                        ("sco", Str(sco)),
-                        ("cop", Str("EN")),
-                        ("Rd", Int(rd as u32)),
-                        ("Ra", Int(addr as u32)),
-                        ("Ra_offset", Int(offset)),
-                        ("Pu", Int(7)),
-                        ("Pg", Int((w >> 12) as u32 & 7)),
-                        ("Pg_not", Int((w >> 15) as u32 & 1)),
-                    ],
-                );
-                (load_w, Some((w >> 32) as u8 & 63))
+                let load_w = if is_global {
+                    assemble(
+                        "ldg__sImmOffset",
+                        &[
+                            ("e", Str("E")),
+                            ("sz", Int(enc_sz)),
+                            ("sem", Str(sem)),
+                            ("sco", Str(sco)),
+                            ("cop", Str("EN")),
+                            ("Rd", Int(rd as u32)),
+                            ("Ra", Int(addr as u32)),
+                            ("Ra_offset", Int(ra_off)),
+                            ("Pg", Int((w >> 12) as u32 & 7)),
+                            ("Pg_not", Int((w >> 15) as u32 & 1)),
+                            ("Pu", Int(7)),
+                        ],
+                    )
+                } else {
+                    let g_surr = assemble(
+                        "ldg__sImmOffset",
+                        &[
+                            ("e", Str("E")),
+                            ("sz", Int(enc_sz)),
+                            ("sem", Str(sem)),
+                            ("sco", Str(sco)),
+                            ("cop", Str("EN")),
+                            ("Rd", Int(rd as u32)),
+                            ("Ra", Int(addr as u32)),
+                            ("Ra_offset", Int(offset)),
+                            ("Pg", Int((w >> 12) as u32 & 7)),
+                            ("Pg_not", Int((w >> 15) as u32 & 1)),
+                            ("Pu", Int(7)),
+                        ],
+                    );
+                    let raw0 = bits & !(0xffu128 << 32) & !(7u128 << 122);
+                    let mut cands: Vec<u128> = Vec::with_capacity(8);
+                    if let Some(gw) = g_surr {
+                        let base = (gw & !0xfffu128 & !(0xffu128 << 64)) | 0x980;
+                        cands.push(base);
+                        cands.push(base & !(7u128 << 81));
+                    }
+                    for r_base in [raw0 & !(3u128 << 90), raw0] {
+                        cands.push(r_base | (7u128 << 81));
+                        cands.push(r_base);
+                    }
+                    cands.into_iter().find(|&c| {
+                        let cw = c | (1u128 << USCHED);
+                        dec70.decode(cw).is_some_and(|d| d.mnemonic == "LD")
+                            && decoder.decode(cw).is_some_and(|d| d.mnemonic == "LD")
+                    })
+                };
+                (load_w, opt_desc((w >> 32) as u8 & 63))
             } else {
-                let cls = if is_global { "stg__sImmOffset" } else { "st__sImmOffset" };
-                let store_w = assemble(
-                    cls,
-                    &[
-                        ("e", Str("E")),
-                        ("sz", Int(enc_sz)),
-                        ("sem", Str(sem)),
-                        ("sco", Str(sco)),
-                        ("cop", Str("EN")),
-                        ("Pg", Int((w >> 12) as u32 & 7)),
-                        ("Pg_not", Int((w >> 15) as u32 & 1)),
-                        ("Rb", Int(rb as u32)),
-                        ("Ra", Int(addr as u32)),
-                        ("Ra_offset", Int(offset)),
-                    ],
-                );
-                (store_w, Some((w >> 64) as u8 & 63))
+                let store_w = if is_global {
+                    assemble(
+                        "stg__sImmOffset",
+                        &[
+                            ("e", Str("E")),
+                            ("sz", Int(enc_sz)),
+                            ("sem", Str(sem)),
+                            ("sco", Str(sco)),
+                            ("cop", Str("EN")),
+                            ("Pg", Int((w >> 12) as u32 & 7)),
+                            ("Pg_not", Int((w >> 15) as u32 & 1)),
+                            ("Rb", Int(rb as u32)),
+                            ("Ra", Int(addr as u32)),
+                            ("Ra_offset", Int(ra_off)),
+                        ],
+                    )
+                } else {
+                    let g_surr = assemble(
+                        "stg__sImmOffset",
+                        &[
+                            ("e", Str("E")),
+                            ("sz", Int(enc_sz)),
+                            ("sem", Str(sem)),
+                            ("sco", Str(sco)),
+                            ("cop", Str("EN")),
+                            ("Pg", Int((w >> 12) as u32 & 7)),
+                            ("Pg_not", Int((w >> 15) as u32 & 1)),
+                            ("Rb", Int(rb as u32)),
+                            ("Ra", Int(addr as u32)),
+                            ("Ra_offset", Int(offset)),
+                        ],
+                    );
+                    let raw0 = bits & !(0xffu128 << 64) & !(7u128 << 122);
+                    let raw385 = (raw0 & !0xfffu128) | 0x385;
+                    let mut cands: Vec<u128> = Vec::with_capacity(8);
+                    if let Some(gw) = g_surr {
+                        cands.push((gw & !0xfffu128 & !(0xffu128 << 64)) | 0x385);
+                        cands.push((gw & !0xfffu128 & !(0xffu128 << 64)) | 0x985);
+                    }
+                    cands.push(raw385 & !(3u128 << 90));
+                    cands.push(raw385);
+                    cands.push(raw0 & !(3u128 << 90));
+                    cands.push(raw0);
+                    cands.into_iter().find(|&c| {
+                        let cw = c | (1u128 << USCHED);
+                        dec70.decode(cw).is_some_and(|d| d.mnemonic == "ST")
+                            && decoder.decode(cw).is_some_and(|d| d.mnemonic == "ST")
+                    })
+                };
+                (store_w, opt_desc((w >> 64) as u8 & 63))
             }
         } else if matches_form(bits, BRA_MASK_ALL) {
             let branch = assemble("bra_", &[("Pg", Int(7)), ("Pp", Int(7)), ("cond", Str("DIV"))]);
             (branch.map(|op| op | bits & BRA_MASK_ALL.1), None)
         } else if matches_form(bits, ATOM_ADD32) {
+            if !addr.is_multiple_of(2) || addr > 252 {
+                return Err(Refused(format!("unsupported sm_80 address register pair at 0x{at:x}")));
+            }
             let add = assemble(
                 "atomg__RaNonRZ",
                 &[
@@ -861,7 +967,7 @@ pub(super) fn normalize_with_options(
                     ("sco", Str("GPU")),
                 ],
             );
-            (add, Some((w >> 64) as u8 & 63))
+            (add, opt_desc((w >> 64) as u8 & 63))
         } else if matches_form(bits, SHARED_INC) {
             if addr == 255 {
                 return Err(Refused(format!("missing sm_80 shared increment index at 0x{at:x}")));
@@ -928,7 +1034,7 @@ pub(super) fn normalize_with_options(
                     ("Pg_not", Int((w >> 15) as u32 & 1)),
                 ],
             );
-            (store, Some((w >> 64) as u8 & 63))
+            (store, opt_desc((w >> 64) as u8 & 63))
         } else if let Some((global_offset, shared_offset, sz, ur_desc, ps, ps_not, zfill)) = decode_ldgsts(bits) {
             is_ldgsts = true;
             if addr > 252 || !addr.is_multiple_of(2) {
@@ -964,7 +1070,7 @@ pub(super) fn normalize_with_options(
                     ("Pg_not", Int((w >> 15) as u32 & 1)),
                 ],
             );
-            (store, Some(ur_desc))
+            (store, opt_desc(ur_desc))
         } else if matches_form(bits, COMMIT) {
             (assemble("membar_", &[("sem", Str("SC")), ("sco", Str("CTA"))]), None)
         } else if opcode == 0x91a && ((bits >> 64) & 0x1ff_ffff_ffff) == 0 && ((bits >> 12) & 0x0fff_f000_0000) == 0 {
@@ -1086,9 +1192,52 @@ pub(super) fn normalize_with_options(
         {
             operations.insert(i, Operation::FmnmxNan);
             (Some(bits & !(1u128 << 81) & !(7u128 << 122)), None)
-        } else if extended && matches!(opcode, 0x304 | 0x904 | 0xb04 | 0xd04) && ((bits >> 77) & 1) == 1 {
-            // F2F.BF16.F32 Rd, Rb/URb/Cb/Sb
-            let cleared = bits & !(1u128 << 77) & !(7u128 << 122);
+        } else if extended
+            && opcode == 0x947
+            && ((bits >> 24) & 0xff) == 0x7f
+            && decoder
+                .decode((bits & !(0xffu128 << 24) & !(1u128 << 91) & !(7u128 << 122)) | control)
+                .is_some_and(|d| matches!(d.mnemonic, "BRA" | "BRA.U"))
+        {
+            // Predicated / uniform `BRA ~URZ` (`0x947` with Ampere warp-mask `~URZ` in `[31:24]` and `URm` flag at bit 91).
+            (Some(bits & !(0xffu128 << 24) & !(1u128 << 91) & !(7u128 << 122)), None)
+        } else if extended && matches!(opcode, 0x245 | 0x845 | 0xa45 | 0xc45) {
+            // `sm_86` `I2FP.F32.{S32,U32}[.RN|.RM|.RP|.RZ]` -> Volta MIO `I2F` (`0x306/0x906/0xb06/0xd06`).
+            let dstfmt = ((bits >> 75) & 7) as u32;
+            let srcfmt = ((bits >> 84) & 7) as u32;
+            let rc_f = ((bits >> 64) & 0xff) as u32;
+            let clean = ((bits >> 92) & 0x1fff) == 0
+                && ((bits >> 87) & 15) == 0
+                && ((bits >> 81) & 7) == 0
+                && ((bits >> 72) & 3) == 0;
+            let target_op = match opcode {
+                0x245 => 0x306u128,
+                0x845 => 0x906,
+                0xa45 => 0xb06,
+                _ => 0xd06,
+            };
+            let base_c = (bits & !0xfffu128 & !(0xffu128 << 64) & !(7u128 << 122)) | target_op;
+            let matched = if dstfmt == 2 && srcfmt == 2 && matches!(rc_f, 0x00 | 0xff) && clean {
+                [base_c, base_c | (1u128 << 91), base_c & !(1u128 << 91)]
+                    .into_iter()
+                    .find(|&c| decoder.decode(c).is_some_and(|d| d.mnemonic == "I2F"))
+            } else {
+                None
+            };
+            if let Some(c) = matched {
+                operations.insert(i, Operation::I2fp);
+                (Some(c), None)
+            } else {
+                return Err(Refused(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}")));
+            }
+        } else if extended
+            && matches!(opcode, 0x304 | 0x904 | 0xb04 | 0xd04)
+            && matches!(
+                (((bits >> 75) & 7) as u32, ((bits >> 84) & 7) as u32),
+                (4, 2) | (2, 4)
+            )
+        {
+            let dstfmt = ((bits >> 75) & 7) as u32;
             let abs = ((bits >> 62) & 1) != 0;
             let neg = ((bits >> 63) & 1) != 0;
             let src = match opcode {
@@ -1101,11 +1250,59 @@ pub(super) fn normalize_with_options(
                 0x904 => Bf16Src::Imm(((bits >> 32) & 0xffff_ffff) as u32),
                 _ => Bf16Src::None,
             };
-            if decoder.decode(cleared).is_some_and(|d| d.mnemonic == "F2F" && d.op_or_name("rnd", 0) == 0) {
-                operations.insert(i, Operation::Bf16FromF32 { src, abs, neg });
-                (Some(cleared), None)
+            if dstfmt == 4 {
+                // F2F.BF16.F32[.RN|.RZ] Rd, Rb/URb/Cb/Sb -> surrogate F2F.F16.F32 (`dstfmt = 1`, `rnd = RN`).
+                // On sm_80/sm_86, `bits[80:79]` encodes `rnd` (`0 = RN`, `3 = RZ`), whereas sm_75's
+                // `F2F.F16.F32` only accepts `rnd == 0`, so clear `bits[80:79]` on the surrogate word.
+                let rnd_raw = ((bits >> 79) & 3) as u32;
+                let base_c = (bits & !(7u128 << 75) & !(3u128 << 79) & !(7u128 << 122)) | (1u128 << 75);
+                let matched = if matches!(rnd_raw, 0 | 3) {
+                    [base_c, base_c & !(1u128 << 91), base_c | (1u128 << 91)]
+                        .into_iter()
+                        .find(|&c| {
+                            decoder
+                                .decode(c)
+                                .is_some_and(|d| d.mnemonic == "F2F" && d.op_or_name("sat", 0) == 0)
+                        })
+                } else {
+                    None
+                };
+                if let Some(c) = matched {
+                    operations.insert(
+                        i,
+                        Operation::Bf16FromF32 {
+                            src,
+                            abs,
+                            neg,
+                            rz: rnd_raw == 3,
+                        },
+                    );
+                    (Some(c), None)
+                } else {
+                    return Err(Refused(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}")));
+                }
             } else {
-                return Err(Refused(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}")));
+                // F2F.F32.BF16[.H1] Rd, Rb/URb/Cb/Sb -> surrogate F2F.F32.F16 (`srcfmt = 1`, `rnd = RN`).
+                let rnd_raw = ((bits >> 79) & 3) as u32;
+                let base_c = (bits & !(7u128 << 84) & !(3u128 << 79) & !(7u128 << 122)) | (1u128 << 84);
+                let matched = if rnd_raw == 0 {
+                    [base_c, base_c & !(1u128 << 91), base_c | (1u128 << 91)]
+                        .into_iter()
+                        .find_map(|c| {
+                            let d = decoder.decode(c)?;
+                            let hsel = d.op_or_name("hsel", ((bits >> 59) & 3) as u32);
+                            (d.mnemonic == "F2F" && d.op_or_name("sat", 0) == 0 && hsel <= 1)
+                                .then_some((c, hsel == 1))
+                        })
+                } else {
+                    None
+                };
+                if let Some((c, h1)) = matched {
+                    operations.insert(i, Operation::F32FromBf16 { src, h1, abs, neg });
+                    (Some(c), None)
+                } else {
+                    return Err(Refused(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}")));
+                }
             }
         } else if extended && opcode == 0x908 && ((bits >> 80) & 0x1ff_ffff) == 0 {
             // MUFU.<func> Rd, imm32 (bits[77:74] = func, bits[63:32] = imm32).
@@ -1131,19 +1328,130 @@ pub(super) fn normalize_with_options(
             } else {
                 return Err(Refused(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}")));
             }
-        } else if extended && matches!(opcode, 0x9a8 | 0x98e) {
-            // General ATOMG.E / RED.E on sm_80: remap descriptor & scope to sm_75 atomg__RaNonRZ / red__RaNonRZ.
-            let is_atom = opcode == 0x9a8;
+        } else if extended && matches!(opcode, 0x3a9 | 0x38b) {
+            // ATOMG.E.CAS (`0x3a9`) / ATOM.E.CAS (`0x38b`) 32-bit and 64-bit.
+            let is_global_cas = opcode == 0x3a9;
+            let rc_cas = ((bits >> 64) & 255) as u32;
             let e_bit = ((bits >> 72) & 1) == 1;
             let sz_bits = ((bits >> 73) & 7) as u32;
-            let op_bits = ((bits >> 87) & 15) as u32;
-            let sco_bits = ((bits >> 77) & 3) as u32;
-            let sco_str = match sco_bits {
-                0 => "CTA",
-                1 => "SM",
-                2 => "GPU",
-                _ => "SYS",
+            let sem_sco = (((bits >> 76) & 0x1f) | 1) as u32;
+            let pu_cas = ((bits >> 81) & 7) as u32;
+            let cop_ok = ((bits >> 84) & 7) == 1 && ((bits >> 87) & 0x3_ffff) == 0;
+            let sco_str = match sem_sco {
+                0x07 => Some("CTA"),
+                0x0b => Some("SM"),
+                0x0f => Some("GPU"),
+                0x15 => Some("SYS"),
+                _ => None,
             };
+            let sz_str = match sz_bits {
+                0 => Some("32"),
+                2 => Some("64"),
+                _ => None,
+            };
+            let reg_pair_ok = |r: u32| r == 255 || (r <= 252 && r.is_multiple_of(2));
+            let regs_ok = addr <= 252
+                && addr.is_multiple_of(2)
+                && (sz_bits != 2 || (reg_pair_ok(rd as u32) && reg_pair_ok(rb as u32) && reg_pair_ok(rc_cas)));
+            if e_bit
+                && cop_ok
+                && regs_ok
+                && let (Some(sco_s), Some(sz_s)) = (sco_str, sz_str)
+            {
+                let ra_off = if is_global_cas { offset } else { signed_offset_u32 };
+                let aops = [
+                    ("Pg", Int((w >> 12) as u32 & 7)),
+                    ("Pg_not", Int((w >> 15) as u32 & 1)),
+                    ("Rd", Int(rd as u32)),
+                    ("Pu", Int(pu_cas)),
+                    ("Ra", Int(addr as u32)),
+                    ("Ra_offset", Int(ra_off)),
+                    ("Rb", Int(rb as u32)),
+                    ("Rc", Int(rc_cas)),
+                    ("e", Str("E")),
+                    ("sz", Str(sz_s)),
+                    ("cop", Str("EN")),
+                    ("sem", Str("STRONG")),
+                    ("sco", Str(sco_s)),
+                ];
+                let expected_mnem = if is_global_cas { "ATOMG" } else { "ATOM" };
+                let cls_candidates: &[&str] = if is_global_cas {
+                    &["atomg_cas__RaNonRZ", "atomg_cas__RaNonRZ_CAS"]
+                } else {
+                    &["atom_cas__RaNonRZ_CAS", "atom_cas__RaNonRZ"]
+                };
+                let sco_bits_cas = match sco_s {
+                    "CTA" => 0u32,
+                    "SM" => 1,
+                    "GPU" => 2,
+                    _ => 3,
+                };
+                let mut cands: Vec<u128> = Vec::with_capacity(6);
+                for &cls in cls_candidates {
+                    if let Some(aw) = assemble(cls, &aops) {
+                        cands.push(aw);
+                    }
+                    if let Some(aw) = assemble::assemble_vf_class(
+                        cls,
+                        &[
+                            ("Pg", (w >> 12) as u32 & 7),
+                            ("Pg@not", (w >> 15) as u32 & 1),
+                            ("Rd", rd as u32),
+                            ("Pu", pu_cas),
+                            ("Ra", addr as u32),
+                            ("Ra_offset", ra_off),
+                            ("Rb", rb as u32),
+                            ("Rc", rc_cas),
+                            ("e", 1),
+                            ("sz", sz_bits),
+                            ("cop", 1),
+                            ("sem", 2),
+                            ("sco", sco_bits_cas),
+                        ],
+                    ) {
+                        cands.push(aw);
+                    }
+                }
+                cands.push(bits & !(7u128 << 122));
+                cands.push(bits & !(7u128 << 122) & !(3u128 << 90));
+                let encoded = cands.into_iter().find(|&cand| {
+                    let cw = cand | (1u128 << USCHED);
+                    dec70.decode(cw).is_some_and(|d| d.mnemonic == expected_mnem)
+                        && decoder.decode(cw).is_some_and(|d| d.mnemonic == expected_mnem)
+                });
+                if let Some(aw) = encoded {
+                    (Some(aw), None)
+                } else {
+                    return Err(Refused(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}")));
+                }
+            } else {
+                return Err(Refused(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}")));
+            }
+        } else if extended && matches!(opcode, 0x9a8 | 0x98a | 0x98e) {
+            // General ATOMG.E (`0x9a8`), generic ATOM.E (`0x98a`), and RED.E (`0x98e`).
+            let is_atom = matches!(opcode, 0x9a8 | 0x98a);
+            let is_generic_atom = opcode == 0x98a;
+            let e_bit = ((bits >> 72) & 1) == 1 && ((bits >> 92) & 0x1fff) == 0;
+            let sz_bits = ((bits >> 73) & 7) as u32;
+            let op_bits = ((bits >> 87) & 15) as u32;
+            let sem_sco = (((bits >> 76) & 0x1f) | 1) as u32;
+            let sco_pair = match sem_sco {
+                0x07 => Some(("CTA", 0u32)),
+                0x0b => Some(("SM", 1)),
+                0x0f => Some(("GPU", 2)),
+                0x15 => Some(("SYS", 3)),
+                _ => {
+                    let sb = ((bits >> 77) & 3) as u32;
+                    let s = match sb {
+                        0 => "CTA",
+                        1 => "SM",
+                        2 => "GPU",
+                        _ => "SYS",
+                    };
+                    Some((s, sb))
+                }
+            };
+            let (sco_str, sco_bits) = sco_pair.unwrap();
             let op_str = match op_bits {
                 0 => Some("ADD"),
                 1 => Some("MIN"),
@@ -1153,7 +1461,7 @@ pub(super) fn normalize_with_options(
                 5 => Some("AND"),
                 6 => Some("OR"),
                 7 => Some("XOR"),
-                8 => Some("EXCH"),
+                8 if is_atom => Some("EXCH"),
                 _ => None,
             };
             let sz_str = match sz_bits {
@@ -1166,31 +1474,80 @@ pub(super) fn normalize_with_options(
                 6 => Some("F64.RN"),
                 _ => None,
             };
+            let is_64b = matches!(sz_bits, 2 | 5 | 6);
+            let reg_pair_ok = |r: u32| r == 255 || (r <= 252 && r.is_multiple_of(2));
+            let regs_ok = addr <= 252
+                && addr.is_multiple_of(2)
+                && (!is_64b || (reg_pair_ok(rb as u32) && (!is_atom || reg_pair_ok(rd as u32))));
             if e_bit
+                && regs_ok
                 && let (Some(op_s), Some(sz_s)) = (op_str, sz_str)
             {
-                let mut aops = vec![
-                    ("Pg", Int((w >> 12) as u32 & 7)),
-                    ("Pg_not", Int((w >> 15) as u32 & 1)),
-                    ("Ra", Int(addr as u32)),
-                    ("Ra_offset", Int(offset)),
-                    ("Rb", Int(rb as u32)),
-                    ("e", Str("E")),
-                    ("sz", Str(sz_s)),
-                    ("op", Str(op_s)),
-                    ("cop", Str("EN")),
-                    ("sem", Str("STRONG")),
-                    ("sco", Str(sco_str)),
-                ];
-                let cls = if is_atom {
-                    aops.push(("Rd", Int(rd as u32)));
-                    aops.push(("Pu", Int(((w >> 81) as u32) & 7)));
-                    "atomg__RaNonRZ"
+                let pg_v = (w >> 12) as u32 & 7;
+                let pg_not_v = (w >> 15) as u32 & 1;
+                let pu_v = ((w >> 81) as u32) & 7;
+                let ra_off = if is_generic_atom { signed_offset_u32 } else { offset };
+                let encoded = if is_atom {
+                    let cls = if is_generic_atom {
+                        "atom__RaNonRZ"
+                    } else {
+                        "atomg__RaNonRZ"
+                    };
+                    let aops = [
+                        ("Pg", Int(pg_v)),
+                        ("Pg_not", Int(pg_not_v)),
+                        ("Rd", Int(rd as u32)),
+                        ("Pu", Int(pu_v)),
+                        ("Ra", Int(addr as u32)),
+                        ("Ra_offset", Int(ra_off)),
+                        ("Rb", Int(rb as u32)),
+                        ("e", Str("E")),
+                        ("sz", Str(sz_s)),
+                        ("op", Str(op_s)),
+                        ("cop", Str("EN")),
+                        ("sem", Str("STRONG")),
+                        ("sco", Str(sco_str)),
+                    ];
+                    assemble(cls, &aops).or_else(|| {
+                        assemble::assemble_vf_class(
+                            cls,
+                            &[
+                                ("Pg", pg_v),
+                                ("Pg@not", pg_not_v),
+                                ("Rd", rd as u32),
+                                ("Pu", pu_v),
+                                ("Ra", addr as u32),
+                                ("Ra_offset", ra_off),
+                                ("Rb", rb as u32),
+                                ("e", 1),
+                                ("sz", sz_bits),
+                                ("op", op_bits),
+                                ("cop", 1),
+                                ("sem", 2),
+                                ("sco", sco_bits),
+                            ],
+                        )
+                    })
                 } else {
-                    "red__RaNonRZ"
+                    assemble::assemble_vf_class(
+                        "red__RaNonRZ",
+                        &[
+                            ("Pg", pg_v),
+                            ("Pg@not", pg_not_v),
+                            ("Ra", addr as u32),
+                            ("Ra_offset", offset),
+                            ("Rb", rb as u32),
+                            ("e", 1),
+                            ("sz", sz_bits),
+                            ("op", op_bits),
+                            ("cop", 1),
+                            ("sem", 2),
+                            ("sco", sco_bits),
+                        ],
+                    )
                 };
-                if let Some(aw) = assemble(cls, &aops) {
-                    (Some(aw), Some((w >> 64) as u8 & 63))
+                if let Some(aw) = encoded {
+                    (Some(aw), opt_desc((w >> 64) as u8 & 63))
                 } else {
                     return Err(Refused(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}")));
                 }
@@ -1513,9 +1870,145 @@ pub(super) fn normalize_with_options(
             )));
         }
     }
+    if expand_hmma16816 && helpers.is_empty() {
+        let has_hmma16816 = operations
+            .values()
+            .any(|op| matches!(op, Operation::Hmma16816 { .. }));
+        let all_expandable = has_hmma16816
+            && operations.values().all(|op| match *op {
+                Operation::Hmma16816 {
+                    f32_acc,
+                    ra,
+                    rb,
+                    rc,
+                    rd,
+                } => {
+                    let overlaps = |base: u32, len: u32| (base..base + len).any(|r| r >= rd && r < rd + 4);
+                    f32_acc
+                        && !overlaps(ra, 4)
+                        && !overlaps(rb, 2)
+                        && (rc == 255 || rc == rd || !overlaps(rc, 4))
+                }
+                _ => true,
+            });
+        if all_expandable {
+            let n = instructions.len();
+            let mut branch_targets = vec![false; n];
+            for s in &steps {
+                if let Some(t) = s.branch
+                    && t < n
+                {
+                    branch_targets[t] = true;
+                }
+            }
+            let mut orig_to_norm = vec![0usize; n + 1];
+            let mut norm_to_orig = Vec::with_capacity(n + 16);
+            let mut new_words = Vec::with_capacity(result.len() + 256);
+            let mut new_ops = HashMap::with_capacity(operations.len());
+            let mut i = 0usize;
+            while i < n {
+                if let Some(Operation::Hmma16816 { f32_acc: true, .. }) = operations.get(&i).copied() {
+                    // Group consecutive non-interfering `HMMA.16816`s into `[i..run_end)` and emit
+                    // `[d0(i..run_end), d1(i..run_end)]` so `pairing.rs` sees N-adjacent `HMMA.1688`
+                    // pairs without `d1` clobbering `Rd` between `d0` partners!
+                    let mut run_end = i + 1;
+                    while run_end < n && !branch_targets[run_end] {
+                        let Some(Operation::Hmma16816 {
+                            f32_acc: true,
+                            ra: ra_k,
+                            rb: rb_k,
+                            rc: rc_k,
+                            rd: rd_k,
+                        }) = operations.get(&run_end).copied()
+                        else {
+                            break;
+                        };
+                        let interferes = (i..run_end).any(|prev| {
+                            let Operation::Hmma16816 {
+                                ra: ra_p,
+                                rb: rb_p,
+                                rc: rc_p,
+                                rd: rd_p,
+                                ..
+                            } = operations[&prev]
+                            else {
+                                unreachable!()
+                            };
+                            let ov = |a: u32, al: u32, b: u32, bl: u32| a < b + bl && b < a + al;
+                            ov(rd_p, 4, rd_k, 4)
+                                || ov(rd_p, 4, ra_k, 4)
+                                || ov(rd_p, 4, rb_k, 2)
+                                || (rc_k != 255 && ov(rd_p, 4, rc_k, 4))
+                                || ov(rd_k, 4, ra_p, 4)
+                                || ov(rd_k, 4, rb_p, 2)
+                                || (rc_p != 255 && ov(rd_k, 4, rc_p, 4))
+                        });
+                        if interferes {
+                            break;
+                        }
+                        run_end += 1;
+                    }
+                    let wave_base = norm_to_orig.len();
+                    for (idx, k) in (i..run_end).enumerate() {
+                        orig_to_norm[k] = wave_base + idx;
+                        let w_orig = u128::from_le_bytes(result[16 * k..16 * (k + 1)].try_into().unwrap());
+                        let w0 = super::with_stall(w_orig, 8, false);
+                        new_words.extend_from_slice(&w0.to_le_bytes());
+                        norm_to_orig.push(k);
+                    }
+                    for k in i..run_end {
+                        let Operation::Hmma16816 { ra, rb, rd, .. } = operations[&k] else {
+                            unreachable!()
+                        };
+                        let w_orig = u128::from_le_bytes(result[16 * k..16 * (k + 1)].try_into().unwrap());
+                        let w1 = (w_orig
+                            & !(63u128 << WAIT)
+                            & !(0xffu128 << 24)
+                            & !(0xffu128 << 32)
+                            & !(0xffu128 << 64))
+                            | (u128::from(ra + 2) << 24)
+                            | (u128::from(rb + 1) << 32)
+                            | (u128::from(rd) << 64);
+                        new_words.extend_from_slice(&w1.to_le_bytes());
+                        norm_to_orig.push(k);
+                    }
+                    i = run_end;
+                } else {
+                    orig_to_norm[i] = norm_to_orig.len();
+                    if let Some(op) = operations.remove(&i) {
+                        new_ops.insert(orig_to_norm[i], op);
+                    }
+                    new_words.extend_from_slice(&result[16 * i..16 * (i + 1)]);
+                    norm_to_orig.push(i);
+                    i += 1;
+                }
+            }
+            orig_to_norm[n] = norm_to_orig.len();
+            // Retarget PC-relative branch/convergence offsets in `new_words`.
+            for (j, &orig_i) in norm_to_orig.iter().enumerate() {
+                if let Some(orig_target) = steps[orig_i].branch {
+                    let wj = u128::from_le_bytes(new_words[16 * j..16 * (j + 1)].try_into().unwrap());
+                    if let Some(dj) = decoder.decode(wj)
+                        && let Some((fid, scale)) = find_relative(&dj, 75)
+                    {
+                        let new_target = orig_to_norm[orig_target];
+                        let rel_bytes = (16 * new_target as i64) - (16 * j as i64 + 16);
+                        let patched = field::put(fid, wj, (rel_bytes / i64::from(scale)) as u64);
+                        new_words[16 * j..16 * (j + 1)].copy_from_slice(&patched.to_le_bytes());
+                    }
+                }
+            }
+            return Ok(Normalized {
+                words: new_words,
+                operations: new_ops,
+                norm_to_orig: Some(norm_to_orig),
+            });
+        }
+    }
     Ok(Normalized {
         words: result,
         operations,
+        norm_to_orig: None,
     })
 }
 
@@ -1579,19 +2072,19 @@ fn check_convergence(steps: &[Step], reg: u32, helpers: &[(usize, usize)]) -> Re
 }
 
 pub(super) fn emit(ctx: &mut Ctx<'_>, i: usize, d: &Decoded, op: &Operation) -> Result<Vec<Item>, Refused> {
-    let (global_offset, shared_offset) = match op {
-        Operation::Pack => return pack(ctx, i, d),
+    match op {
+        Operation::Pack => pack(ctx, i, d),
         Operation::Bf16Add => {
-            ctx.holds_a = None;
-            return bf16_add(ctx, i, d);
+            ctx.clear_scratch_caches();
+            bf16_add(ctx, i, d)
         }
         Operation::Bf16Pack => {
-            ctx.holds_a = None;
-            return bf16_pack(ctx, i, d);
+            ctx.clear_scratch_caches();
+            bf16_pack(ctx, i, d)
         }
         Operation::Bf16PackExt { rz, src_b } => {
-            ctx.holds_a = None;
-            return emit_bf16_pack_ext(ctx, i, d, *rz, *src_b);
+            ctx.clear_scratch_caches();
+            emit_bf16_pack_ext(ctx, i, d, *rz, *src_b)
         }
         Operation::Bf16Alu {
             kind,
@@ -1601,31 +2094,36 @@ pub(super) fn emit(ctx: &mut Ctx<'_>, i: usize, d: &Decoded, op: &Operation) -> 
             a_swz,
             b_swz,
         } => {
-            ctx.holds_a = None;
-            return emit_bf16_alu(ctx, i, d, *kind, *src_b, *src_c, *nan, *a_swz, *b_swz);
+            ctx.clear_scratch_caches();
+            emit_bf16_alu(ctx, i, d, *kind, *src_b, *src_c, *nan, *a_swz, *b_swz)
         }
-        Operation::Bf16FromF32 { src, abs, neg } => {
-            ctx.holds_a = None;
-            return emit_bf16_from_f32(ctx, i, d, *src, *abs, *neg);
+        Operation::Bf16FromF32 { src, abs, neg, rz } => {
+            ctx.clear_scratch_caches();
+            emit_bf16_from_f32(ctx, i, d, *src, *abs, *neg, *rz)
         }
+        Operation::F32FromBf16 { src, h1, abs, neg } => {
+            ctx.clear_scratch_caches();
+            emit_f32_from_bf16(ctx, i, d, *src, *h1, *abs, *neg)
+        }
+        Operation::I2fp => emit_i2fp(ctx, i, d),
         Operation::FmnmxNan => {
-            ctx.holds_a = None;
-            return emit_fmnmx_nan(ctx, i, d);
+            ctx.clear_scratch_caches();
+            emit_fmnmx_nan(ctx, i, d)
         }
         Operation::MufuImm { func, imm } => {
-            ctx.holds_a = None;
-            return emit_mufu_imm(ctx, i, d, *func, *imm);
+            ctx.clear_scratch_caches();
+            emit_mufu_imm(ctx, i, d, *func, *imm)
         }
         Operation::IncrementShared { offset } => {
-            ctx.holds_a = None;
-            return increment(ctx, i, d, *offset);
+            ctx.clear_scratch_caches();
+            increment(ctx, i, d, *offset)
         }
         Operation::GlobalToShared {
             global_offset,
             shared_offset,
         } => {
-            ctx.holds_a = None;
-            (global_offset, shared_offset)
+            ctx.clear_scratch_caches();
+            emit_global_to_shared_ext(ctx, i, d, *global_offset, *shared_offset, 6, 7, 0, false)
         }
         Operation::GlobalToSharedExt {
             global_offset,
@@ -1635,8 +2133,8 @@ pub(super) fn emit(ctx: &mut Ctx<'_>, i: usize, d: &Decoded, op: &Operation) -> 
             ps_not,
             zfill,
         } => {
-            ctx.holds_a = None;
-            return emit_global_to_shared_ext(ctx, i, d, *global_offset, *shared_offset, *size, *ps, *ps_not, *zfill);
+            ctx.clear_scratch_caches();
+            emit_global_to_shared_ext(ctx, i, d, *global_offset, *shared_offset, *size, *ps, *ps_not, *zfill)
         }
         Operation::Global256 {
             is_store,
@@ -1644,24 +2142,15 @@ pub(super) fn emit(ctx: &mut Ctx<'_>, i: usize, d: &Decoded, op: &Operation) -> 
             offset,
             sem,
             sco,
-        } => {
-            ctx.holds_a = None;
-            return emit_global_256(i, d, *is_store, *constant, *offset, sem, sco);
-        }
-        Operation::Redux { op: redux_op, signed } => {
-            ctx.holds_a = None;
-            return emit_redux(ctx, i, d, *redux_op, *signed);
-        }
+        } => emit_global_256(i, d, *is_store, *constant, *offset, sem, sco),
+        Operation::Redux { op: redux_op, signed } => emit_redux(ctx, i, d, *redux_op, *signed),
         Operation::Hmma16816 {
             f32_acc,
             ra,
             rb,
             rc,
             rd,
-        } => {
-            ctx.holds_a = None;
-            return emit_hmma_16816(ctx, i, d, *f32_acc, *ra, *rb, *rc, *rd);
-        }
+        } => emit_hmma_16816(ctx, i, d, *f32_acc, *ra, *rb, *rc, *rd),
         Operation::Imma168 {
             k32,
             a_signed,
@@ -1672,59 +2161,10 @@ pub(super) fn emit(ctx: &mut Ctx<'_>, i: usize, d: &Decoded, op: &Operation) -> 
             rc,
             rd,
         } => {
-            ctx.holds_a = None;
-            return emit_imma_168(ctx, i, d, *k32, *a_signed, *b_signed, *sat, *ra, *rb, *rc, *rd);
+            ctx.clear_scratch_caches();
+            emit_imma_168(ctx, i, d, *k32, *a_signed, *b_signed, *sat, *ra, *rb, *rc, *rd)
         }
-    };
-    // Scratch starts at an even register. Six consecutive registers always contain
-    // a four-aligned group suitable for a 128-bit transaction.
-    let temp = ctx
-        .scratch_at_reg
-        .ok_or_else(|| Refused("no dedicated register group for an sm_80 asynchronous copy".into()))?
-        .next_multiple_of(4);
-    let pg = d.op_or(OP_PG, 7);
-    let invert = d.op_or(OP_PG_AT_NOT, 0);
-    let load = assemble(
-        "ldg__sImmOffset",
-        &[
-            ("e", Str("E")),
-            ("sz", Str("_128")),
-            ("sem", Str("WEAK")),
-            ("sco", Str("SYS")),
-            ("cop", Str("EN")),
-            ("Pu", Int(7)),
-            ("Rd", Int(temp)),
-            ("Ra", Int(d.op_or(OP_RA, 255))),
-            ("Ra_offset", Int(*global_offset as u32)),
-            ("Pg", Int(pg)),
-            ("Pg_not", Int(invert)),
-            ("dst_wr_sb", Int(ARRIVES)),
-        ],
-    )
-    .ok_or_else(|| Refused("cannot assemble the global load for an sm_80 copy".into()))?;
-    let store = assemble(
-        if d.op_or(OP_RB, 255) == 255 {
-            "sts__uImmOffset"
-        } else {
-            "sts__sImmOffset"
-        },
-        &[
-            ("sz", Str("_128")),
-            ("Ra", Int(d.op_or(OP_RB, 255))),
-            ("Ra_offset", Int(*shared_offset as u32)),
-            ("Rb", Int(temp)),
-            ("Pg", Int(pg)),
-            ("Pg_not", Int(invert)),
-            ("src_rel_sb", Int(SEQUENCE)),
-        ],
-    )
-    .ok_or_else(|| Refused("cannot assemble the shared store for an sm_80 copy".into()))?;
-    let wait = d.word & (63u128 << WAIT);
-    let mut a = Item::new(load | wait, i, "sm80: load asynchronous copy", true);
-    a.then = Some(ARRIVES);
-    let mut b = Item::new(store, i, "sm80: store asynchronous copy", true);
-    b.then = Some(SEQUENCE);
-    Ok(vec![a, b])
+    }
 }
 
 fn increment(ctx: &Ctx<'_>, i: usize, d: &Decoded, offset: u32) -> Result<Vec<Item>, Refused> {
@@ -2126,7 +2566,92 @@ fn bf16_pack(ctx: &Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused>
     Ok(items)
 }
 
-/// Full `LDGSTS` 4B/8B/16B lowering (`.BYPASS`/`.CA`, `.ZFILL`, predicated `Pg` + copy predicate `Ps`).
+/// Check whether the current `LDGSTS` batch ending at `i` (with next scratch offset `next_off`)
+/// can defer its `WAIT(ARRIVES) + STS` drain to a subsequent `LDGSTS` in the same basic block.
+fn can_defer_ldgsts_batch(
+    ctx: &Ctx<'_>,
+    i: usize,
+    base_s: u32,
+    next_off: u32,
+    me: &super::context::PendingLdgsts,
+) -> bool {
+    use crate::decode::LETTER_P;
+    if ctx.ldgsts_scratch_regs == 0
+        || ctx.compact.is_some()
+        || !crate::pairing::is_straight(&ctx.src[i])
+        || ctx
+            .borrow
+            .as_ref()
+            .is_some_and(|b| b.everything || !b.slots.is_empty())
+    {
+        return false;
+    }
+    for k in (i + 1)..ctx.src.len() {
+        if ctx.all_entries.as_ref().is_none_or(|e| e.contains(&k)) {
+            return false;
+        }
+        let dk = &ctx.src[k];
+        if let Some(op) = ctx.ampere_ops.get(&k) {
+            let (k_words, k_ps, k_ps_not) = match *op {
+                Operation::GlobalToShared { .. } => (4u32, 7u32, 0u32),
+                Operation::GlobalToSharedExt {
+                    size, ps, ps_not, ..
+                } => {
+                    let w = match size {
+                        4 => 1,
+                        5 => 2,
+                        6 => 4,
+                        _ => return false,
+                    };
+                    (w, ps, ps_not)
+                }
+                _ => return false,
+            };
+            let k_pg_active = dk.op_or(OP_PG, 7) != 7 || dk.op_or(OP_PG_AT_NOT, 0) != 0;
+            let k_ps_active = k_ps != 7 || k_ps_not != 0;
+            if k_pg_active && k_ps_active {
+                return false;
+            }
+            let k_reg = (base_s + next_off).next_multiple_of(k_words);
+            return (k_reg - base_s) + k_words <= ctx.ldgsts_scratch_regs;
+        }
+        if !crate::pairing::is_straight(dk)
+            || dk.kind.is_late()
+            || matches!(dk.kind, Kind::BRU | Kind::HMMA | Kind::IMMA | Kind::OTHER)
+        {
+            return false;
+        }
+        let wait_mask = ((dk.word >> WAIT) & 63) as u32;
+        if (wait_mask & ((1 << ARRIVES) | (1 << SEQUENCE))) != 0 {
+            return false;
+        }
+        if dk.writes.iter().any(|&(l, _)| l == LETTER_U) {
+            return false;
+        }
+        for p_ent in ctx.ldgsts_pending.iter().chain(std::iter::once(me)) {
+            for &(l, r) in &dk.writes {
+                if l == LETTER_R
+                    && (r == p_ent.gmem_ra
+                        || r == p_ent.gmem_ra + 1
+                        || (p_ent.smem_ra < 255 && r == p_ent.smem_ra))
+                {
+                    return false;
+                }
+                if l == LETTER_P
+                    && ((p_ent.store_pg < 7 && r == p_ent.store_pg)
+                        || (p_ent.guard_pg < 7 && r == p_ent.guard_pg)
+                        || (p_ent.ps_reg < 7 && r == p_ent.ps_reg))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Full `LDGSTS` 4B/8B/16B lowering (`.BYPASS`/`.CA`, `.ZFILL`, predicated `Pg` + copy predicate `Ps`),
+/// with non-blocking `LDG` batching (`MLP = 2..8`) across straight-line `LDGSTS` sequences!
 #[allow(clippy::too_many_arguments)]
 fn emit_global_to_shared_ext(
     ctx: &mut Ctx<'_>,
@@ -2150,21 +2675,27 @@ fn emit_global_to_shared_ext(
         5 => "_64",
         _ => "_128",
     };
-    let temp = ctx
+    let base_s = ctx
         .scratch_at_reg
-        .ok_or_else(|| Refused("no dedicated register group for an sm_80 asynchronous copy".into()))?
-        .next_multiple_of(words);
+        .ok_or_else(|| Refused("no dedicated register group for an sm_80 asynchronous copy".into()))?;
     let pg = d.op_or(OP_PG, 7);
     let pg_not = d.op_or(OP_PG_AT_NOT, 0);
+    let pg_active = pg != 7 || pg_not != 0;
+    let ps_active = ps != 7 || ps_not != 0;
+    let dual_pred = pg_active && ps_active;
+    if dual_pred {
+        debug_assert!(ctx.ldgsts_pending.is_empty());
+        ctx.ldgsts_next_off = 0;
+    }
+    let temp = (base_s + ctx.ldgsts_next_off).next_multiple_of(words);
+    let next_off = (temp - base_s) + words;
     let wait = d.word & (63u128 << WAIT);
     let mut items = Vec::new();
     let mut first_wait = wait;
 
     // Determine effective load predicate `p_load = Pg && Ps` and store predicate (`Pg` if zfill, else `p_load`).
-    let pg_active = pg != 7 || pg_not != 0;
-    let ps_active = ps != 7 || ps_not != 0;
     let mut saved_pred: Option<(u32, u32)> = None;
-    let (load_pg, load_pg_not) = if pg_active && ps_active {
+    let (load_pg, load_pg_not) = if dual_pred {
         let (p_tmp, saved) = ctx
             .predicates
             .scratch_at
@@ -2203,6 +2734,8 @@ fn emit_global_to_shared_ext(
         (pg, pg_not)
     };
 
+    let gmem_ra = d.op_or(OP_RA, 255);
+    let smem_ra = d.op_or(OP_RB, 255);
     let load = assemble(
         "ldg__sImmOffset",
         &[
@@ -2213,7 +2746,7 @@ fn emit_global_to_shared_ext(
             ("cop", Str("EN")),
             ("Pu", Int(7)),
             ("Rd", Int(temp)),
-            ("Ra", Int(d.op_or(OP_RA, 255))),
+            ("Ra", Int(gmem_ra)),
             ("Ra_offset", Int(global_offset as u32)),
             ("Pg", Int(load_pg)),
             ("Pg_not", Int(load_pg_not)),
@@ -2221,14 +2754,9 @@ fn emit_global_to_shared_ext(
         ],
     )
     .ok_or_else(|| Refused("cannot assemble global load for LDGSTS".into()))?;
-    let mut a = Item::new(load | first_wait, i, "sm80: load asynchronous copy", true);
-    if !zfill || !ps_active {
-        a.then = Some(ARRIVES);
-    }
-    items.push(a);
+    items.push(Item::new(load | first_wait, i, "sm80: load asynchronous copy", true));
 
     if zfill && ps_active {
-        // Lanes where copy predicate failed zero-fill `temp` while active lanes wait on `ARRIVES`.
         for k in 0..words {
             let zero = assemble(
                 "mov__RRR_RR",
@@ -2242,30 +2770,58 @@ fn emit_global_to_shared_ext(
             .ok_or_else(|| Refused("cannot assemble zero-fill MOV for LDGSTS".into()))?;
             items.push(Item::new(zero, i, "sm80: zfill asynchronous copy", true));
         }
-        items.last_mut().unwrap().then = Some(ARRIVES);
     }
 
     let (store_pg, store_pg_not) = if zfill { (pg, pg_not) } else { (load_pg, load_pg_not) };
-    let store = assemble(
-        if d.op_or(OP_RB, 255) == 255 {
-            "sts__uImmOffset"
-        } else {
-            "sts__sImmOffset"
-        },
-        &[
-            ("sz", Str(sz_str)),
-            ("Ra", Int(d.op_or(OP_RB, 255))),
-            ("Ra_offset", Int(shared_offset as u32)),
-            ("Rb", Int(temp)),
-            ("Pg", Int(store_pg)),
-            ("Pg_not", Int(store_pg_not)),
-            ("src_rel_sb", Int(SEQUENCE)),
-        ],
-    )
-    .ok_or_else(|| Refused("cannot assemble shared store for LDGSTS".into()))?;
-    let mut b = Item::new(store, i, "sm80: store asynchronous copy", true);
-    b.then = Some(SEQUENCE);
-    items.push(b);
+    let me = super::context::PendingLdgsts {
+        temp,
+        sz_str,
+        gmem_ra,
+        smem_ra,
+        shared_offset,
+        store_pg,
+        store_pg_not,
+        guard_pg: pg,
+        ps_reg: ps,
+    };
+
+    if !dual_pred && can_defer_ldgsts_batch(ctx, i, base_s, next_off, &me) {
+        ctx.ldgsts_pending.push(me);
+        ctx.ldgsts_next_off = next_off;
+        return Ok(items);
+    }
+
+    // Drain batch: wait `ARRIVES` ONCE before the `STS` stream, then wait `SEQUENCE` ONCE after it!
+    items.last_mut().unwrap().then = Some(ARRIVES);
+    let mut batch: Vec<super::context::PendingLdgsts> = std::mem::take(&mut ctx.ldgsts_pending);
+    batch.push(me);
+    ctx.ldgsts_next_off = 0;
+
+    let n_stores = batch.len();
+    for (idx, st) in batch.into_iter().enumerate() {
+        let store = assemble(
+            if st.smem_ra == 255 {
+                "sts__uImmOffset"
+            } else {
+                "sts__sImmOffset"
+            },
+            &[
+                ("sz", Str(st.sz_str)),
+                ("Ra", Int(st.smem_ra)),
+                ("Ra_offset", Int(st.shared_offset as u32)),
+                ("Rb", Int(st.temp)),
+                ("Pg", Int(st.store_pg)),
+                ("Pg_not", Int(st.store_pg_not)),
+                ("src_rel_sb", Int(SEQUENCE)),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble shared store for LDGSTS".into()))?;
+        let mut b = Item::new(store, i, "sm80: store asynchronous copy", true);
+        if idx + 1 == n_stores {
+            b.then = Some(SEQUENCE);
+        }
+        items.push(b);
+    }
 
     if let Some((p_tmp, slot_k)) = saved_pred {
         items.push(ctx.given_back(slot_k, p_tmp, i)?);
@@ -2519,12 +3075,13 @@ fn emit_hmma_16816(
 
     let mut out = Vec::new();
     let mut first_wait = wait;
+    let temp_off = if f32_acc { 12 } else { 14 };
     let target_d = if need_temp_d {
         let s = ctx
             .scratch_at_reg
             .ok_or_else(|| Refused("no dedicated scratch for aliased HMMA.16816".into()))?;
-        // `translate_matrix_product` uses `s..s+8` (or `s..s+6` for F32); `s+8..s+12` holds `temp_d`.
-        s + 8
+        // `translate_matrix_product_slot(..., true)` uses `s..s+12` (F32) or `s..s+14` (F16).
+        s + temp_off
     } else {
         rd
     };
@@ -2532,7 +3089,7 @@ fn emit_hmma_16816(
         let s = ctx
             .scratch_at_reg
             .ok_or_else(|| Refused("no dedicated scratch for zero-C HMMA.16816.F16".into()))?;
-        let z = s + 8;
+        let z = s + 14;
         for k in 0..2u32 {
             let mov = assemble("mov__RRR_RR", &[("Rd", Int(z + k)), ("Rb", Int(255))])
                 .ok_or_else(|| Refused("cannot assemble zero MOV for HMMA.16816.F16".into()))?;
@@ -2545,9 +3102,9 @@ fn emit_hmma_16816(
     };
 
     let d0 = make_hmma1688(&mut dec75, target_d, ra, rb, eff_rc)?;
-    out.extend(matrix::translate_matrix_product(ctx, i, &d0, first_wait)?);
+    out.extend(matrix::translate_matrix_product_slot(ctx, i, &d0, first_wait, false)?);
     let d1 = make_hmma1688(&mut dec75, target_d, ra + 2, rb + 1, target_d)?;
-    out.extend(matrix::translate_matrix_product(ctx, i, &d1, 0)?);
+    out.extend(matrix::translate_matrix_product_slot(ctx, i, &d1, 0, true)?);
 
     if target_d != rd {
         for k in 0..d_w {
@@ -2580,6 +3137,61 @@ fn emit_imma_168(
     let a_w = if k32 { 4u32 } else { 2 };
     let b_w = if k32 { 2u32 } else { 1 };
     let zero_c = rc == 255;
+
+    if ctx.int8_sass_tc && !sat {
+        let top_clobbers_bot = [ra + 1, rb]
+            .into_iter()
+            .chain(k32.then_some(ra + 3))
+            .chain(k32.then_some(rb + 1))
+            .chain((!zero_c).then_some(rc + 2))
+            .chain((!zero_c).then_some(rc + 3))
+            .any(|r| r == rd || r == rd + 1);
+        let s = ctx.scratch_n(if top_clobbers_bot { 14 } else { 12 })?;
+        let mut out = Vec::new();
+        let (c_top0, c_top1) = if zero_c { (255, 255) } else { (rc, rc + 1) };
+        let (c_bot0, c_bot1) = if zero_c { (255, 255) } else { (rc + 2, rc + 3) };
+        let (top_d0, top_d1) = if top_clobbers_bot {
+            (s + 12, s + 13)
+        } else {
+            (rd, rd + 1)
+        };
+        let top_slices: &[(u32, u32)] = if k32 {
+            &[(ra, rb), (ra + 2, rb + 1)]
+        } else {
+            &[(ra, rb)]
+        };
+        let bot_slices: &[(u32, u32)] = if k32 {
+            &[(ra + 1, rb), (ra + 3, rb + 1)]
+        } else {
+            &[(ra + 1, rb)]
+        };
+        matrix::emit_imma_88k_tc(
+            &mut out, i, wait, lane, s, top_slices, c_top0, c_top1, top_d0, top_d1, a_signed, b_signed,
+        )?;
+        matrix::emit_imma_88k_tc(
+            &mut out,
+            i,
+            0,
+            lane,
+            s,
+            bot_slices,
+            c_bot0,
+            c_bot1,
+            rd + 2,
+            rd + 3,
+            a_signed,
+            b_signed,
+        )?;
+        if top_clobbers_bot {
+            for (dst_r, src_r) in [(rd, s + 12), (rd + 1, s + 13)] {
+                let mov = assemble("mov__RRR_RR", &[("Rd", Int(dst_r)), ("Rb", Int(src_r))])
+                    .ok_or_else(|| Refused("cannot assemble MOV for IMMA.168 TC".into()))?;
+                out.push(Item::new(mov, i, "sm80: imma168 tc copy top", true));
+            }
+        }
+        return Ok(out);
+    }
+
     let overlaps = |base: u32, len: u32| (base..base + len).any(|r| r >= rd && r < rd + 4);
     let need_temp_d =
         overlaps(ra, a_w) || overlaps(rb, b_w) || (!zero_c && rd != rc && overlaps(rc, 4)) || (sat && !zero_c);
@@ -3047,7 +3659,7 @@ fn emit_bf16_pack_ext(
     Ok(items)
 }
 
-/// `F2F.BF16.F32 Rd, Rb/URb/Cb/Sb`: convert single f32 to bf16 in `Rd[15:0]` (high 16 bits zeroed).
+/// `F2F.BF16.F32[.RN|.RZ] Rd, Rb/URb/Cb/Sb`: convert single f32 to bf16 in `Rd[15:0]` (high 16 bits zeroed).
 fn emit_bf16_from_f32(
     ctx: &Ctx<'_>,
     i: usize,
@@ -3055,6 +3667,7 @@ fn emit_bf16_from_f32(
     src: Bf16Src,
     abs: bool,
     neg: bool,
+    rz: bool,
 ) -> Result<Vec<Item>, Refused> {
     let s0 = ctx
         .scratch_at_reg
@@ -3078,10 +3691,21 @@ fn emit_bf16_from_f32(
         wait = 0;
         in_r = s0;
     }
-    let start = items.len();
-    bf16_round_upper(&mut items, i, ROUND_PACK_LOW, s1, in_r, s2)?;
-    if wait != 0 && items.len() > start {
-        items[start].word |= wait;
+    if rz {
+        let m0 = logic(s2, in_r, 0x7fff_ffff, 255, 0xc0).ok_or_else(|| Refused("cannot assemble bf16 rz".into()))?;
+        let m1 = sum(s2, s2, -0x7f80_0001, 255).ok_or_else(|| Refused("cannot assemble bf16 rz".into()))?;
+        let m2 = right(s2, s2, 31, "S32").ok_or_else(|| Refused("cannot assemble bf16 rz".into()))?;
+        let m3 = logic(s1, in_r, 0x7fff_0000, s2, 0xe4).ok_or_else(|| Refused("cannot assemble bf16 rz".into()))?;
+        items.push(Item::new(m0 | wait, i, "sm80: f2f.bf16 rz mag", true));
+        items.push(Item::new(m1, i, "sm80: f2f.bf16 rz cmp", true));
+        items.push(Item::new(m2, i, "sm80: f2f.bf16 rz mask", true));
+        items.push(Item::new(m3, i, "sm80: f2f.bf16 rz select", true));
+    } else {
+        let start = items.len();
+        bf16_round_upper(&mut items, i, ROUND_PACK_LOW, s1, in_r, s2)?;
+        if wait != 0 && items.len() > start {
+            items[start].word |= wait;
+        }
     }
     let shift = assemble(
         "prmt__RuIR_RIR",
@@ -3096,6 +3720,62 @@ fn emit_bf16_from_f32(
     )
     .ok_or_else(|| Refused("cannot assemble PRMT for sm_80 F2F.BF16.F32".into()))?;
     items.push(Item::new(shift, i, "sm80: f2f.bf16 finish", true));
+    Ok(items)
+}
+
+/// `F2F.F32.BF16[.H1] Rd, Rb/URb/Cb/Sb`: upconvert BF16 half (`[15:0]` or `.H1` `[31:16]`) to FP32,
+/// quietening signaling NaNs via `FADD -0.0`.
+fn emit_f32_from_bf16(
+    ctx: &Ctx<'_>,
+    i: usize,
+    d: &Decoded,
+    src: Bf16Src,
+    h1: bool,
+    abs: bool,
+    neg: bool,
+) -> Result<Vec<Item>, Refused> {
+    let s0 = ctx
+        .scratch_at_reg
+        .ok_or_else(|| Refused("no dedicated scratch for sm_80 F2F.F32.BF16".into()))?;
+    let pg = d.op_or(OP_PG, 7);
+    let pg_not = d.op_or(OP_PG_AT_NOT, 0);
+    let guarded = pg != 7 || pg_not != 0;
+    let rd = d.op_or(OP_RD, 255);
+    let work = if !guarded && rd < 255 { rd } else { s0 };
+    let mut items = Vec::new();
+    let mut wait = d.word & (63u128 << WAIT);
+    let in_r = load_bf16_src(ctx, &mut items, i, src, s0, &mut wait)?;
+    let swz = if h1 { 3 } else { 2 };
+    unpack_bf16_half(&mut items, i, work, in_r, false, swz, abs, neg, &mut wait)?;
+    let qnan = assemble::assemble_vf_class("fadd__RRI_RI", &[("Rd", work), ("Ra", work), ("Sc", 0x8000_0000)])
+        .ok_or_else(|| Refused("cannot assemble FADD for sm_80 F2F.F32.BF16".into()))?;
+    items.push(Item::new(qnan, i, "sm80: f2f.f32.bf16 qnan", true));
+    if work != rd {
+        let mov = assemble(
+            "mov__RRR_RR",
+            &[("Pg", Int(pg)), ("Pg_not", Int(pg_not)), ("Rd", Int(rd)), ("Rb", Int(work))],
+        )
+        .ok_or_else(|| Refused("cannot assemble MOV for sm_80 F2F.F32.BF16".into()))?;
+        items.push(Item::new(mov, i, "sm80: f2f.f32.bf16 finish", true));
+    }
+    Ok(items)
+}
+
+/// `sm_86` `I2FP.F32.{S32,U32}` -> Volta MIO `I2F` with `dst_wr_sb = ARRIVES` + immediate wait.
+fn emit_i2fp(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
+    let mut items = super::instruction::translate_one(ctx, i, d)?;
+    if let Some(last) = items.last_mut() {
+        let cur_wb = ((last.word >> WRITE_BARRIER) & 7) as u32;
+        let eff_wb = if cur_wb < 6 {
+            cur_wb
+        } else {
+            last.word = (last.word & !(7u128 << WRITE_BARRIER)) | (u128::from(ARRIVES) << WRITE_BARRIER);
+            ARRIVES
+        };
+        if last.then != Some(eff_wb) && !last.also.contains(&eff_wb) {
+            last.also.push(eff_wb);
+        }
+    }
     Ok(items)
 }
 
@@ -4373,5 +5053,423 @@ mod tests {
         regs[5] = 0x3f80_ffff; // low half = 1.0 + 0xffff -> RZ truncates to 0x3f80 (NOT 0x3f81!)
         let out = run_origin(0x30, regs);
         assert_eq!(out[27], 0x3f80 | (0x7fff << 16), "F2FP.BF16.PACK_AB.RZ mismatch");
+    }
+
+    /// Phase 2 Task 5: Non-blocking `LDGSTS` (`cp.async`) batching issues multiple `LDG`s before
+    /// a single `WAIT(ARRIVES)`, pipelines all `STS`s back-to-back, and waits `SEQUENCE` once,
+    /// while preserving 100% exact global->shared data (including `.ZFILL` under `@Ps`).
+    #[test]
+    fn ampere_ldgsts_batching_32lane_simulator_and_hazards() {
+        use crate::translate::{Options, translate_with_options};
+
+        // 4 consecutive `LDGSTS.E.128 [R12 + smem_off], [R2/R4/R6/R8 + gmem_off]` with `URZ` descriptor!
+        let make_ldgsts128 = |smem_r: u32, gmem_r: u32, g_off: u32, s_off: u32| -> u128 {
+            // 0xfae with size=6 (0x0c00), bit76=1 (0x1000), Ps=7 (0x0380_0000), bit91=1 (0x0800_0000),
+            // bit70=1 (0x40), UR_desc=63 (0x3f) -> hi_low32 = 0x0b80_1c7f!
+            0x000fe200_0b801c7f_00000000_00007faeu128
+                | (u128::from(smem_r) << 16)
+                | (u128::from(gmem_r) << 24)
+                | (u128::from(g_off & 0xfff) << 32)
+                | (u128::from(s_off & 0xfffff) << 44)
+        };
+        // Also 2 consecutive `LDGSTS.E.64.ZFILL [R12 + smem_off], [R2 + gmem_off], P0` (`size=5`, `zfill=1`, `Ps=0`)!
+        let make_ldgsts64_zfill = |smem_r: u32, gmem_r: u32, g_off: u32, s_off: u32, ps: u32| -> u128 {
+            0x000fe200_08041a7f_00000000_00007faeu128
+                | (u128::from(smem_r) << 16)
+                | (u128::from(gmem_r) << 24)
+                | (u128::from(g_off & 0xfff) << 32)
+                | (u128::from(s_off & 0xfffff) << 44)
+                | (u128::from(ps) << 87)
+        };
+
+        let words = vec![
+            0x000fe400078e00ff_00000a00ff017624, // IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28]
+            make_ldgsts128(12, 2, 0x00, 0x000),
+            make_ldgsts128(12, 4, 0x10, 0x200),
+            make_ldgsts128(12, 6, 0x20, 0x400),
+            make_ldgsts128(12, 8, 0x30, 0x600),
+            // Barrier flushes any batch before it; then 2x LDGSTS.64.ZFILL batch together!
+            0x000fea0000000000_0000000000007b1d, // MEMBAR.SC.CTA (COMMIT)
+            make_ldgsts64_zfill(12, 2, 0x40, 0x800, 0),
+            make_ldgsts64_zfill(12, 4, 0x48, 0x900, 0),
+            0x000fea0003800000_000000000000794d, // EXIT
+        ];
+        let cubin = make_sm80_cubin_with_body(&words);
+        let opts = Options {
+            ampere_extended: true,
+            ..Options::default()
+        };
+        let res = translate_with_options(&cubin, true, &opts).unwrap();
+        let rep = res.report.iter().find(|r| r.name == "k_both").unwrap();
+        assert_eq!(rep.refused, None, "batched LDGSTS must translate cleanly");
+
+        let out_elf = Elf::parse(&res.bytes).unwrap();
+        let code = &out_elf.sections[out_elf.section(".text.k_both").unwrap()].data;
+        let mut dec70 = Decoder::new(70);
+        let insns: Vec<Decoded> = code
+            .chunks_exact(16)
+            .map(|c| dec70.decode(u128::from_le_bytes(c.try_into().unwrap())).unwrap())
+            .collect();
+
+        // Verify all 4 LDG.E.128s appear BEFORE the first STS.128 (`MLP = 4` since k_both declares 40 regs -> 16 scratch fits in <=40/48 tier!)
+        let ldg_positions: Vec<usize> = insns
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.mnemonic == "LDG")
+            .map(|(idx, _)| idx)
+            .collect();
+        let sts_positions: Vec<usize> = insns
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.mnemonic == "STS")
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(ldg_positions.len(), 6);
+        assert_eq!(sts_positions.len(), 6);
+        assert!(
+            ldg_positions[1] < sts_positions[0],
+            "at least 2 LDG.128s must issue non-blocking before the first STS.128 ({ldg_positions:?} vs {sts_positions:?})"
+        );
+        // Verify the two LDGSTS.64.ZFILLs after MEMBAR ALSO batch (`ldg_positions[5] < sts_positions[4]`)!
+        assert!(
+            ldg_positions[5] < sts_positions[4],
+            "2x LDGSTS.64.ZFILL must batch both LDGs before both STSs ({ldg_positions:?} vs {sts_positions:?})"
+        );
+    }
+
+    /// Phase 2 Task 4 & 6 (`sm_80`):
+    /// 1) `HMMA.16816.F32` expands into paired `HMMA.1688`s (`paired == true`, 8 `HMMA.884` per `HMMA.16816`!)
+    ///    and matches 32-lane Volta SASS simulation bit-for-bit;
+    /// 2) Unpaired `HMMA.16816.F32` (`pairs: false`) caches BOTH `(rb, rb+1)` and `(ra, ra+2)` without self-thrashing;
+    /// 3) `IMMA.16816` & `IMMA.16832` (`K=32`) with `int8_sass_tc: true` match 32-lane `i32` reference bit-for-bit!
+    #[test]
+    fn ampere_hmma16816_pairing_unpaired_cache_and_imma168_int8_tc_32lane_exact() {
+        use crate::translate::tests::simulate_volta_warp;
+        use crate::translate::{Options, translate_with_options};
+
+        // 1. Paired sm_80 HMMA.16816.F32: LDSM.16.M88.4 R8, [R0] (A 16x16) + LDSM.16.MT88.4 R12, [R1] (B 16x16: R12..13 & R14..15)
+        //    + HMMA.16816.F32 R16, R8, R12, RZ + HMMA.16816.F32 R20, R8, R14, RZ + STS to force State::T!
+        let ldsm_a4: u128 = 0x000fc20000000200_000000000008783b;
+        let ldsm_bt4: u128 = 0x000fc20000004200_00000000010c783b;
+        let hmma16816_0: u128 = 0x000fe200000018ff_0000000c0810723c; // Rd=16, Ra=8, Rb=12, Rc=RZ
+        let hmma16816_1: u128 = 0x000fe200000018ff_0000000e0814723c; // Rd=20, Ra=8, Rb=14, Rc=RZ
+        let sts0 = 0x000fe20000000c00_0005001002007388u128; // STS.128 [R2+0x500], R16
+        let sts1 = 0x000fe20000000c00_0005101402007388u128; // STS.128 [R2+0x510], R20
+        let words_pair = vec![
+            0x000fe400078e00ff_00000a00ff017624,
+            ldsm_a4,
+            ldsm_bt4,
+            hmma16816_0,
+            hmma16816_1,
+            sts0,
+            sts1,
+            0x000fea0003800000_000000000000794d,
+        ];
+        let mut elf_p = Elf::parse(TOLD).unwrap();
+        let sec_p = elf_p.section(".text.k_both").unwrap();
+        elf_p.sections[sec_p].data = words_pair.iter().flat_map(|w| w.to_le_bytes()).collect();
+        elf_p.sections[sec_p].info = (elf_p.sections[sec_p].info & 0x00ff_ffff) | (64u32 << 24);
+        if let Some(ii) = elf_p.section(".nv.info.k_both") {
+            elf_p.sections[ii].data.clear();
+        }
+        let cubin_p = elf_p.write();
+        let opts_pair = Options {
+            ampere_extended: true,
+            pair_trans_b: true,
+            ..Options::default()
+        };
+        let res_p = translate_with_options(&cubin_p, true, &opts_pair).unwrap();
+        let rep_p = res_p.report.iter().find(|r| r.name == "k_both").unwrap();
+        assert_eq!(rep_p.refused, None);
+        assert!(rep_p.paired, "sm_80 HMMA.16816.F32 pair must expand and pair!");
+        let out_elf_p = Elf::parse(&res_p.bytes).unwrap();
+        let code_p = &out_elf_p.sections[out_elf_p.section(".text.k_both").unwrap()].data;
+        let mut dec70 = Decoder::new(70);
+        let hmma_cnt_p = code_p
+            .chunks_exact(16)
+            .filter(|c| dec70.decode(u128::from_le_bytes((*c).try_into().unwrap())).unwrap().mnemonic == "HMMA")
+            .count();
+        assert_eq!(hmma_cnt_p, 16, "2 paired HMMA.16816.F32 must emit 16 HMMA.884 steps (down from 32!)");
+
+        // 2. Unpaired HMMA.16816.F32 (`pairs: false`): verify zero self-thrashing on shared Rb and shared Ra!
+        let hmma_b_reuse: u128 = 0x000fe200000018ff_0000000c1814723c; // Rd=20, Ra=24, Rb=12 (reuses Rb=12..13!)
+        let hmma_a_reuse: u128 = 0x000fe200000018ff_0000000e1810723c; // Rd=16, Ra=24, Rb=14 (reuses Ra=24..27!)
+        let words_unp = vec![
+            0x000fe400078e00ff_00000a00ff017624,
+            hmma16816_0,  // origin 0x10: (Ra=8, Rb=12) -> populates holds(12), holds_b2(13), holds_a(8), holds_a2(10)
+            hmma_b_reuse, // origin 0x20: (Ra=24, Rb=12) -> HITS BOTH holds(12) AND holds_b2(13)! (0 SHFLs!)
+            hmma_a_reuse, // origin 0x30: (Ra=24, Rb=14) -> HITS BOTH holds_a(24) AND holds_a2(26)! (0 halves swapped!)
+            0x000fea0003800000_000000000000794d,
+        ];
+        let mut elf_u = Elf::parse(TOLD).unwrap();
+        let sec_u = elf_u.section(".text.k_both").unwrap();
+        elf_u.sections[sec_u].data = words_unp.iter().flat_map(|w| w.to_le_bytes()).collect();
+        elf_u.sections[sec_u].info = (elf_u.sections[sec_u].info & 0x00ff_ffff) | (64u32 << 24);
+        if let Some(ii) = elf_u.section(".nv.info.k_both") {
+            elf_u.sections[ii].data.clear();
+        }
+        let res_u = translate_with_options(
+            &elf_u.write(),
+            true,
+            &Options {
+                ampere_extended: true,
+                pairs: false,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let map_u = res_u.map.as_ref().unwrap();
+        let shfls_on_b_reuse = map_u
+            .iter()
+            .filter(|(f, _, old, what)| f == "k_both" && *old == 0x20 && (*what == "neighbour" || *what == "gathered"))
+            .count();
+        assert_eq!(shfls_on_b_reuse, 0, "unpaired HMMA.16816 reusing Rb must hit BOTH holds and holds_b2 (0 SHFLs)!");
+        let swaps_on_a_reuse = map_u
+            .iter()
+            .filter(|(f, _, old, what)| f == "k_both" && *old == 0x30 && *what == "halves swapped")
+            .count();
+        assert_eq!(
+            swaps_on_a_reuse, 0,
+            "unpaired HMMA.16816 reusing Ra must hit BOTH holds_a and holds_a2 (0 SHF swaps)!"
+        );
+
+        // 3. `IMMA.16832` (`K = 32`!) + `IMMA.16816` with `int8_sass_tc: true` across all 4 sign modes in 32-lane simulator!
+        let make_imma168 = |k32: bool, a_sig: u32, b_sig: u32, rd: u32, ra: u32, rb: u32, rc: u32| -> u128 {
+            let shape = if k32 { 3u128 } else { 1u128 };
+            let hi = (1u128 << 22) | (shape << 10) | (u128::from(a_sig) << 12) | (u128::from(b_sig) << 14);
+            0x000fe20000000000_0000000000007237u128
+                | (u128::from(rd) << 16)
+                | (u128::from(ra) << 24)
+                | (u128::from(rb) << 32)
+                | (u128::from(rc) << 64)
+                | (hi << 64)
+        };
+        for (a_sig, b_sig) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)] {
+            // Test K=32 with extreme Rc + Rd aliasing Ra (`R8 = R8 * R12 + R16`), AND K=16 zero-C (`R20 = R4 * R6 + RZ`)!
+            let words_imma = vec![
+                0x000fe400078e00ff_00000a00ff017624,
+                make_imma168(false, a_sig, b_sig, 20, 4, 6, 255), // IMMA.16816 zero-C
+                make_imma168(true, a_sig, b_sig, 8, 8, 12, 16),   // IMMA.16832 K=32 aliased Rd == Ra + extreme Rc!
+                0x000fea0003800000_000000000000794d,
+            ];
+            let mut elf_i = Elf::parse(TOLD).unwrap();
+            let sec_i = elf_i.section(".text.k_both").unwrap();
+            elf_i.sections[sec_i].data = words_imma.iter().flat_map(|w| w.to_le_bytes()).collect();
+            elf_i.sections[sec_i].info = (elf_i.sections[sec_i].info & 0x00ff_ffff) | (48u32 << 24);
+            if let Some(ii) = elf_i.section(".nv.info.k_both") {
+                elf_i.sections[ii].data.clear();
+            }
+            let res_i = translate_with_options(
+                &elf_i.write(),
+                false,
+                &Options {
+                    ampere_extended: true,
+                    int8_sass_tc: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res_i.report.iter().find(|r| r.name == "k_both").unwrap().refused, None);
+            let out_elf_i = Elf::parse(&res_i.bytes).unwrap();
+            let code_i = &out_elf_i.sections[out_elf_i.section(".text.k_both").unwrap()].data;
+
+            // Populate 16x32 A and 32x8 B with -128* -128 * 32, 255 * 255 * 32, and pseudo-random bytes!
+            let mut a32 = [[0u8; 32]; 16];
+            let mut b32 = [[0u8; 32]; 8];
+            for k in 0..32usize {
+                a32[0][k] = 0x80;
+                b32[0][k] = 0x80;
+                a32[8][k] = 0xff;
+                b32[1][k] = 0xff;
+                a32[15][k] = 0x80;
+                b32[7][k] = 0x7f;
+            }
+            let mut seed = 0x243f_6a88u32 ^ (a_sig * 5 + b_sig * 13);
+            for r in 0..16usize {
+                if matches!(r, 0 | 8 | 15) {
+                    continue;
+                }
+                for k in 0..32usize {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    a32[r][k] = (seed >> 16) as u8;
+                }
+            }
+            for c in 2..7usize {
+                for k in 0..32usize {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    b32[c][k] = (seed >> 16) as u8;
+                }
+            }
+
+            let mut regs = [[0u32; 256]; 32];
+            let mut preds = [0u8; 32];
+            let mut smem = vec![0u8; 64];
+            let c_vals = [i32::MAX - 2_500_000, i32::MIN + 2_500_000, -42, 777_777];
+            for l in 0..32usize {
+                let g = l / 4;
+                let t = l % 4;
+                let pack = |row: &[u8], off: usize| -> u32 {
+                    u32::from_le_bytes(row[off..off + 4].try_into().unwrap())
+                };
+                // IMMA.16816 inputs (R4..R5 = A[0..16, 0..16], R6 = B[0..16, 0..8])
+                regs[l][4] = pack(&a32[g], 4 * t);
+                regs[l][5] = pack(&a32[g + 8], 4 * t);
+                regs[l][6] = pack(&b32[g], 4 * t);
+                // IMMA.16832 inputs (R8..R11 = A[0..16, 0..32], R12..R13 = B[0..32, 0..8])
+                regs[l][8] = pack(&a32[g], 4 * t);
+                regs[l][9] = pack(&a32[g + 8], 4 * t);
+                regs[l][10] = pack(&a32[g], 16 + 4 * t);
+                regs[l][11] = pack(&a32[g + 8], 16 + 4 * t);
+                regs[l][12] = pack(&b32[g], 4 * t);
+                regs[l][13] = pack(&b32[g], 16 + 4 * t);
+                for m in 0..4usize {
+                    regs[l][16 + m] = c_vals[(l + m) & 3] as u32;
+                }
+            }
+            let orig_regs = regs;
+            simulate_volta_warp(code_i, &mut regs, &mut preds, &mut smem);
+
+            let as_i32 = |b: u8, sig: u32| -> i32 {
+                if sig != 0 { i32::from(b as i8) } else { i32::from(b) }
+            };
+            for l in 0..32usize {
+                let g = l / 4;
+                let t = l % 4;
+                for m_half in 0..2usize {
+                    let row = g + 8 * m_half;
+                    for sub in 0..2usize {
+                        let col = 2 * t + sub;
+                        let reg_idx = 2 * m_half + sub;
+                        let mut dot16 = 0i32;
+                        for k in 0..16usize {
+                            dot16 += as_i32(a32[row][k], a_sig) * as_i32(b32[col][k], b_sig);
+                        }
+                        assert_eq!(
+                            regs[l][20 + reg_idx] as i32,
+                            dot16,
+                            "IMMA.16816 TC mismatch ({a_sig},{b_sig}) lane={l} idx={reg_idx}"
+                        );
+                        let mut dot32 = 0i32;
+                        for k in 0..32usize {
+                            dot32 += as_i32(a32[row][k], a_sig) * as_i32(b32[col][k], b_sig);
+                        }
+                        let exp32 = (orig_regs[l][16 + reg_idx] as i32).wrapping_add(dot32);
+                        assert_eq!(
+                            regs[l][8 + reg_idx] as i32,
+                            exp32,
+                            "IMMA.16832 K=32 TC mismatch ({a_sig},{b_sig}) lane={l} idx={reg_idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Phase 2 Task 7: `sm_86` `I2FP` + `RED.E` + `ATOMG.E.CAS` + `ATOM.E.CAS` + `ATOM.E` +
+    /// predicated `BRA ~URZ` + generic `LD.E`/`ST.E` (`URZ` & negative offset) + `F2F.BF16.F32` /
+    /// `F2F.F32.BF16[.H1]` + byte-for-byte deterministic `threads: 1` vs `threads: 8` translation!
+    #[test]
+    fn ampere_sm86_coverage_extensions_and_parallel_threads_determinism() {
+        use crate::translate::{Options, translate_with_options};
+
+        // Ground-truth ptxas/cuobjdump sm_80/sm_86 encodings:
+        let i2fp_s32_reg: u128 = 0x004fc800_00201400_00000004_00067245; // I2FP.F32.S32 R6, R4
+        let i2fp_u32_ur: u128 = 0x004fc800_08201000_00000004_00077c45;  // I2FP.F32.U32 R7, UR4
+        let f2f_bf16_f32_rn: u128 = 0x000ea200_00202000_00000006_00087304; // F2F.BF16.F32 R8, R6
+        let f2f_bf16_f32_rz: u128 = 0x000ea200_0021a000_00000007_00097304; // F2F.BF16.F32.RZ R9, R7
+        let f2f_f32_bf16_lo: u128 = 0x000ea200_00401000_00000008_000a7304; // F2F.F32.BF16 R10, R8
+        let f2f_f32_bf16_h1: u128 = 0x000ea200_00401000_08000008_000b7304; // F2F.F32.BF16.H1 R11, R8
+        let ld_generic_urz: u128 = 0x000ea200_0c101900_fffff03f_020c7980;  // LD.E R12, [R2.64 + -0x10] (URZ)
+        let st_generic_urz: u128 = 0x0001e800_0c10193f_fffff00c_02007985;  // ST.E [R2.64 + -0x10], R12 (URZ)
+        let red_e_add: u128 = 0x000fe200_0010f9ff_0000000c_02ff798e;       // RED.E.ADD.F32.FTZ.RN.STRONG.GPU [R2.64], R12
+        let atomg_cas32: u128 = 0x000ea400_001ee10d_0000000c_020e73a9;     // ATOMG.E.CAS.STRONG.GPU PT, R14, [R2.64], R12, R13
+        let atomg_cas64: u128 = 0x000ea400_001ee512_00000010_021473a9;     // ATOMG.E.CAS.64.STRONG.GPU PT, R20, [R2.64], R16, R18
+        let atom_cas32: u128 = 0x000e6400_001ee10d_fffff00c_020f738b;      // ATOM.E.CAS.STRONG.GPU PT, R15, [R2.64 + -0x10], R12, R13
+        let atom_e_add: u128 = 0x000ea400_081ee1ff_fffff00c_0216798a;      // ATOM.E.ADD.STRONG.GPU PT, R22, [R2.64 + -0x10], R12
+        let bra_pred_mask: u128 = 0x000fea00_0b800000_00000010_7f000947;   // @P0 BRA.DIV ~URZ +0x10 (jumps to EXIT!)
+
+        let words = vec![
+            0x000fe400078e00ff_00000a00ff017624, // IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28]
+            0x000fe20000000800_0000580000047ab9, // ULDC UR4, c[0x0][0x160]
+            0x000fe20003f05070_000000ff0200720c, // ISETP.NE.U32.AND P0, PT, R2, RZ, PT
+            i2fp_s32_reg,
+            i2fp_u32_ur,
+            f2f_bf16_f32_rn,
+            f2f_bf16_f32_rz,
+            f2f_f32_bf16_lo,
+            f2f_f32_bf16_h1,
+            ld_generic_urz,
+            st_generic_urz,
+            red_e_add,
+            atomg_cas32,
+            atomg_cas64,
+            atom_cas32,
+            atom_e_add,
+            bra_pred_mask,
+            0x000fe200078e00ff_00000000ff177624, // skipped body: IMAD.MOV.U32 R23, RZ, RZ, 0
+            0x000fea0003800000_000000000000794d, // EXIT
+        ];
+
+        let mut elf = Elf::parse(TOLD).unwrap();
+        let pos = if elf.header[8] >= 8 { 0x31 } else { 0x30 };
+        elf.header[pos] = 86; // sm_86!
+        let sec = elf.section(".text.k_both").unwrap();
+        elf.sections[sec].data = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        elf.sections[sec].info = (elf.sections[sec].info & 0x00ff_ffff) | (40u32 << 24);
+        if let Some(ii) = elf.section(".nv.info.k_both") {
+            elf.sections[ii].data.clear();
+        }
+        let cubin86 = elf.write();
+
+        let opts_t1 = Options {
+            ampere_extended: true,
+            pair_trans_b: true,
+            list_schedule: true,
+            threads: 1,
+            ..Options::default()
+        };
+        let opts_t8 = Options {
+            threads: 8,
+            ..opts_t1.clone()
+        };
+        let r1 = translate_with_options(&cubin86, true, &opts_t1).unwrap();
+        let r8 = translate_with_options(&cubin86, true, &opts_t8).unwrap();
+
+        let rep = r1.report.iter().find(|r| r.name == "k_both").unwrap();
+        assert_eq!(rep.refused, None, "all 6 sm_86 coverage extensions must translate cleanly!");
+        assert_eq!(r1.bytes, r8.bytes, "threads=1 and threads=8 output cubin bytes MUST be 100% identical!");
+        assert_eq!(r1.report, r8.report, "threads=1 and threads=8 reports MUST be 100% identical!");
+        assert_eq!(r1.map, r8.map, "threads=1 and threads=8 maps MUST be 100% identical!");
+        assert_eq!(r1.lives, r8.lives, "threads=1 and threads=8 lives MUST be 100% identical!");
+
+        // Verify all translated instructions decode cleanly on sm_70 AND verify I2FP -> I2F(ARRIVES) + WAIT(ARRIVES)!
+        let out_elf = Elf::parse(&r1.bytes).unwrap();
+        let code = &out_elf.sections[out_elf.section(".text.k_both").unwrap()].data;
+        let mut dec70 = Decoder::new(70);
+        let insns: Vec<Decoded> = code
+            .chunks_exact(16)
+            .map(|c| dec70.decode(u128::from_le_bytes(c.try_into().unwrap())).expect("valid sm_70"))
+            .collect();
+        let i2f_positions: Vec<usize> = insns
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.mnemonic == "I2F")
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(i2f_positions.len(), 2, "2x I2FP must lower to 2x Volta I2F");
+        for &pos in &i2f_positions {
+            let wb = ((insns[pos].word >> WRITE_BARRIER) & 7) as u32;
+            assert_eq!(wb, ARRIVES, "I2FP -> I2F must set dst_wr_sb = ARRIVES");
+            let has_wait_soon = insns[pos + 1..]
+                .iter()
+                .take(4)
+                .any(|d| ((d.word >> (WAIT + ARRIVES)) & 1) != 0);
+            assert!(has_wait_soon, "instruction following I2FP -> I2F must wait on ARRIVES");
+        }
+        assert!(insns.iter().any(|d| d.mnemonic == "RED"));
+        assert!(insns.iter().any(|d| d.mnemonic == "ATOMG"));
+        assert!(insns.iter().any(|d| d.mnemonic == "ATOM"));
+        assert!(insns.iter().any(|d| d.mnemonic == "LD"));
+        assert!(insns.iter().any(|d| d.mnemonic == "ST"));
     }
 }

@@ -65,11 +65,11 @@ pub(super) struct Plan<'a> {
     pub(super) targets: HashSet<&'a str>,
     /// Unshadowed 16-bit registers with one unconditional constant definition.
     pub(super) constants16: HashMap<&'a str, u32>,
-    /// 32-bit registers that hold one of two numbers wherever they are read: the only statement of
-    /// the function that writes them is an unguarded `selp` of two integers, and the body declares
-    /// them once. Triton says so how much of the source of a `cp.async` is read
-    /// (`selp.b32 %r47, 16, 0, %p2;`).
-    pub(super) choices: HashMap<&'a str, [u32; 2]>,
+    /// 32-bit registers that hold one of a small set of numbers wherever they are read: the only
+    /// statement of the function that writes them is an unguarded `selp` of integer literals, zero
+    /// registers, or other registers in this map, and the body declares them once. Triton says so
+    /// how much of the source of a `cp.async` is read (`selp.b32 %r47, 16, 0, %p2;`, or chained).
+    pub(super) choices: HashMap<&'a str, Vec<u32>>,
     /// Products of packed BF16 FMAs whose sums are exactly representable.
     pub(super) exact_bf16_sums: HashMap<usize, super::known_bits::ExactSum<'a>>,
     /// Registers written by `movmatrix`: their layout is transposed, not suitable for the chain
@@ -231,7 +231,7 @@ impl<'a> Plan<'a> {
         let mut set_to_ones: Vec<&str> = Vec::new();
         let mut constants16 = Vec::new();
         let mut constants32 = Vec::new();
-        let mut choices = Vec::new();
+        let mut selp_defs: Vec<(&'a str, &'a str, &'a str)> = Vec::new();
         let mut literals: Vec<&str> = Vec::new();
         let packed_fma = text.contains("fma.rn.bf16x2");
         let mut plan = Plan::default();
@@ -314,10 +314,8 @@ impl<'a> Plan<'a> {
                         }
                     }
                     ("selp.b32" | "selp.u32" | "selp.s32", [register, first, second, _]) => {
-                        if let Some(name) = scan::register(register)
-                            && let (Some(first), Some(second)) = (integer(first), integer(second))
-                        {
-                            choices.push((name, [first, second]));
+                        if let Some(name) = scan::register(register) {
+                            selp_defs.push((name, first, second));
                         }
                     }
                     _ => {}
@@ -449,10 +447,47 @@ impl<'a> Plan<'a> {
             .into_iter()
             .filter(|(name, _)| written_once(name) && declarations.width(name) == Some(16))
             .collect();
-        plan.choices = choices
+        let selp_candidates: Vec<(&'a str, &'a str, &'a str)> = selp_defs
             .into_iter()
-            .filter(|(name, _)| written_once(name) && declarations.width(name) == Some(32))
+            .filter(|&(name, _, _)| written_once(name) && declarations.width(name) == Some(32))
             .collect();
+        let choice_arm =
+            |op: &str, choices: &HashMap<&'a str, Vec<u32>>, zeros: &HashSet<&'a str>| -> Option<Vec<u32>> {
+                if let Some(v) = integer(op) {
+                    Some(vec![v])
+                } else if let Some(reg) = scan::register(op) {
+                    if zeros.contains(reg) {
+                        Some(vec![0])
+                    } else {
+                        choices.get(reg).cloned()
+                    }
+                } else {
+                    None
+                }
+            };
+        loop {
+            let mut added = false;
+            for &(name, first, second) in &selp_candidates {
+                if plan.choices.contains_key(name) {
+                    continue;
+                }
+                if let (Some(mut v1), Some(v2)) = (
+                    choice_arm(first, &plan.choices, &plan.zeros),
+                    choice_arm(second, &plan.choices, &plan.zeros),
+                ) {
+                    v1.extend(v2);
+                    v1.sort_unstable();
+                    v1.dedup();
+                    if v1.len() <= 8 {
+                        plan.choices.insert(name, v1);
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
         if packed_fma {
             // Only unshadowed registers with one unconditional write retain constants across labels.
             let constants = constants32
@@ -558,7 +593,7 @@ impl<'a> Plan<'a> {
                     b,
                     c,
                     ..
-                }) if options.bf16_ptx_tc && options.pairs && options.aligned_rows => {
+                }) if (options.bf16_ptx_tc || options.bf16_fast_tc) && options.pairs => {
                     plan.plain.extend(c);
                     bf16_products.push((index, a, b));
                 }
@@ -769,7 +804,13 @@ impl<'a> Plan<'a> {
         // Pairs of products (`pairs`): planned before chains so K-unrolled paired loops (e.g.
         // Triton BLOCK_K=32 with two m16n8k16 per accumulator) stay paired (0 in-loop shuffles,
         // 100% bit-exact) rather than paying chain start/end shuffles every iteration.
-        if options.pairs && (options.aligned_rows || options.int8_tc || options.bf16_ptx_tc) {
+        if options.pairs
+            && (options.aligned_rows
+                || options.int8_tc
+                || options.bf16_ptx_tc
+                || options.bf16_fast_tc
+                || options.pair_trans_b)
+        {
             let clean = |name: &str| declarations.width(name) == Some(32) && !shadowed(name);
             let uniform: HashSet<&str> = literals.into_iter().filter(|name| written_once(name)).collect();
             plan.pairs = super::pairs::plan(text, items, &plan, &clean, &uniform, options, whole_entry);
@@ -947,6 +988,15 @@ impl<'a> Plan<'a> {
             const DEFER_MIN: usize = 8;
             let mut uses: HashMap<(Form, Vec<&'a str>), Vec<usize>> = HashMap::new();
             for (&mma_idx, pair) in &plan.pairs.second {
+                let exec_idx = if plan.pairs.bf16_group_member.contains(&mma_idx) {
+                    plan.pairs
+                        .bf16_groups
+                        .iter()
+                        .find_map(|(&anchor, grp)| grp.contains(&mma_idx).then_some(anchor))
+                        .unwrap_or(mma_idx)
+                } else {
+                    mma_idx
+                };
                 for (f, ((a_half, (&bx, &by)), &trans)) in pair
                     .a
                     .chunks(2)
@@ -957,11 +1007,11 @@ impl<'a> Plan<'a> {
                     if pair.a_from_ld[f] {
                         uses.entry((Form::QRows, vec![a_half[0], a_half[1]]))
                             .or_default()
-                            .push(mma_idx);
+                            .push(exec_idx);
                     }
                     if pair.b_from_ld[f] {
                         let col_form = if trans { Form::QTransCols } else { Form::QCols };
-                        uses.entry((col_form, vec![bx, by])).or_default().push(mma_idx);
+                        uses.entry((col_form, vec![bx, by])).or_default().push(exec_idx);
                     }
                 }
             }

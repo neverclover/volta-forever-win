@@ -1,7 +1,7 @@
 //! Return addresses: find the MOV instructions in the translated code that hold return
 //! addresses or jump-table entries, and rewrite them once the new offsets are known.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::decode::{Kind, LETTER_R};
 use crate::generated::fields::*;
@@ -17,6 +17,7 @@ pub(super) fn return_addresses(
     items: &mut [Item],
     targets: &[u64],
     fd: &FuncData,
+    reloc_origins: &HashSet<usize>,
 ) -> Result<Vec<(u32, Vec<u64>)>, Refused> {
     let src = &fd.src;
     let mut relocate: Vec<(u32, Vec<u64>)> = Vec::new();
@@ -135,6 +136,12 @@ pub(super) fn return_addresses(
             };
             fixups.push((chosen, (16 * origin + 16) as u64));
         } else if d_name.starts_with("call_abs") {
+            if reloc_origins.contains(&origin) {
+                // Direct `CALL.ABS` with ELF `R_CUDA_ABS47_34` entry relocation; its return PC
+                // is carried by paired `SHT_RELA` `R_CUDA_ABS32_LO/HI_32` relocations remapped
+                // via `tr.new_of` rather than an inline `LEPC + IADD3` sequence.
+                continue;
+            }
             // Through a register: LEPC + IADD3 + two MOVs
             let lepc = (k.saturating_sub(15)..k)
                 .rev()

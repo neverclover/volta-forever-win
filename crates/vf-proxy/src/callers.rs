@@ -115,9 +115,51 @@ fn unload_count() -> u64 {
 }
 
 #[cfg(windows)]
+static WIN_DLL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+unsafe extern "system" fn win_dll_notification_cb(
+    _reason: u32,
+    _data: *const c_void,
+    _context: *mut c_void,
+) {
+    WIN_DLL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn win_dll_notifier_active() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type LdrRegisterDllNotificationFn = unsafe extern "system" fn(
+            flags: u32,
+            notification_function: unsafe extern "system" fn(u32, *const c_void, *mut c_void),
+            context: *mut c_void,
+            cookie: *mut *mut c_void,
+        ) -> i32;
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if ntdll.is_null() {
+                return false;
+            }
+            let Some(sym) = GetProcAddress(ntdll, c"LdrRegisterDllNotification".as_ptr().cast()) else {
+                return false;
+            };
+            let register: LdrRegisterDllNotificationFn = std::mem::transmute(sym);
+            let mut cookie: *mut c_void = std::ptr::null_mut();
+            register(0, win_dll_notification_cb, std::ptr::null_mut(), &mut cookie) == 0
+        }
+    })
+}
+
+#[cfg(windows)]
 fn unload_count() -> u64 {
-    // Windows module list fingerprint: count + XOR of loaded HMODULE bases so cache invalidates
-    // if modules are unloaded or reloaded at another address.
+    // Fast path: zero-syscall atomic epoch incremented by ntdll LdrRegisterDllNotification
+    // whenever any DLL is loaded or unloaded in the process.
+    if win_dll_notifier_active() {
+        return WIN_DLL_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    }
+    // Fallback: EnumProcessModules fingerprint.
     use std::hash::Hasher;
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
@@ -919,23 +961,48 @@ fn fat_binary_sections(file: &[u8]) -> Vec<&[u8]> {
         let num_sections = u16_at(pe.checked_add(6)?)? as usize;
         let opt_size = u16_at(pe.checked_add(20)?)? as usize;
         let sec_table = pe.checked_add(24)?.checked_add(opt_size)?;
-        let mut found = Vec::new();
+        let mut nv_found = Vec::new();
+        let mut rdata_found = Vec::new();
         for i in 0..num_sections {
             let s = sec_table.checked_add(i.checked_mul(40)?)?;
             let raw_name = file.get(s..s.checked_add(8)?)?;
             let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
             let raw_size = u32_at(s.checked_add(16)?)? as usize;
             let raw_ptr = u32_at(s.checked_add(20)?)? as usize;
-            if matches!(
-                name,
-                b".nv_fatb" | b".nv_fat" | b"__nv_rel" | b".nvFatBi" | b".rdata"
-            ) {
+            if matches!(name, b".nv_fatb" | b".nv_fat" | b"__nv_rel" | b".nvFatBi") {
                 if let Some(slice) = file.get(raw_ptr..raw_ptr.checked_add(raw_size)?) {
-                    found.push(slice);
+                    nv_found.push(slice);
                 }
+            } else if name == b".rdata"
+                && let Some(slice) = file.get(raw_ptr..raw_ptr.checked_add(raw_size)?)
+            {
+                rdata_found.push(slice);
             }
         }
-        Some(found)
+        if !nv_found.is_empty() {
+            return Some(nv_found);
+        }
+        // Only scan large `.rdata` (> 4 MiB) if the PE actually imports a CUDA DLL, avoiding
+        // 100+ MB brute-force scans over pure CPU libraries such as `torch_cpu.dll`.
+        let rdata_bytes: usize = rdata_found.iter().map(|s| s.len()).sum();
+        if rdata_bytes <= 4 * 1024 * 1024 {
+            return Some(rdata_found);
+        }
+        let imports_cuda = dynamic_names(file).is_some_and(|names| {
+            names.needed.iter().any(|dll| {
+                dll == b"nvcuda.dll"
+                    || dll.starts_with(b"cudart")
+                    || dll.starts_with(b"cublas")
+                    || dll.starts_with(b"cudnn")
+                    || dll.starts_with(b"cufft")
+                    || dll.starts_with(b"curand")
+                    || dll.starts_with(b"cusparse")
+                    || dll.starts_with(b"cusolver")
+                    || dll.starts_with(b"nvrtc")
+                    || dll.starts_with(b"nvjitlink")
+            })
+        });
+        Some(if imports_cuda { rdata_found } else { Vec::new() })
     };
     parse().unwrap_or_default()
 }

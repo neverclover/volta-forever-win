@@ -18,10 +18,34 @@ use super::{
     trap_message_name,
 };
 
+pub(super) struct PendingCpStore {
+    pub(super) guard: String,
+    pub(super) guard_reg: Option<String>,
+    pub(super) shape: String,
+    pub(super) to_base: String,
+    pub(super) to_off: u32,
+    pub(super) list: String,
+}
+
+pub(super) struct ActiveInt8Chain {
+    pub(super) acc: [String; 8],
+    pub(super) base_zero: [bool; 8],
+    pub(super) units_used: u32,
+}
+
+fn is_control_flow(opcode: &str) -> bool {
+    matches!(
+        opcode.split('.').next(),
+        Some("bra" | "brx" | "ret" | "exit" | "trap" | "call")
+    )
+}
+
 pub(super) struct Body<'a> {
     pub(super) text: &'a str,
     /// The rewritten body without its outer braces, up to `copied` in `text`.
     pub(super) out: String,
+    /// Out-of-line cold slow-path blocks emitted immediately before the function's closing `}`.
+    pub(super) cold_out: String,
     pub(super) copied: usize,
     /// The next generated line starts where the replaced statement started.
     pub(super) first_line: bool,
@@ -94,6 +118,25 @@ pub(super) struct Body<'a> {
     /// program get it only where an open chain would end: before a statement that names one of
     /// them, before a branch, at a label, at the bounds of a scope, at the end of the body.
     pub(super) kept_halves: BTreeMap<[String; 2], Vec<String>>,
+    /// Paired `.f16`-accumulator (`PairKind::Fp16Half`) registers kept open in Volta `m8n8k4`
+    /// `{v0, v1, v2, v3}` layout across consecutive K-steps in a basic block.
+    pub(super) kept_q_halves: BTreeMap<[String; 4], [String; 4]>,
+    /// Paired `INT8` (`PairKind::Int8`) accumulators kept open in exact FP32 `{fx0..fx3, fy0..fy3}`
+    /// across up to `K <= 1024` (`s8*s8`) or `K <= 256` (`u8`) within a basic block.
+    pub(super) active_int8_chains: BTreeMap<[String; 8], ActiveInt8Chain>,
+    /// Total distinct `(dx, dy)` INT8 pairs in the function, used to bound simultaneously open chains.
+    pub(super) distinct_int8_pairs: usize,
+    /// Active 2-slot cache keys for `Form::QColsByte` (`<= 16` live registers).
+    pub(super) q_cols_byte_slots: Vec<Key>,
+    /// Active bounded cache keys for `Form::QRowsByte`.
+    pub(super) q_rows_byte_slots: Vec<Key>,
+    /// Count of cached `Form::QBf16Fast` entries in the current basic block.
+    pub(super) q_bf16_fast_count: usize,
+    /// Count of cached `Form::Bf16Fast` entries in the current basic block.
+    pub(super) bf16_fast_count: usize,
+    /// Deferred `st.shared` instructions from batched `cp.async` loads (up to 4 in flight).
+    pub(super) pending_cp_stores: Vec<PendingCpStore>,
+    pub(super) pending_cp_kind: Option<(u32, bool)>,
     /// The index of the item being processed, for chain detection.
     pub(super) current_index: usize,
     /// The forms of the instructions replaced by a reported trap, in the order of the body.
@@ -229,6 +272,48 @@ impl<'a> Body<'a> {
         self.remembered.insert(key, values.to_vec());
     }
 
+    /// Evict a specific cached `Form` entry from `remembered`.
+    pub(super) fn forget_key(&mut self, key: &Key) {
+        self.remembered.remove(key);
+        self.q_cols_byte_slots.retain(|k| k != key);
+        self.q_rows_byte_slots.retain(|k| k != key);
+    }
+
+    /// Emit instructions into the out-of-line `cold_out` buffer (placed at function end),
+    /// preserving the hot path's `first_line`, `shuffles`, and `remembered` state.
+    pub(super) fn with_cold(&mut self, f: impl FnOnce(&mut Self)) {
+        std::mem::swap(&mut self.out, &mut self.cold_out);
+        let saved_first_line = self.first_line;
+        let saved_shuffles = self.shuffles;
+        let saved_remembered = self.remembered.clone();
+        let saved_dependents = self.dependents.clone();
+        self.first_line = false;
+        self.shuffles = 0;
+        f(self);
+        self.remembered = saved_remembered;
+        self.dependents = saved_dependents;
+        self.shuffles = saved_shuffles;
+        self.first_line = saved_first_line;
+        std::mem::swap(&mut self.out, &mut self.cold_out);
+    }
+
+    /// Emit all queued `st.shared` instructions from a batched `cp.async` group.
+    pub(super) fn flush_pending_cp_stores(&mut self) {
+        self.pending_cp_kind = None;
+        let stores = std::mem::take(&mut self.pending_cp_stores);
+        for s in stores {
+            emit!(
+                self,
+                "{}st.shared{}.u32 [{}+{}], {};",
+                s.guard,
+                s.shape,
+                s.to_base,
+                s.to_off,
+                s.list
+            );
+        }
+    }
+
     /// Register `name` gets a new value: forget what was derived from the old one.
     pub(super) fn written(&mut self, name: &str) {
         self.all_ones.remove(name);
@@ -237,6 +322,8 @@ impl<'a> Body<'a> {
             for key in keys {
                 self.remembered.remove(&key);
             }
+            self.q_cols_byte_slots.retain(|k| self.remembered.contains_key(k));
+            self.q_rows_byte_slots.retain(|k| self.remembered.contains_key(k));
         }
     }
 
@@ -270,6 +357,10 @@ impl<'a> Body<'a> {
     pub(super) fn label(&mut self) {
         self.remembered.clear();
         self.dependents.clear();
+        self.q_cols_byte_slots.clear();
+        self.q_rows_byte_slots.clear();
+        self.q_bf16_fast_count = 0;
+        self.bf16_fast_count = 0;
         self.all_ones.clear();
         self.zeros.clear();
         self.deferred_addr.clear();
@@ -313,6 +404,129 @@ impl<'a> Body<'a> {
         d
     }
 
+    fn emit_before_stmt(&mut self, range_start: usize, f: impl FnOnce(&mut Self)) {
+        self.out.push_str(&self.text[self.copied..range_start]);
+        self.copied = range_start;
+        self.first_line = true;
+        f(self);
+        if !self.first_line {
+            self.out.push_str("\n\t");
+            self.first_line = true;
+        }
+    }
+
+    fn flush_before_statement(&mut self, range_start: usize, opcode: &str, operands: &str) {
+        let flush_cp = !self.pending_cp_stores.is_empty() && !opcode.starts_with("cp.async.") && {
+            let shared_read = opcode.starts_with("ldmatrix.")
+                || opcode.starts_with("wmma.load.")
+                || (opcode.starts_with("ld.")
+                    && !opcode
+                        .split('.')
+                        .any(|w| matches!(w, "global" | "local" | "param" | "const")));
+            is_control_flow(opcode)
+                || opcode == ".reg"
+                || super::may_change_shared(opcode)
+                || shared_read
+                || scan::names(first_operand(operands)).any(|n| {
+                    self.pending_cp_stores
+                        .iter()
+                        .any(|s| s.to_base == n || s.guard_reg.as_deref() == Some(n))
+                })
+        };
+
+        let mut q_half_to_flush: Vec<[String; 4]> = Vec::new();
+        let mut i8_to_flush: Vec<[String; 8]> = Vec::new();
+        if !self.kept_q_halves.is_empty() || !self.active_int8_chains.is_empty() {
+            if is_control_flow(opcode) || opcode == ".reg" {
+                q_half_to_flush.extend(self.kept_q_halves.keys().cloned());
+                i8_to_flush.extend(self.active_int8_chains.keys().cloned());
+            } else if self.plan.pairs.first.contains(&self.current_index)
+                || self.plan.pairs.bf16_group_member.contains(&self.current_index)
+            {
+                // Handled at the partner or coalesced group anchor.
+            } else if let Some(pair) = self.plan.pairs.second.get(&self.current_index) {
+                let mut keep_q: Option<[String; 4]> = None;
+                let mut keep_i8: Option<[String; 8]> = None;
+                let mut touched: HashSet<&str> = HashSet::new();
+                let mut add_pair_regs = |p: &super::pairs::Pair<'a>| {
+                    touched.extend(p.x.iter().chain(&p.y).copied());
+                    touched.extend(p.cx.iter().chain(&p.cy).copied());
+                    touched.extend(p.a.iter().chain(&p.bx).chain(&p.by).copied());
+                };
+                if let Some(grp) = self.plan.pairs.bf16_groups.get(&self.current_index) {
+                    for &member_idx in grp {
+                        if let Some(mp) = self.plan.pairs.second.get(&member_idx) {
+                            add_pair_regs(mp);
+                        }
+                    }
+                } else {
+                    add_pair_regs(pair);
+                    if pair.kind == super::pairs::PairKind::Fp16Half && pair.cx == pair.x && pair.cy == pair.y {
+                        keep_q = Some([
+                            pair.x[0].to_string(),
+                            pair.x[1].to_string(),
+                            pair.y[0].to_string(),
+                            pair.y[1].to_string(),
+                        ]);
+                    } else if matches!(
+                        pair.kind,
+                        super::pairs::PairKind::Int8 { satfinite, .. } if !satfinite || self.options.fast_int8_sat
+                    ) && pair.cx == pair.x
+                        && pair.cy == pair.y
+                    {
+                        keep_i8 = Some(std::array::from_fn(|i| {
+                            if i < 4 {
+                                pair.x[i].to_string()
+                            } else {
+                                pair.y[i - 4].to_string()
+                            }
+                        }));
+                    }
+                }
+                q_half_to_flush.extend(
+                    self.kept_q_halves
+                        .keys()
+                        .filter(|k| keep_q.as_ref() != Some(*k) && k.iter().any(|r| touched.contains(r.as_str())))
+                        .cloned(),
+                );
+                i8_to_flush.extend(
+                    self.active_int8_chains
+                        .keys()
+                        .filter(|k| keep_i8.as_ref() != Some(*k) && k.iter().any(|r| touched.contains(r.as_str())))
+                        .cloned(),
+                );
+            } else {
+                let named: HashSet<&str> = scan::names(operands).collect();
+                q_half_to_flush.extend(
+                    self.kept_q_halves
+                        .keys()
+                        .filter(|k| k.iter().any(|r| named.contains(r.as_str())))
+                        .cloned(),
+                );
+                i8_to_flush.extend(
+                    self.active_int8_chains
+                        .keys()
+                        .filter(|k| k.iter().any(|r| named.contains(r.as_str())))
+                        .cloned(),
+                );
+            }
+        }
+
+        if flush_cp || !q_half_to_flush.is_empty() || !i8_to_flush.is_empty() {
+            self.emit_before_stmt(range_start, |body| {
+                if flush_cp {
+                    body.flush_pending_cp_stores();
+                }
+                for key in q_half_to_flush {
+                    body.q_half_end_one(key);
+                }
+                for key in i8_to_flush {
+                    body.int8_chain_end_one(key);
+                }
+            });
+        }
+    }
+
     /// Replace the statement at `range` if it is one this module rewrites. `followed`: an instruction
     /// comes after it in its block. The registers of pairs it reads are in Turing's layout while it
     /// runs (`Plan::pairs`).
@@ -324,6 +538,7 @@ impl<'a> Body<'a> {
         operands: &str,
         followed: bool,
     ) -> Result<(), Unsupported> {
+        self.flush_before_statement(range.start, opcode, operands);
         if let Some(registers) = self.plan.pairs.before.get(&self.current_index).cloned() {
             self.out.push_str(&self.text[self.copied..range.start]);
             self.copied = range.start;
@@ -391,6 +606,9 @@ impl<'a> Body<'a> {
             }
         }
         if later.is_some() {
+            if !self.pending_cp_stores.is_empty() {
+                self.emit_before_stmt(range.start, |body| body.flush_pending_cp_stores());
+            }
             self.reported_trap(range, opcode, operands);
             return Ok(());
         }
@@ -472,7 +690,11 @@ impl<'a> Body<'a> {
         self.first_line = true;
         match tensor {
             Some(Tensor::Copied) => {
-                self.nothing(followed);
+                if !self.pending_cp_stores.is_empty() {
+                    self.flush_pending_cp_stores();
+                } else {
+                    self.nothing(followed);
+                }
                 return Ok(());
             }
             Some(Tensor::Copy {
@@ -505,8 +727,10 @@ impl<'a> Body<'a> {
             _ => {}
         }
         self.split();
-        if self.plan.pairs.first.contains(&self.current_index) {
-            // Computed with its partner, further on.
+        if self.plan.pairs.first.contains(&self.current_index)
+            || self.plan.pairs.bf16_group_member.contains(&self.current_index)
+        {
+            // Computed with its partner or tile-guarded group, further on.
             self.counts.tensor += 1;
             return Ok(());
         }
