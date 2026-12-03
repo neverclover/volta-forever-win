@@ -26,7 +26,7 @@ def _volta_forever_triton():
     is_safe = os.environ.get("VF_SAFE") == "1"
     if not is_safe and sys.version_info >= (3, 9):
         if not os.environ.get("PYTORCH_CUDA_ALLOC_CONF"):
-            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:512"
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,garbage_collection_threshold:0.8"
         if os.environ.get("VF_TRITON_TC", "").strip() not in ("", "0") \
                 and not any(getattr(f, "volta_forever_triton", False) for f in sys.meta_path):
             sys.meta_path.insert(0, _volta_forever_Finder(here))

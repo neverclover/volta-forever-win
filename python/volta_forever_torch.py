@@ -1659,8 +1659,52 @@ def install_comfy_attention(attn_mod):
 
 _VF_LORA_GPU_CACHE_MAX = 512
 _VF_LORA_GPU_CACHE = collections.OrderedDict()
+_VF_LORA_GPU_CACHE_BYTES = [0]
 _VF_LORA_GPU_LOCK = threading.Lock()
 _VF_TEMP_LORA_TLS = threading.local()
+
+
+def _lora_cache_limits():
+    try:
+        max_mb = int(os.environ.get("VF_LORA_CACHE_MAX_MB", "384").strip())
+    except Exception:  # noqa: BLE001
+        max_mb = 384
+    try:
+        min_free_mb = int(os.environ.get("VF_LORA_CACHE_MIN_FREE_MB", "2304").strip())
+    except Exception:  # noqa: BLE001
+        min_free_mb = 2304
+    return max(0, max_mb) * 1024 * 1024, max(0, min_free_mb) * 1024 * 1024
+
+
+def _val_nbytes(val):
+    total = 0
+    if isinstance(val, tuple):
+        for t in val:
+            if hasattr(t, "numel") and hasattr(t, "element_size"):
+                total += int(t.numel()) * int(t.element_size())
+    elif hasattr(val, "numel") and hasattr(val, "element_size"):
+        total += int(val.numel()) * int(val.element_size())
+    return total
+
+
+_CUDA_TOTAL_MEM = {}
+
+
+def _cuda_avail_bytes(torch_mod, dev):
+    """Fast O(1) PyTorch-side VRAM headroom estimate with ZERO CUDA driver/WDDM sync."""
+    try:
+        if dev is None or getattr(dev, "type", None) != "cuda":
+            return 1 << 60
+        idx = 0 if dev.index is None else int(dev.index)
+        tot = _CUDA_TOTAL_MEM.get(idx)
+        if tot is None:
+            tot = int(torch_mod.cuda.get_device_properties(idx).total_memory)
+            _CUDA_TOTAL_MEM[idx] = tot
+        alloc = int(torch_mod.cuda.memory_allocated(idx))
+        # Reserve ~768 MiB for CUDA driver context + cuBLAS workspace
+        return max(0, tot - alloc - (768 * 1024 * 1024))
+    except Exception:  # noqa: BLE001
+        return 1 << 60
 
 
 def _temp_lora_state():
@@ -1675,31 +1719,82 @@ def _lora_cache_get(cache, ckey, ref_objs, is_lru=False):
     entry = cache.get(ckey)
     if entry is None:
         return None
-    refs, val = entry
+    refs, val, nbytes, _dev_s = entry
     if len(refs) == len(ref_objs) and all(r() is obj for r, obj in zip(refs, ref_objs)):
         if is_lru:
             cache.move_to_end(ckey)
         return val
     # Stale entry from GC'd tensor whose id() was reused: evict immediately.
     cache.pop(ckey, None)
+    if is_lru:
+        _VF_LORA_GPU_CACHE_BYTES[0] = max(0, _VF_LORA_GPU_CACHE_BYTES[0] - nbytes)
     return None
 
 
-def _lora_cache_put(cache, ckey, ref_objs, val, is_lru=False):
-    refs = tuple(weakref.ref(obj) for obj in ref_objs)
-    cache[ckey] = (refs, val)
+def _norm_dev_key(dev):
+    if dev is None:
+        return None
+    if getattr(dev, "type", None) == "cuda":
+        idx = dev.index
+        return "cuda:%d" % (0 if idx is None else int(idx))
+    return str(dev)
+
+
+def _lora_cache_put(cache, ckey, ref_objs, val, is_lru=False, torch_mod=None, dev=None):
+    nbytes = _val_nbytes(val)
+    dev_s = _norm_dev_key(dev) or ""
     if is_lru:
+        max_bytes, min_free_bytes = _lora_cache_limits()
+        if max_bytes <= 0 or nbytes > max_bytes:
+            return False
+        if torch_mod is not None and dev is not None and getattr(dev, "type", None) == "cuda":
+            avail = _cuda_avail_bytes(torch_mod, dev)
+            if avail < min_free_bytes:
+                # Reclaim oldest cached entries until headroom is safe, else skip caching.
+                freed = 0
+                while cache and (avail + freed) < min_free_bytes:
+                    _ok, old = cache.popitem(last=False)
+                    ob = old[2]
+                    _VF_LORA_GPU_CACHE_BYTES[0] = max(0, _VF_LORA_GPU_CACHE_BYTES[0] - ob)
+                    if old[3] == dev_s:
+                        freed += ob
+                if (avail + freed) < min_free_bytes:
+                    return False
+        old = cache.pop(ckey, None)
+        if old is not None:
+            _VF_LORA_GPU_CACHE_BYTES[0] = max(0, _VF_LORA_GPU_CACHE_BYTES[0] - old[2])
+        while cache and (len(cache) >= _VF_LORA_GPU_CACHE_MAX or (_VF_LORA_GPU_CACHE_BYTES[0] + nbytes) > max_bytes):
+            _ok, ev = cache.popitem(last=False)
+            _VF_LORA_GPU_CACHE_BYTES[0] = max(0, _VF_LORA_GPU_CACHE_BYTES[0] - ev[2])
+        refs = tuple(weakref.ref(obj) for obj in ref_objs)
+        cache[ckey] = (refs, val, nbytes, dev_s)
         cache.move_to_end(ckey)
-        while len(cache) > _VF_LORA_GPU_CACHE_MAX:
-            cache.popitem(last=False)
+        _VF_LORA_GPU_CACHE_BYTES[0] += nbytes
+        return True
+    refs = tuple(weakref.ref(obj) for obj in ref_objs)
+    cache[ckey] = (refs, val, nbytes, dev_s)
+    return True
 
 
-def _clear_lora_gpu_cache():
+def _clear_lora_gpu_cache(device=None):
+    freed = 0
+    dev_s = _norm_dev_key(device)
     with _VF_LORA_GPU_LOCK:
-        _VF_LORA_GPU_CACHE.clear()
+        if dev_s is None:
+            freed = _VF_LORA_GPU_CACHE_BYTES[0]
+            _VF_LORA_GPU_CACHE.clear()
+            _VF_LORA_GPU_CACHE_BYTES[0] = 0
+        else:
+            drop_keys = [k for k, v in _VF_LORA_GPU_CACHE.items() if v[3] == dev_s]
+            for k in drop_keys:
+                ev = _VF_LORA_GPU_CACHE.pop(k, None)
+                if ev is not None:
+                    freed += ev[2]
+                    _VF_LORA_GPU_CACHE_BYTES[0] = max(0, _VF_LORA_GPU_CACHE_BYTES[0] - ev[2])
     st = getattr(_VF_TEMP_LORA_TLS, "state", None)
     if st is not None:
         st[1].clear()
+    return freed
 
 
 def _logical_weight_shape(w):
@@ -1801,9 +1896,9 @@ def _apply_factorized_loras(out, x_act, loras):
 
     # Concatenate stacked LoRAs (>=2) into a single rank-sum(r) pair so out_2d is read/written ONCE
     # instead of N times (cuts LoRA HBM2 traffic N-fold, e.g. 4x on Krea 2 multi-LoRA workflows!).
+    import torch as _t
     tls_st = _temp_lora_state()
     if len(loras) >= 2:
-        import torch as _t
         ckey = tuple((id(m1), id(m2), float(sc)) for m1, m2, sc in loras) + (str(x_dev), x_dt)
         ref_objs = tuple(obj for m1, m2, _sc in loras for obj in (m1, m2))
         cached = None
@@ -1814,7 +1909,9 @@ def _apply_factorized_loras(out, x_act, loras):
             cached = _lora_cache_get(tls_st[1], ckey, ref_objs, is_lru=False)
         if cached is not None:
             d_cat, u_cat = cached
-        else:
+            _emit_addmm(d_cat, u_cat, 1.0)
+            return out
+        try:
             ds = []
             us = []
             for mat1, mat2, sc in loras:
@@ -1824,13 +1921,24 @@ def _apply_factorized_loras(out, x_act, loras):
                 us.append(u_i * sc if sc != 1.0 else u_i)
             d_cat = _t.cat(ds, dim=0).contiguous()
             u_cat = _t.cat(us, dim=1).contiguous()
+            del ds, us
             if use_cache:
                 with _VF_LORA_GPU_LOCK:
-                    _lora_cache_put(_VF_LORA_GPU_CACHE, ckey, ref_objs, (d_cat, u_cat), is_lru=True)
+                    _lora_cache_put(_VF_LORA_GPU_CACHE, ckey, ref_objs, (d_cat, u_cat), is_lru=True, torch_mod=_t, dev=x_dev)
             elif tls_st[0] > 0:
-                _lora_cache_put(tls_st[1], ckey, ref_objs, (d_cat, u_cat), is_lru=False)
-        _emit_addmm(d_cat, u_cat, 1.0)
-        return out
+                _lora_cache_put(tls_st[1], ckey, ref_objs, (d_cat, u_cat), is_lru=False, torch_mod=_t, dev=x_dev)
+            _emit_addmm(d_cat, u_cat, 1.0)
+            return out
+        except _t.OutOfMemoryError:
+            _clear_lora_gpu_cache(x_dev)
+            _t.cuda.empty_cache()
+            # Stream one LoRA at a time with minimal peak VRAM
+            for mat1, mat2, sc in loras:
+                d = mat2 if (mat2.device == x_dev and mat2.dtype == x_dt) else _mm.cast_to_device(mat2, x_dev, x_dt)
+                u = mat1 if (mat1.device == x_dev and mat1.dtype == x_dt) else _mm.cast_to_device(mat1, x_dev, x_dt)
+                _emit_addmm(d, u, sc)
+                del d, u
+            return out
 
     for mat1, mat2, sc in loras:
         if mat2.device == x_dev and mat2.dtype == x_dt and mat1.device == x_dev and mat1.dtype == x_dt:
@@ -1841,10 +1949,16 @@ def _apply_factorized_loras(out, x_act, loras):
             with _VF_LORA_GPU_LOCK:
                 cached = _lora_cache_get(_VF_LORA_GPU_CACHE, ckey, ref_objs, is_lru=True)
             if cached is None:
-                d = _mm.cast_to_device(mat2, x_dev, x_dt).contiguous()
-                u = _mm.cast_to_device(mat1, x_dev, x_dt).contiguous()
-                with _VF_LORA_GPU_LOCK:
-                    _lora_cache_put(_VF_LORA_GPU_CACHE, ckey, ref_objs, (d, u), is_lru=True)
+                try:
+                    d = _mm.cast_to_device(mat2, x_dev, x_dt).contiguous()
+                    u = _mm.cast_to_device(mat1, x_dev, x_dt).contiguous()
+                    with _VF_LORA_GPU_LOCK:
+                        _lora_cache_put(_VF_LORA_GPU_CACHE, ckey, ref_objs, (d, u), is_lru=True, torch_mod=_t, dev=x_dev)
+                except _t.OutOfMemoryError:
+                    _clear_lora_gpu_cache(x_dev)
+                    _t.cuda.empty_cache()
+                    d = _mm.cast_to_device(mat2, x_dev, x_dt)
+                    u = _mm.cast_to_device(mat1, x_dev, x_dt)
             else:
                 d, u = cached
         elif tls_st[0] > 0:
@@ -1854,7 +1968,7 @@ def _apply_factorized_loras(out, x_act, loras):
             if cached is None:
                 d = _mm.cast_to_device(mat2, x_dev, x_dt).contiguous()
                 u = _mm.cast_to_device(mat1, x_dev, x_dt).contiguous()
-                _lora_cache_put(tls_st[1], ckey, ref_objs, (d, u), is_lru=False)
+                _lora_cache_put(tls_st[1], ckey, ref_objs, (d, u), is_lru=False, torch_mod=_t, dev=x_dev)
             else:
                 d, u = cached
         else:
@@ -2184,22 +2298,66 @@ def _parse_h3_pipeline_split(num_blocks):
 
 
 def install_comfy_model_management(mm_mod):
-    """Zero-node-change Multi-GPU device routing for ComfyUI (disabled under VF_SAFE=1):
-    - VF_VAE_DEVICE=cuda:1  -> keeps VAE permanently on secondary GPU so UNet on cuda:0 is NEVER unloaded for decode!
-    - VF_CLIP_DEVICE=cuda:1 -> keeps CLIP/TextEncoder permanently on secondary GPU so editing prompts NEVER evicts UNet!
-    Falls back cleanly if the requested CUDA device index is unavailable (e.g. single-GPU launch).
+    """ComfyUI VRAM lifecycle & Zero-node-change Multi-GPU device routing (disabled under VF_SAFE=1):
+    1. Always hooks free_memory / soft_empty_cache so volta-forever's LoRA GPU cache is reclaimed
+       BEFORE ComfyUI partially unloads UNet weights or hits OOM across consecutive generations.
+    2. VF_VAE_DEVICE=cuda:1  -> keeps VAE permanently on secondary GPU so UNet on cuda:0 is NEVER unloaded for decode!
+    3. VF_CLIP_DEVICE=cuda:1 -> keeps CLIP/TextEncoder permanently on secondary GPU so editing prompts NEVER evicts UNet!
     """
     if os.environ.get("VF_SAFE") == "1":
         return
     if getattr(mm_mod, "_volta_forever_mm_installed", False):
         return
-    vae_dev_s = os.environ.get("VF_VAE_DEVICE", "").strip()
-    clip_dev_s = os.environ.get("VF_CLIP_DEVICE", "").strip()
-    if not vae_dev_s and not clip_dev_s:
-        return
     try:
         import torch as _t
     except Exception:  # noqa: BLE001
+        return
+
+    # 1. Hook free_memory & soft_empty_cache unconditionally so LoRA GPU cache NEVER causes OOM
+    #    or tricks ComfyUI into partially offloading resident UNet layers on Run 2+.
+    if hasattr(mm_mod, "free_memory"):
+        _orig_free_memory = mm_mod.free_memory
+
+        @functools.wraps(_orig_free_memory)
+        def _vf_free_memory(memory_required, device, *args, **kwargs):
+            if _VF_LORA_GPU_CACHE_BYTES[0] > 0:
+                freed = _clear_lora_gpu_cache(device)
+                if freed > 0 and _t.cuda.is_available():
+                    _t.cuda.empty_cache()
+            return _orig_free_memory(memory_required, device, *args, **kwargs)
+
+        mm_mod.free_memory = _vf_free_memory
+
+    if hasattr(mm_mod, "soft_empty_cache"):
+        _orig_soft_empty = mm_mod.soft_empty_cache
+
+        @functools.wraps(_orig_soft_empty)
+        def _vf_soft_empty_cache(force=False):
+            if _VF_LORA_GPU_CACHE_BYTES[0] > 0:
+                if force:
+                    _clear_lora_gpu_cache()
+                elif _t.cuda.is_available():
+                    _, min_free = _lora_cache_limits()
+                    for idx in range(_t.cuda.device_count()):
+                        dev_i = _t.device("cuda", idx)
+                        if _cuda_avail_bytes(_t, dev_i) < min_free:
+                            _clear_lora_gpu_cache(dev_i)
+            if _t.cuda.is_available() and _t.cuda.device_count() > 1:
+                for idx in range(_t.cuda.device_count()):
+                    try:
+                        _t.cuda.synchronize(idx)
+                    except Exception:  # noqa: BLE001
+                        pass
+            return _orig_soft_empty(force=force)
+
+        mm_mod.soft_empty_cache = _vf_soft_empty_cache
+
+    mm_mod._volta_forever_mm_installed = True
+
+    # 2. Optional Multi-GPU device routing (VF_VAE_DEVICE / VF_CLIP_DEVICE)
+    vae_dev_s = os.environ.get("VF_VAE_DEVICE", "").strip()
+    clip_dev_s = os.environ.get("VF_CLIP_DEVICE", "").strip()
+    if not vae_dev_s and not clip_dev_s:
         return
 
     def _parse_dev(spec):
@@ -2237,7 +2395,6 @@ def install_comfy_model_management(mm_mod):
             return clip_dev
         mm_mod.text_encoder_device = _vf_text_encoder_device
 
-    mm_mod._volta_forever_mm_installed = True
     sys.stderr.write(
         "[volta-forever] Dual-GPU Split ACTIVE: UNet=cuda:0 (100%% resident), CLIP=%s, VAE=%s\n"
         % (str(clip_dev) if clip_dev is not None else "default", str(vae_dev) if vae_dev is not None else "default")
@@ -2385,6 +2542,15 @@ def install_comfy_model_patcher(mp_mod):
 
     @functools.wraps(_orig_load)
     def _vf_load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False, **kwargs):
+        # Evict stale LoRA GPU cache immediately whenever LoRA patches change (add/remove/strength tweak)
+        # or whenever ComfyUI enters lowvram partial loading, preventing multi-run VRAM creep & OOM!
+        cur_puuid = getattr(self, "patches_uuid", None)
+        prev_puuid = getattr(self.model, "_vf_loaded_patches_uuid", None)
+        if _VF_LORA_GPU_CACHE_BYTES[0] > 0 and (cur_puuid != prev_puuid or lowvram_model_memory > 0):
+            if _clear_lora_gpu_cache(device_to) > 0 and _t.cuda.is_available():
+                _t.cuda.empty_cache()
+        self.model._vf_loaded_patches_uuid = cur_puuid
+
         dm = getattr(self.model, "diffusion_model", None)
         if dm is not None and type(dm).__name__ == "MiniMaxH3Model" and _t.cuda.device_count() >= 2:
             split = _parse_h3_pipeline_split(len(dm.blocks))
