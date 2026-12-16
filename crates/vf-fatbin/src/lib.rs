@@ -34,6 +34,10 @@ pub const FLAG_DEFLATE: u64 = 0x1000;
 pub const FLAG_LZ4: u64 = 0x2000;
 pub const FLAG_ZSTD: u64 = 0x8000;
 const FLAGS_COMPRESSION: u64 = FLAG_DEFLATE | FLAG_LZ4 | FLAG_ZSTD;
+/// The word at 0x02 of an entry header, in every entry that `fatbinary` 12.9 and 13.5 write.
+const ENTRY_VERSION: u16 = 0x0101;
+/// The flags of an entry of 64-bit code for a Linux host, as `fatbinary` writes them.
+const PLATFORM_FLAGS: u64 = 0x11;
 /// `sm_90a`-style variant of the architecture.
 pub const FLAG_VARIANT_A: u64 = 0x10_0000;
 /// `sm_100f`-style (family) variant of the architecture.
@@ -259,6 +263,38 @@ impl NewEntry {
             sm,
             version,
         )
+    }
+
+    /// An uncompressed ELF entry holding `cubin`, as `fatbinary` writes one: for the architecture
+    /// that the cubin's header names (`cubin_sm`), with content version (1, the cubin's ABI version),
+    /// for 64-bit code on a Linux host. `None` when `cubin` is not a cubin. (Of the architecture, only
+    /// the number is labelled: a CUDA 13 cubin's header does not tell `sm_90a` from `sm_90`.)
+    pub fn of_cubin(cubin: &[u8]) -> Option<NewEntry> {
+        let sm = cubin_sm(cubin)?;
+        let mut header = [0u8; ENTRY_MIN_HEADER];
+        header[..2].copy_from_slice(&KIND_ELF.to_le_bytes());
+        header[2..4].copy_from_slice(&ENTRY_VERSION.to_le_bytes());
+        header[4..8].copy_from_slice(&(ENTRY_MIN_HEADER as u32).to_le_bytes());
+        header[0x28..0x30].copy_from_slice(&PLATFORM_FLAGS.to_le_bytes());
+        let source = Entry {
+            header: &header,
+            stored: &[],
+        };
+        Some(Self::replace(&source, cubin.to_vec(), sm, (1, u16::from(cubin[8]))))
+    }
+
+    /// An uncompressed PTX entry holding `text`, for architecture `sm`, with PTX ISA version
+    /// `version`, for 64-bit code on a Linux host.
+    pub fn of_ptx(text: Vec<u8>, sm: u32, version: (u16, u16)) -> NewEntry {
+        let mut header = [0u8; ENTRY_MIN_HEADER];
+        header[2..4].copy_from_slice(&ENTRY_VERSION.to_le_bytes());
+        header[0x1c..0x20].copy_from_slice(&sm.to_le_bytes());
+        header[0x28..0x30].copy_from_slice(&PLATFORM_FLAGS.to_le_bytes());
+        let source = Entry {
+            header: &header,
+            stored: &[],
+        };
+        Self::from_ptx(text, sm, version, &source)
     }
 
     /// `entry` with a new uncompressed payload, for architecture `sm`, with content version
@@ -706,6 +742,31 @@ mod tests {
             summary(ALL_ZSTD),
             [(KIND_ELF, 75, true, (1, 8)), (KIND_PTX, 75, true, (9, 5))]
         );
+    }
+
+    /// A cubin and a text put in a container of their own are read back as they were given, labelled
+    /// as `fatbinary` labels them: the cubin by the architecture and ABI of its header.
+    #[test]
+    fn entries_of_a_cubin_and_a_text_read_back() {
+        let fat = parse(ELF75_PTX75_ZSTD).unwrap();
+        let cubin = fat.entries[0].payload().unwrap().into_owned();
+        let text = b".version 8.8\n.target sm_70\n.address_size 64\n".to_vec();
+        let built = build(&[
+            NewEntry::of_cubin(&cubin).unwrap(),
+            NewEntry::of_ptx(text.clone(), 70, (8, 8)),
+        ]);
+        assert_eq!(
+            summary(&built),
+            [(KIND_ELF, 75, false, (1, 8)), (KIND_PTX, 70, false, (8, 8))]
+        );
+        let back = parse(&built).unwrap();
+        assert_eq!(back.entries[0].payload().unwrap(), &cubin[..]);
+        assert_eq!(back.entries[1].payload().unwrap(), &text[..]);
+        // The same header words as the entries that `fatbinary` 13.5 wrote.
+        assert_eq!(back.entries[0].header[..8], fat.entries[0].header[..8]);
+        assert_eq!(back.entries[0].flags(), fat.entries[0].flags());
+        assert_eq!(back.entries[1].flags(), fat.entries[1].flags() & !FLAGS_COMPRESSION);
+        assert!(NewEntry::of_cubin(&text).is_none());
     }
 
     #[test]

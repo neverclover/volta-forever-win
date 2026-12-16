@@ -113,6 +113,8 @@ const TEMPORARY_NAMES: usize = 16;
 /// Upper bound on an uncompressed retargeted image read from `.p` (1 GiB): NCCL 2.30.7 produces
 /// ~248 MB of adapted PTX, so corrupt length prefixes cannot request multi-GiB allocations.
 const MAX_RETARGETED_IMAGE_BYTES: usize = 1024 * 1024 * 1024;
+/// The most an LZ4 block expands: each byte of a length adds at most 255 bytes of output.
+const LZ4_MOST_EXPANSION: usize = 255;
 
 /// Re-scan the directory at least every `LIMIT_SCAN_WRITES` writes even when accumulated bytes stay
 /// small, so long runs eventually observe external writers without scanning on every cache write.
@@ -499,8 +501,9 @@ fn enforce_limit(cs: &CacheState) -> u64 {
     }
     // Oldest first.
     entries.sort_by_key(|e| e.2);
+    let keep = cs.max_bytes - cs.max_bytes / 8;
     for (path, size, _) in &entries {
-        if total <= cs.max_bytes {
+        if total <= keep {
             break;
         }
         if std::fs::remove_file(path).is_ok() {
@@ -976,6 +979,11 @@ fn encode_translation(adapted: &vf_adapt::Adapted) -> Option<Vec<u8>> {
         return None;
     };
     let image = adapted.image.as_ref()?;
+    // What `decode_retargeted` would refuse is not written: it would be adapted again and written
+    // again at every start (and its length would not fit the stream's 32 bits above 4 GiB).
+    if image.len() > MAX_RETARGETED_IMAGE_BYTES {
+        return None;
+    }
     let compressed = lz4_flex::compress_prepend_size(image);
     let mut buf = Vec::with_capacity(compressed.len() + 256);
     put_usize(&mut buf, *entries);
@@ -1005,6 +1013,9 @@ fn decode_translation(data: &[u8]) -> Option<vf_adapt::Adapted> {
     let payload = data.get(pos..)?;
     let raw_len = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?) as usize;
     if raw_len > MAX_RETARGETED_IMAGE_BYTES {
+        return None;
+    }
+    if raw_len > (payload.len() - 4).saturating_mul(LZ4_MOST_EXPANSION) {
         return None;
     }
     let mut image = Vec::new();
@@ -1047,6 +1058,11 @@ pub(crate) fn encode_retargeted(adapted: &vf_adapt::Adapted) -> Option<Vec<u8>> 
         return None;
     };
     let image = adapted.image.as_ref()?;
+    // What `decode_retargeted` would refuse is not written: it would be adapted again and written
+    // again at every start (and its length would not fit the stream's 32 bits above 4 GiB).
+    if image.len() > MAX_RETARGETED_IMAGE_BYTES {
+        return None;
+    }
     let compressed = lz4_flex::compress_prepend_size(image);
     let mut buf = Vec::with_capacity(compressed.len() + 256);
     put_usize(&mut buf, *entries);
@@ -1116,6 +1132,9 @@ pub(crate) fn decode_retargeted(data: &[u8]) -> Option<vf_adapt::Adapted> {
     let payload = data.get(pos..)?;
     let raw_len = u32::from_le_bytes(payload.get(..4)?.try_into().ok()?) as usize;
     if raw_len > MAX_RETARGETED_IMAGE_BYTES {
+        return None;
+    }
+    if raw_len > (payload.len() - 4).saturating_mul(LZ4_MOST_EXPANSION) {
         return None;
     }
     let mut image = Vec::new();
@@ -1793,9 +1812,18 @@ mod tests {
         oversized[hdr_at..hdr_at + 4].copy_from_slice(&((MAX_RETARGETED_IMAGE_BYTES as u32) + 1).to_le_bytes());
         assert!(decode_retargeted(&oversized).is_none());
 
-        let mut max_u32 = encoded;
+        let mut max_u32 = encoded.clone();
         max_u32[hdr_at..hdr_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_retargeted(&max_u32).is_none());
+
+        // A length under the 1 GiB bound that this stream cannot reach (LZ4 expands 255 times at
+        // most) is refused by the bound, before anything is reserved: the stream is not looked at.
+        let stream = stream_len - 4;
+        let unreachable = (stream * LZ4_MOST_EXPANSION + 1) as u32;
+        assert!((unreachable as usize) < MAX_RETARGETED_IMAGE_BYTES);
+        let mut forged = encoded;
+        forged[hdr_at..hdr_at + 4].copy_from_slice(&unreachable.to_le_bytes());
+        assert!(decode_retargeted(&forged).is_none());
 
         // Empty retargeted image round-trips cleanly.
         let empty = vf_adapt::Adapted {
@@ -1836,6 +1864,41 @@ mod tests {
             scans <= 6,
             "expected periodic scans (<= 6 across 2000 writes), got {scans}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_cache_is_not_scanned_at_every_write() {
+        let dir = test_dir("maybelimit-full");
+        let uid = current_uid();
+        let max = 64 * 1024;
+        let cs = CacheState::new(dir.clone(), max, uid);
+        let payload = [0xCDu8; 512];
+        let write = |i: u128| {
+            let path = manifest_path(&cs, i + 1);
+            let written = atomic_write(&path, &payload, i + 1).unwrap();
+            maybe_enforce_limit(&cs, written);
+        };
+        // Fill it, then 2,000 more writes into the full cache.
+        for i in 0u128..200 {
+            write(i);
+        }
+        let before = cs.limit_scans.load(std::sync::atomic::Ordering::Relaxed);
+        for i in 200u128..2200 {
+            write(i);
+        }
+        let scans = cs.limit_scans.load(std::sync::atomic::Ordering::Relaxed) - before;
+        // An eighth of the limit is freed at a scan: 8 KiB, 16 writes of 512 bytes.
+        assert!(scans <= 200, "{scans} scans for 2,000 writes into a full cache");
+        let total: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum();
+        assert!(total <= max, "total {total} > {max}");
+        assert!(total >= max / 2, "the cache was emptied: {total}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

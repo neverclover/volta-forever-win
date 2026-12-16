@@ -1040,11 +1040,22 @@ pub unsafe fn verdict(handle: usize, device: Option<c_int>) -> Verdict {
         Some(device) => crate::hooks::device_needs_adapting(device),
         None => crate::hooks::context_needs_adapting(),
     };
+    // Whether the GPU where the handle is used takes the library's own code, which it keeps beside
+    // what replaces it (`images::OwnCode`); where that is not known (a process whose GPUs the driver
+    // did not list), as before issue #27: it is taken to.
+    let takes_own = |library: usize| {
+        let device = device.or_else(crate::hooks::current_device);
+        match device.and_then(crate::hooks::device_sm) {
+            Some(sm) => crate::images::takes_own_code(library, sm) != Some(false),
+            None => true,
+        }
+    };
     // A refusal of `library` (or a kernel of it without code): for the GPU where the handle is used,
-    // where the driver runs the library's own code for another GPU. (The module that the driver gives
-    // for a library in a context is known here only for a context on this GPU.)
+    // where the driver runs the library's own code for another GPU, and not where that GPU takes
+    // what the layer made (a Turing card beside the V100, for a cubin for sm_80). (The module that
+    // the driver gives for a library in a context is known here only for a context on this GPU.)
     let of_a_library = |library: usize, found: Option<Verdict>| match found {
-        Some(_) if !crate::lazy::is_lazy(library) && !on_this_gpu() => Verdict::AllowedHere,
+        Some(_) if !crate::lazy::is_lazy(library) && !on_this_gpu() && takes_own(library) => Verdict::AllowedHere,
         Some(found) => found,
         None => Verdict::Allowed,
     };

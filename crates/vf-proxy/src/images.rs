@@ -95,6 +95,70 @@ pub struct Replacement {
     /// The image's machine code that a GPU of the capability told loads, when the layer gave the
     /// program other code (`kernels::Elsewhere`): for a lookup that fails.
     pub elsewhere: Option<kernels::Elsewhere>,
+    /// Of a library of a process with a later GPU beside the V100 (`hooks::Gpus::Mixed`): the code
+    /// of the program's image that the image given to the driver keeps beside what replaces it.
+    own: Option<OwnCode>,
+}
+
+/// The architectures of the program's own code that an image given to the driver keeps, beside
+/// what the layer made for the V100 (machine code or PTX for sm_70): which a GPU takes, by the
+/// rule by which the driver chooses among the entries of a fat binary (`beside_original`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnCode {
+    /// The architectures of its machine code.
+    pub machine: Vec<u32>,
+    /// The architectures of its PTX.
+    pub ptx: Vec<u32>,
+    /// What the layer made is machine code for sm_70 (else PTX for sm_70).
+    pub made_machine: bool,
+}
+
+impl OwnCode {
+    /// The program's own code of `original` (a fat binary, a cubin or a text) kept in `given`, the
+    /// image given to the driver: `None` when either cannot be read.
+    pub fn of(original: &[u8], given: &[u8]) -> Option<OwnCode> {
+        let device = config().policy.device_sm;
+        let mut own = OwnCode::default();
+        if original.starts_with(&fatbin::MAGIC.to_le_bytes()) {
+            for entry in fatbin::parse(original).ok()?.entries {
+                match entry.kind() {
+                    fatbin::KIND_ELF => own.machine.push(entry.sm()),
+                    fatbin::KIND_PTX => own.ptx.push(entry.sm()),
+                    _ => {}
+                }
+            }
+        } else if fatbin::is_elf(original) {
+            own.machine.push(fatbin::cubin_sm(original)?);
+        } else {
+            own.ptx.push(vf_ptx::header(original)?.target);
+        }
+        let made = fatbin::parse(given).ok()?;
+        own.made_machine = made
+            .entries
+            .iter()
+            .any(|entry| entry.kind() == fatbin::KIND_ELF && entry.sm() == device);
+        Some(own)
+    }
+
+    /// Whether a GPU of architecture `sm` (86 for 8.6) takes the program's own code: machine code of
+    /// its major architecture and of the same or a lower minor one, the highest such; without any,
+    /// the PTX of the highest architecture not above its own, which the program's is where it has
+    /// one (what is made for sm_70 is lower than any PTX the layer adapts).
+    pub fn taken_on(&self, sm: u32) -> bool {
+        let runs = |arch: u32| arch / 10 == sm / 10 && arch <= sm;
+        if self.machine.iter().any(|&arch| runs(arch)) {
+            return true;
+        }
+        let made_runs = self.made_machine && runs(config().policy.device_sm);
+        !made_runs && self.ptx.iter().any(|&arch| arch <= sm)
+    }
+}
+
+/// Whether the GPU of architecture `sm` takes the program's own code of the library `handle`, which
+/// keeps it beside what replaces it (`OwnCode`); `None` when that is not known here.
+pub fn takes_own_code(handle: usize, sm: u32) -> Option<bool> {
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned()?;
+    kept.own.as_ref().map(|own| own.taken_on(sm))
 }
 
 // SAFETY: the wrapper points at owned, immutable data. Its fourth word is either the program
@@ -136,6 +200,7 @@ impl Replacement {
             paired: Vec::new(),
             identity: OnceLock::new(),
             elsewhere: None,
+            own: None,
         }
     }
 
@@ -188,6 +253,7 @@ impl Replacement {
         next.program = self.program.clone();
         next.paired = self.paired.clone();
         next.elsewhere = self.elsewhere.clone();
+        next.own = self.own.clone();
         Some((next, retry.functions))
     }
 
@@ -293,6 +359,7 @@ impl Replacement {
         loaded.program = self.program;
         loaded.paired = self.paired;
         loaded.elsewhere = self.elsewhere;
+        loaded.own = self.own;
         loaded
     }
 
@@ -1247,6 +1314,53 @@ pub unsafe fn loaded_as_is(result: c_int, handle: *mut *mut c_void) {
     }
 }
 
+/// `replacement`, made of a cubin or a text that the program gave as the image of a library: in a
+/// process with a GPU whose code is not adapted beside one whose code is (`hooks::Gpus::Mixed`), put
+/// in a fat binary of its own beside the program's code (`original`), as a fat binary keeps the
+/// entries that it replaces (`ForLibrary`). The driver loads a library for every GPU, whatever
+/// context is current at the load, and takes for each GPU the entry that it would take of a
+/// program's fat binary: machine code of the GPU's major architecture and the same or a lower minor
+/// one, the highest such, else PTX of the highest architecture not above the GPU's, compiled. The
+/// V100 then takes the replacement (machine code or PTX for sm_70), a later card the program's own
+/// code where it can run it: an RTX 3090 (sm_86), a cubin for sm_80. A card that cannot run the
+/// program's code takes the replacement, as it would take code for sm_70 of a program's fat binary
+/// (beside a cubin for sm_80, an sm_75 card takes the translation, which runs there). Elsewhere, and
+/// for a module (loaded in one context), `replacement` as it is. `None` (the program's image is
+/// loaded as it is, and that is said) when the program's code cannot be put in an entry: a later
+/// card is given its own code, not the V100's in its place.
+fn beside_original(
+    who: &dyn Display,
+    mut replacement: Replacement,
+    original: impl FnOnce() -> Option<fatbin::NewEntry>,
+) -> Option<Replacement> {
+    if !FOR_LIBRARY.get() || crate::hooks::gpus() != crate::hooks::Gpus::Mixed {
+        return Some(replacement);
+    }
+    let data = replacement.data_bytes();
+    let made = if fatbin::is_elf(data) {
+        fatbin::NewEntry::of_cubin(data)
+    } else {
+        let end = data.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+        vf_ptx::header(&data[..end]).map(|header| {
+            let (major, minor) = header.version;
+            fatbin::NewEntry::of_ptx(data[..end].to_vec(), header.target, (major as u16, minor as u16))
+        })
+    };
+    let (Some(made), Some(original)) = (made, original()) else {
+        log::warn(format_args!(
+            "{who}: the image of a library, loaded for every GPU of this process, cannot keep the program's code \
+             beside what the layer made of it for this GPU: loaded as it is, for the other GPUs of the process"
+        ));
+        return None;
+    };
+    replacement.data = fatbin::build(&[original, made]).into_boxed_slice();
+    log::info(format_args!(
+        "{who}: what the layer made of it is kept beside the program's code, in a fat binary: the other GPUs of \
+         this process take that code"
+    ));
+    Some(replacement)
+}
+
 /// `original`: the image as the program gave it, when it is machine code that may have been
 /// translated (kept, for `fit`, when the translation has a kernel over its budget).
 fn finish(
@@ -1847,7 +1961,16 @@ unsafe fn adapt_unguarded(who: &dyn Display, ptr: *const c_void, len: Option<usi
         };
         // Text given with a length is not zero-terminated; neither is its replacement.
         let result = adapted(who, text, || policy.adapt_ptx(text));
-        return finish(who, "PTX text", result, None, len.is_none(), None);
+        let replacement = finish(who, "PTX text", result, None, len.is_none(), None)?;
+        return beside_original(who, replacement, || {
+            let header = vf_ptx::header(text)?;
+            let (major, minor) = header.version;
+            Some(fatbin::NewEntry::of_ptx(
+                text.to_vec(),
+                header.target,
+                (major as u16, minor as u16),
+            ))
+        });
     }
     if magic == fatbin::WRAPPER_MAGIC {
         if len.is_some_and(|len| len < std::mem::size_of::<Wrapper>()) {
@@ -1905,7 +2028,8 @@ unsafe fn adapt_unguarded(who: &dyn Display, ptr: *const c_void, len: Option<usi
         let cubin = unsafe { std::slice::from_raw_parts(bytes, length) };
         let replacement = adapted(who, cubin, || policy.adapt_cubin(cubin));
         let text = matches!(replacement.outcome, Outcome::Retargeted { .. });
-        return finish(who, "cubin", replacement, None, text, Some(cubin));
+        let replacement = finish(who, "cubin", replacement, None, text, Some(cubin))?;
+        return beside_original(who, replacement, || fatbin::NewEntry::of_cubin(cubin));
     }
     log::trace(format_args!(
         "{who}: image with unknown magic {magic:#010x} loaded as is"
@@ -2028,6 +2152,10 @@ pub unsafe fn adapt(who: &str, ptr: *const c_void, len: Option<usize>) -> Option
             elsewhere.image = image_named(loaded_file(ptr), replacement.program_image);
         }
         replacement.program = named.program();
+        // SAFETY: what `adapt` was given.
+        if let Some(original) = unsafe { image_extent(ptr, len) } {
+            replacement.own = own_code(original, &replacement);
+        }
         Some(replacement)
     })
 }
@@ -2255,13 +2383,54 @@ pub fn adapt_file(who: &str, path: &CStr) -> Option<Replacement> {
             elsewhere.image = image_named(Some(path.to_string_lossy().into_owned()), replacement.program_image);
         }
         replacement.program = named.program();
+        replacement.own = own_code(&contents[..file_len], &replacement);
         Some(replacement)
     })
+}
+
+/// The program's own code that `replacement` of the image `original`, made for a library of a process
+/// with a later GPU beside the V100, keeps beside what it made (`OwnCode`); `None` elsewhere.
+fn own_code(original: &[u8], replacement: &Replacement) -> Option<OwnCode> {
+    if !FOR_LIBRARY.get() || crate::hooks::gpus() != crate::hooks::Gpus::Mixed {
+        return None;
+    }
+    OwnCode::of(original, &replacement.data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which GPU of a process with a V100 takes the program's own code of a library, and which what
+    /// the layer made for sm_70, as the driver chooses among the entries of a fat binary.
+    #[test]
+    fn the_own_code_of_a_library_is_taken_where_the_driver_takes_it() {
+        let cubin80 = OwnCode {
+            machine: vec![80],
+            ptx: Vec::new(),
+            made_machine: true,
+        };
+        assert!(cubin80.taken_on(86) && cubin80.taken_on(80) && cubin80.taken_on(89));
+        assert!(!cubin80.taken_on(75) && !cubin80.taken_on(90));
+        let ptx75 = OwnCode {
+            machine: Vec::new(),
+            ptx: vec![75],
+            made_machine: false,
+        };
+        assert!(ptx75.taken_on(75) && ptx75.taken_on(86) && ptx75.taken_on(120));
+        let fat80 = OwnCode {
+            machine: vec![80],
+            ptx: vec![80],
+            made_machine: false,
+        };
+        assert!(fat80.taken_on(86) && !fat80.taken_on(75) && fat80.taken_on(90));
+        let fat75 = OwnCode {
+            machine: vec![75],
+            ptx: Vec::new(),
+            made_machine: true,
+        };
+        assert!(fat75.taken_on(75) && !fat75.taken_on(86));
+    }
 
     #[test]
     fn the_extent_of_an_image_is_what_the_adaptation_reads() {
