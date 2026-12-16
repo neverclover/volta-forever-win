@@ -61,26 +61,32 @@ try {
 
         $nvcc = Join-Path $Cuda12Bin "nvcc.exe"
         $faSrc = Join-Path $root "crates\vf-fwdgen\bf16tc\flash_attn_sm70.cu"
+        $solSrc = Join-Path $root "crates\vf-fwdgen\bf16tc\sol_attn_sm70.cu"
+        $h3OpsSrc = Join-Path $root "crates\vf-fwdgen\bf16tc\h3_ops_sm70.cu"
         if ((Test-Path $nvcc) -and (Test-Path $faSrc)) {
-            Write-Host "=== Compiling native sm_70 FlashAttention-2 DLL (vf_flash_attn_sm70.dll) ==="
+            Write-Host "=== Compiling native sm_70 FlashAttention-2 + SOL-Attn + H3-Ops DLL (vf_flash_attn_sm70.dll) ==="
             $faOut = Join-Path $dist "forward\vf_flash_attn_sm70.dll"
             $faTmp = Join-Path $dist "forward\vf_flash_attn_sm70.new.dll"
+            $cuInputs = @($faSrc)
+            if (Test-Path $solSrc) { $cuInputs += $solSrc }
+            if (Test-Path $h3OpsSrc) { $cuInputs += $h3OpsSrc }
+            $cuArgs = ($cuInputs | ForEach-Object { "`"$_`"" }) -join " "
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
             $vcvars = $null
             if (Test-Path $vswhere) {
-                $vsPath = & $vswhere -latest -property installationPath
+                $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
                 if ($vsPath) {
                     $cand = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
                     if (Test-Path $cand) { $vcvars = $cand }
                 }
             }
             if ($vcvars) {
-                cmd /c "`"$vcvars`" >nul && `"$nvcc`" -arch=sm_70 -O3 --use_fast_math -std=c++17 --shared -o `"$faTmp`" `"$faSrc`""
+                cmd /c "`"$vcvars`" >nul && `"$nvcc`" -arch=sm_70 -O3 --use_fast_math -std=c++17 --shared -o `"$faTmp`" $cuArgs"
             } else {
-                & $nvcc -arch=sm_70 -O3 --use_fast_math -std=c++17 --shared -o $faTmp $faSrc
+                & $nvcc -arch=sm_70 -O3 --use_fast_math -std=c++17 --shared -o $faTmp @cuInputs
             }
             if ($LASTEXITCODE -ne 0) {
-                throw "nvcc failed compiling flash_attn_sm70.cu (exit $LASTEXITCODE)"
+                throw "nvcc failed compiling sm_70 attention/ops DLL (exit $LASTEXITCODE)"
             }
             Copy-HotSwap $faTmp $faOut
             Remove-Item $faTmp, ($faTmp -replace '\.dll$', '.lib'), ($faTmp -replace '\.dll$', '.exp') -Force -ErrorAction SilentlyContinue
