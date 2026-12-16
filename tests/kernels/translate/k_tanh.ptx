@@ -1,0 +1,22 @@
+//
+// k_tanh: one thread, one f32 through Turing's tanh, which Volta has no instruction for.
+//
+.version 8.0
+.target sm_75
+.address_size 64
+
+.visible .entry k_tanh(
+    .param .u64 a,
+    .param .u64 b
+)
+{
+    .reg .b64 %rd<3>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd1, [a];
+    ld.param.u64 %rd2, [b];
+    ld.global.f32 %f1, [%rd1];
+    tanh.approx.f32 %f2, %f1;
+    st.global.f32 [%rd2], %f2;
+    ret;
+}

@@ -289,6 +289,21 @@ fn translate_one_inner(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<Item>
             return Ok(vec![Item::new(cleared, i, "without its cache hint", true)]);
         }
     }
+    // 8b. A Turing table with hints that sm_70's does not have (LTC128B and the like), and the
+    // zero-fill predicate a Turing load may carry. Rebuild with sm_70's table, keeping its data,
+    // guard and scoreboards: what changes is the cache hint.
+    if name == "ldg__sImmOffset" && ctx.dec70.decode(w).is_none() {
+        return translate_ldg_without_hints(ctx, i, d);
+    }
+
+    // 8c. F2FP (Turing): two f32 to two f16 in one register.
+    if name == "f2fp__RRR" {
+        return translate_f2fp_f16(ctx, i, d);
+    }
+    // 8d. MUFU.TANH (Turing): tanh of one f32, which sm_70 has no instruction for.
+    if name == "mufu__RRR_RR" && d.op_or(OP_MUFUOP, 0) == 9 {
+        return translate_tanh(ctx, i, d);
+    }
 
     // 9. Rule
     if let Some(target) = rule::rule_of_target(d.class_id) {
@@ -1407,4 +1422,306 @@ fn translate_uldc_at_index(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> 
         Item::new(load | wait, i, "constant at an index", true),
         Item::new(arrived, i, "until it is there", true),
     ])
+}
+
+/// The same global load as `d`, with the sm_70 cache and scope table. The e, size, weak or
+/// constant state, scope and cop fields are the sm_70 ones; the data, guard and scoreboards are
+/// the instruction's. None for a size or state that this does not know.
+pub(super) fn sm70_ldg_without_hints(d: &Decoded) -> Option<u128> {
+    sm70_ldg(d, d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0))
+}
+
+/// The same global load as `d` with the given guard, and with the sm_70 cache and scope table.
+fn sm70_ldg(d: &Decoded, pg: u32, pg_not: u32) -> Option<u128> {
+    let e = match d.op_or(OP_E, 255) {
+        0 => "noe",
+        1 => "E",
+        _ => return None,
+    };
+    let sz = match d.op_or(OP_SZ, 255) {
+        4 => "_32",
+        5 => "_64",
+        6 => "_128",
+        _ => return None,
+    };
+    let sem = match d.op_or(OP_SEM, 255) {
+        0 => "CONSTANT",
+        1 => "WEAK",
+        2 => "STRONG",
+        3 => "MMIO",
+        _ => return None,
+    };
+    let sco = match d.op_or(OP_SCO, 255) {
+        0 => "CTA",
+        1 => "SM",
+        2 => "GPU",
+        3 => "SYS",
+        _ => return None,
+    };
+    let cop = match d.op_or(OP_COP, 255) {
+        0 => "EF",
+        1 => "EN",
+        2 => "EL",
+        3 => "LU",
+        4 => "EU",
+        5 => "NA",
+        _ => return None,
+    };
+    let word = assemble::assemble(
+        "ldg__sImmOffset",
+        &[
+            ("e", assemble::OpVal::Str(e)),
+            ("sz", assemble::OpVal::Str(sz)),
+            ("sem", assemble::OpVal::Str(sem)),
+            ("sco", assemble::OpVal::Str(sco)),
+            ("cop", assemble::OpVal::Str(cop)),
+            ("Pu", assemble::OpVal::Int(d.op_or(OP_PU, 7))),
+            ("Rd", assemble::OpVal::Int(d.op_or(OP_RD, 255))),
+            ("Ra", assemble::OpVal::Int(d.op_or(OP_RA, 255))),
+            ("Ra_offset", assemble::OpVal::Int(d.op_or(OP_RA_OFFSET, 0))),
+            ("Pg", assemble::OpVal::Int(pg)),
+            ("Pg_not", assemble::OpVal::Int(pg_not)),
+            ("src_rel_sb", assemble::OpVal::Int(d.op_or(OP_SRC_REL_SB, 7))),
+            ("dst_wr_sb", assemble::OpVal::Int(d.op_or(OP_DST_WR_SB, 7))),
+        ],
+    )?;
+    // The batch and the wait hint of the original scheduling table are the load's own, and the
+    // same table on both architectures: the rebuilt load keeps them.
+    let table = "TABLES_opex_0(batch_t,usched_info)";
+    let value = d.op_or_name(table, 0);
+    if value == 0 {
+        return Some(word);
+    }
+    put_operand_by_class("ldg__sImmOffset", word, table, u64::from(value), false).ok()
+}
+
+/// A Turing global load whose sm_70 form is not the same word: the cache/scope table it carries
+/// is not sm_70's, and it may name a zero-fill predicate (Pnz). The word is rebuilt with sm_70's
+/// table. When Pnz is named, the load is done where the predicate holds and the destinations
+/// are set to zero elsewhere, as ptxas writes such a load for Volta itself.
+fn translate_ldg_without_hints(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
+    let fill = d.op_or_name("TABLES_Pnz_0(Pnz@not,Pnz)", 0);
+    let no_translation = || {
+        Refused(format!(
+            "no translation for the Turing global load's cache or scope at 0x{:x}",
+            16 * i
+        ))
+    };
+    if fill == 0 {
+        let word = sm70_ldg_without_hints(d).ok_or_else(no_translation)?;
+        if ctx.dec70.decode(word).is_none() {
+            return Err(no_translation());
+        }
+        return Ok(vec![Item::new(word, i, "without its cache hint", true)]);
+    }
+    if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_PG_AT_NOT, 0) != 0 {
+        return Err(Refused(format!(
+            "a Turing global load with a guard and a zero-fill predicate at 0x{:x}",
+            16 * i
+        )));
+    }
+    // The table of Pnz: 0 is PT, 1 to 7 are P6 down to P0 (the table of an operand's predicate
+    // and that of the instruction's guard number them differently), bit 3 negates.
+    let index = fill & 7;
+    let not = (fill >> 3) & 1;
+    let predicate = if index == 0 { 7 } else { 7 - index };
+    let word = sm70_ldg(d, predicate, not).ok_or_else(no_translation)?;
+    if ctx.dec70.decode(word).is_none() {
+        return Err(no_translation());
+    }
+    let mut items = vec![Item::new(word, i, "zero fill: load where the predicate holds", true)];
+    for &(letter, register) in &d.writes {
+        if letter != crate::decode::LETTER_R {
+            continue;
+        }
+        let zero = assemble::assemble(
+            "mov__RRR_RR",
+            &[
+                ("Pg", assemble::OpVal::Int(predicate)),
+                ("Pg_not", assemble::OpVal::Int(1 - not)),
+                ("Rd", assemble::OpVal::Int(register)),
+                ("Rb", assemble::OpVal::Int(255)),
+            ],
+        )
+        .ok_or_else(|| Refused("cannot assemble MOV for a zero-filled load".into()))?;
+        items.push(Item::new(zero, i, "zero fill: zeros elsewhere", true));
+    }
+    Ok(items)
+}
+
+/// Turing's `F2FP.F16.F32` packs two f32 values into two f16 halves of one register. Volta's
+/// `F2F.F16.F32` converts one value; two of them and a PRMT pack the pair. Only the plain
+/// rounding to f16 (the form the half kernels use) is translated.
+fn translate_f2fp_f16(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
+    if d.op_or(OP_DSTFMT, 0) != 0
+        || d.op_or(OP_SATFINITE, 0) != 0
+        || d.op_or(OP_RELU, 0) != 0
+        || d.op_or(OP_MERGE, 0) != 0
+        || d.op_or(OP_RNDMODE, 0) != 0
+    {
+        return Err(Refused(format!(
+            "F2FP with a destination format or a rounding that is not translated at 0x{:x}",
+            16 * i
+        )));
+    }
+    let (rd, high, low) = (d.op_or(OP_RD, 255), d.op_or(OP_RA, 255), d.op_or(OP_RB, 255));
+    if rd == 255 || low == 255 {
+        return Err(Refused(format!(
+            "F2FP without a destination or a low source at 0x{:x}",
+            16 * i
+        )));
+    }
+    let (pg, pg_not) = (d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0));
+    let mut items = Vec::new();
+    let upper = if high == 255 {
+        255
+    } else if let Ok(register) = ctx.pool(1) {
+        register
+    } else {
+        // No pool: the high half is converted in the scratch register that `parse` placed for
+        // it (one per function, not one for each conversion: they do not overlap). At level 3 no
+        // scratch is placed; `pool(1)` already took one register at the instruction, so reaching
+        // here means none was free and `scratch_n(1)` refuses likewise.
+        ctx.scratch_n(1)?
+    };
+    let mut convert = |dest: u32, source: u32, guarded: bool, what: &'static str| -> Result<(), Refused> {
+        let mut ops = vec![
+            ("dstfmt.srcfmt", assemble::OpVal::Str("F16.F32")),
+            ("Rd", assemble::OpVal::Int(dest)),
+            ("Rb", assemble::OpVal::Int(source)),
+        ];
+        if guarded {
+            ops.push(("Pg", assemble::OpVal::Int(pg)));
+            ops.push(("Pg_not", assemble::OpVal::Int(pg_not)));
+        }
+        let word = assemble::assemble("f2f_f32_downconvert__RRR_RRR", &ops)
+            .ok_or_else(|| Refused("cannot assemble F2F for f2fp".into()))?;
+        let word = (word & !(7u128 << WRITE_BARRIER)) | (u128::from(ARRIVES) << WRITE_BARRIER) | (63u128 << WAIT);
+        let mut item = Item::new(word, i, what, true);
+        item.then = Some(ARRIVES);
+        items.push(item);
+        Ok(())
+    };
+    if high != 255 {
+        convert(upper, high, false, "f2fp: convert high half")?;
+    }
+    convert(rd, low, true, "f2fp: convert low half")?;
+    let permute = assemble::assemble(
+        "prmt__RuIR_RIR",
+        &[
+            ("Rd", assemble::OpVal::Int(rd)),
+            ("Ra", assemble::OpVal::Int(rd)),
+            ("Sb", assemble::OpVal::Int(0x5410)),
+            ("Rc", assemble::OpVal::Int(upper)),
+            ("Pg", assemble::OpVal::Int(pg)),
+            ("Pg_not", assemble::OpVal::Int(pg_not)),
+        ],
+    )
+    .ok_or_else(|| Refused("cannot assemble PRMT for f2fp".into()))?;
+    // The source's write barrier is the translation's last instruction's, or none.
+    let permute = (permute & !(7u128 << WRITE_BARRIER)) | ((d.word >> WRITE_BARRIER) & 7) << WRITE_BARRIER;
+    items.push(Item::new(permute, i, "f2fp: pack halves", true));
+    Ok(items)
+}
+
+/// Turing's `MUFU.TANH Rd, Rb`: sm_70 has no tanh. The lowering is the one the PTX path uses for
+/// `tanh.approx.f32`: tanh(x) = 1 - 2/(exp(2x) + 1), from `MUFU.EX2` and `MUFU.RCP` (both on
+/// sm_70), through one register of the translation. Each step waits on the previous one by its
+/// scoreboard; the last step, a MUFU, signals the source's scoreboard after the destination is
+/// written (a fixed-latency add cannot).
+fn translate_tanh(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
+    use assemble::OpVal::{Int, Str};
+    let (rd, x) = (d.op_or(OP_RD, 255), d.op_or(OP_RB, 255));
+    let (pg, pg_not) = (d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0));
+    let src_wait = d.op_or(OP_REQ_BIT_SET, 0);
+    let board = d.op_or(OP_DST_WR_SB, 7);
+    let mut t = match ctx.pool(1) {
+        Ok(r) => r,
+        Err(_) => ctx.scratch_n(1)?,
+    };
+    if t == rd {
+        t = ctx.take(1, Some("no scratch register apart from the destination of a MUFU.TANH"))?;
+    }
+    let step = |name: &str, ops: &[(&str, assemble::OpVal<'_>)], what: &'static str| -> Result<Item, Refused> {
+        let word =
+            assemble::assemble(name, ops).ok_or_else(|| Refused(format!("cannot assemble {name} for a MUFU.TANH")))?;
+        Ok(Item::new(word, i, what, true))
+    };
+    let wait_arrives = Int(1 << ARRIVES);
+    let mut items = vec![
+        step(
+            "fmul__RIR_RI",
+            &[
+                ("Rd", Int(t)),
+                ("Ra", Int(x)),
+                ("Sb", Int(0x4038AA3B)),
+                ("req_bit_set", Int(src_wait)),
+            ],
+            "tanh: times 2 log2 e",
+        )?,
+        step(
+            "mufu__RRR_RR",
+            &[
+                ("Rd", Int(t)),
+                ("Rb", Int(t)),
+                ("mufuop", Str("EX2")),
+                ("dst_wr_sb", Int(ARRIVES)),
+            ],
+            "tanh: exp 2x",
+        )?,
+        step(
+            "fadd__RRI_RI",
+            &[
+                ("Rd", Int(t)),
+                ("Ra", Int(t)),
+                ("Sc", Int(0x3F800000)),
+                ("req_bit_set", wait_arrives.clone()),
+            ],
+            "tanh: exp 2x plus one",
+        )?,
+        step(
+            "mufu__RRR_RR",
+            &[
+                ("Rd", Int(t)),
+                ("Rb", Int(t)),
+                ("mufuop", Str("RCP")),
+                ("dst_wr_sb", Int(ARRIVES)),
+            ],
+            "tanh: reciprocal",
+        )?,
+        step(
+            "fmul__RIR_RI",
+            &[
+                ("Rd", Int(t)),
+                ("Ra", Int(t)),
+                ("Sb", Int(0xC0000000)),
+                ("req_bit_set", wait_arrives),
+            ],
+            "tanh: twice, negated",
+        )?,
+        step(
+            "fadd__RRI_RI",
+            &[
+                ("Rd", Int(rd)),
+                ("Ra", Int(t)),
+                ("Sc", Int(0x3F800000)),
+                ("Pg", Int(pg)),
+                ("Pg_not", Int(pg_not)),
+            ],
+            "tanh: one more",
+        )?,
+    ];
+    if board != 7 {
+        items.push(step(
+            "mufu__RRR_RR",
+            &[
+                ("Rd", Int(t)),
+                ("Rb", Int(rd)),
+                ("mufuop", Str("RCP")),
+                ("dst_wr_sb", Int(board)),
+            ],
+            "tanh: say the result is there",
+        )?);
+    }
+    Ok(items)
 }

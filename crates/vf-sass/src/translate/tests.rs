@@ -1954,6 +1954,7 @@ fn uldc_subword_uses_single_prmt_and_matches_all_selectors_on_host_model() {
                 scratch_taken: HashMap::new(),
                 mem_regs: HashMap::new(),
                 base_reg: None,
+                frame_base: None,
                 spilled: HashMap::new(),
                 lower_item_idx: None,
                 top_again: None,
@@ -2070,6 +2071,7 @@ fn shared_uniform_address_emits_iadd3_and_lea() {
             scratch_taken: HashMap::new(),
             mem_regs: HashMap::new(),
             base_reg: None,
+            frame_base: None,
             spilled: HashMap::new(),
             lower_item_idx: None,
             top_again: None,
@@ -2914,6 +2916,7 @@ fn translate_sm75_snippet(
         true,
         has_hmma && plan.is_none(),
         &held_at,
+        None,
         None,
         None,
         list_schedule,
@@ -4772,6 +4775,7 @@ fn state_q_commutation_diamond_and_loop_32lane_simulator() {
         &hold_at,
         None,
         None,
+        None,
         true,
         false,
         0,
@@ -5256,6 +5260,7 @@ fn int8_sass_tc_8816_32lane_bit_exact_all_signs_extremes_and_aliasing() {
             true,
             false,
             &hold_at,
+            None,
             None,
             None,
             true,
@@ -5811,6 +5816,444 @@ fn uflo_imm_and_urz_forms_announce_write_without_read_barrier() {
         }
     }
 }
+
+#[test]
+fn a_turing_global_load_gets_the_sm70_cache_and_scope() {
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    for (word, rd, ra) in [
+        (0x140a2400001e4d240000000082847381u128, 132, 130),
+        (0x1406a200001f4b24000000008a987381u128, 152, 138),
+    ] {
+        let d = dec75.decode(word).expect("sm_75 LDG");
+        assert!(dec70.decode(word).is_none(), "the Turing word is not sm_70");
+        let word70 = super::instruction::sm70_ldg_without_hints(&d).expect("rebuilt");
+        let d70 = dec70.decode(word70).expect("sm_70 LDG");
+        assert_eq!(d70.name, "ldg__sImmOffset");
+        assert_eq!(d70.op_or(OP_RD, 255), rd);
+        assert_eq!(d70.op_or(OP_RA, 255), ra);
+        assert_eq!(d70.op_or(OP_SZ, 255), d.op_or(OP_SZ, 255));
+        assert_eq!(d70.op_or(OP_SRC_REL_SB, 255), d.op_or(OP_SRC_REL_SB, 255));
+        assert_eq!(d70.op_or(OP_DST_WR_SB, 255), d.op_or(OP_DST_WR_SB, 255));
+        assert_eq!(d70.op_or(OP_PG, 255), d.op_or(OP_PG, 255));
+        assert_eq!(d70.op_or(OP_PG_AT_NOT, 255), d.op_or(OP_PG_AT_NOT, 255));
+    }
+}
+
+#[test]
+fn a_turing_packed_conversion_uses_the_scratch_register() {
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let base = 0x011fe400000000ff000000b8b9b8723eu128;
+    let word = with_operand(with_operand(with_operand(base, OP_RD, 2), OP_RA, 3), OP_RB, 2);
+    let f2fp = dec75.decode(word).expect("sm_75 F2FP");
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    let fd = FuncData {
+        name: "f2fp_test".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![f2fp, dec75.decode(exit).expect("sm_75 EXIT")],
+        uniform: vec![],
+        pairs: vec![],
+        pool_need: 0,
+        uniform_predicates: vec![],
+        highest: 3,
+        scratch_need: 1,
+        ampere_scratch_need: 0,
+        scratch_align: 1,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+        norm_to_orig: None,
+    };
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let result = super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(4),
+        5,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(result.count, 7);
+    assert_eq!(
+        result.items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        [
+            "f2fp: convert high half",
+            "f2fp: convert low half",
+            "f2fp: pack halves",
+            "same"
+        ]
+    );
+    let high = dec70.decode(result.items[0].word).expect("sm_70");
+    let low = dec70.decode(result.items[1].word).expect("sm_70");
+    let pack = dec70.decode(result.items[2].word).expect("sm_70");
+    assert_eq!(high.op_or(OP_RD, 255), 4);
+    assert_eq!(low.op_or(OP_RD, 255), 2);
+    assert_eq!(pack.op_or(OP_RD, 255), 2);
+    assert_eq!(pack.op_or(OP_RC, 255), 4);
+}
+
+#[test]
+fn a_turing_zero_fill_load_becomes_a_guarded_load_and_zero_moves() {
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let base = 0x140a2400001e4d240000000082847381u128;
+    let word = with_operand(with_operand(base, OP_RD, 2), OP_RA, 0);
+    let d75 = dec75.decode(word).expect("sm_75 LDG");
+    assert_eq!(d75.op_or(OP_PG, 7), 7);
+    assert_eq!(d75.op_or_name("TABLES_Pnz_0(Pnz@not,Pnz)", 0), 4);
+    assert_eq!(d75.op_or_name("TABLES_opex_0(batch_t,usched_info)", 0), 178);
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    let fd = FuncData {
+        name: "pnz_test".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![d75, dec75.decode(exit).expect("sm_75 EXIT")],
+        uniform: vec![],
+        pairs: vec![],
+        pool_need: 0,
+        uniform_predicates: vec![],
+        highest: 5,
+        scratch_need: 0,
+        ampere_scratch_need: 0,
+        scratch_align: 2,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+        norm_to_orig: None,
+    };
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let result = super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        6,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        result.items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        [
+            "zero fill: load where the predicate holds",
+            "zero fill: zeros elsewhere",
+            "zero fill: zeros elsewhere",
+            "zero fill: zeros elsewhere",
+            "zero fill: zeros elsewhere",
+            "same"
+        ]
+    );
+    let load = dec70.decode(result.items[0].word).expect("sm_70 LDG");
+    assert_eq!(load.name, "ldg__sImmOffset");
+    assert_eq!(load.op_or(OP_PG, 7), 3);
+    assert_eq!(load.op_or(OP_PG_AT_NOT, 0), 0);
+    assert_eq!(load.op_or_name("TABLES_opex_0(batch_t,usched_info)", 0), 178);
+    for (k, register) in (2u32..6).enumerate() {
+        let zero = dec70.decode(result.items[k + 1].word).expect("sm_70 MOV");
+        assert_eq!(zero.name, "mov__RRR_RR");
+        assert_eq!(zero.op_or(OP_RD, 255), register);
+        assert_eq!(zero.op_or(OP_RB, 255), 255);
+        assert_eq!(zero.op_or(OP_PG, 7), 3);
+        assert_eq!(zero.op_or(OP_PG_AT_NOT, 0), 1);
+    }
+}
+
+#[test]
+fn a_turing_load_without_a_zero_fill_predicate_keeps_its_batch() {
+    let mut dec75 = Decoder::new(75);
+    let mut dec70 = Decoder::new(70);
+    let base = 0x140a2400001e4d240000000082847381u128;
+    let word = with_operand(with_operand(with_operand(base, 26, 0), OP_RD, 2), OP_RA, 0);
+    let d75 = dec75.decode(word).expect("sm_75 LDG");
+    assert_eq!(d75.op_or_name("TABLES_Pnz_0(Pnz@not,Pnz)", 0), 0);
+    let rebuilt = super::instruction::sm70_ldg_without_hints(&d75).expect("rebuilt");
+    let d70 = dec70.decode(rebuilt).expect("sm_70 LDG");
+    assert_eq!(d70.op_or(OP_PG, 7), 7);
+    assert_eq!(d70.op_or_name("TABLES_opex_0(batch_t,usched_info)", 0), 178);
+}
+
+const F2FP_WORD: u128 = 0x011fe400000000ff000000b8b9b8723e;
+
+fn small_f2fp() -> u128 {
+    with_operand(with_operand(with_operand(F2FP_WORD, OP_RD, 2), OP_RA, 3), OP_RB, 2)
+}
+
+fn translate_f2fp_items(word: u128, scratch_need: u32) -> Result<Vec<Item>, Refused> {
+    let mut dec75 = Decoder::new(75);
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    let fd = FuncData {
+        name: "f2fp_test".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![
+            dec75.decode(word).expect("sm_75 F2FP"),
+            dec75.decode(exit).expect("sm_75 EXIT"),
+        ],
+        uniform: vec![],
+        pairs: vec![],
+        pool_need: 0,
+        uniform_predicates: vec![],
+        highest: 3,
+        scratch_need,
+        ampere_scratch_need: 0,
+        scratch_align: 1,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+        norm_to_orig: None,
+    };
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let mut dec70 = Decoder::new(70);
+    let scratch = if scratch_need > 0 { Some(4) } else { None };
+    super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        scratch,
+        5,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .map(|result| result.items)
+}
+
+#[test]
+fn a_guarded_packed_conversion_keeps_its_guard() {
+    for (pg, pg_not) in [(0u64, 0u64), (2, 1)] {
+        let word = with_operand(with_operand(small_f2fp(), OP_PG, pg), OP_PG_AT_NOT, pg_not);
+        let items = translate_f2fp_items(word, 1).expect("a translation");
+        assert_eq!(
+            items.iter().map(|item| item.what).collect::<Vec<_>>(),
+            [
+                "f2fp: convert high half",
+                "f2fp: convert low half",
+                "f2fp: pack halves",
+                "same"
+            ]
+        );
+        let mut dec70 = Decoder::new(70);
+        let high = dec70.decode(items[0].word).expect("sm_70");
+        assert_eq!(high.op_or(OP_PG, 7), 7);
+        assert_eq!(high.op_or(OP_PG_AT_NOT, 0), 0);
+        for k in [1, 2] {
+            let item = dec70.decode(items[k].word).expect("sm_70");
+            assert_eq!(item.op_or(OP_PG, 7), pg as u32);
+            assert_eq!(item.op_or(OP_PG_AT_NOT, 0), pg_not as u32);
+        }
+        assert_eq!(dec70.decode(items[1].word).unwrap().op_or(OP_RD, 255), 2);
+        assert_eq!(dec70.decode(items[2].word).unwrap().op_or(OP_RC, 255), 4);
+    }
+}
+
+#[test]
+fn a_packed_conversion_with_no_high_source_packs_zero() {
+    let word = with_operand(small_f2fp(), OP_RA, 255);
+    let items = translate_f2fp_items(word, 0).expect("a translation");
+    assert_eq!(
+        items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        ["f2fp: convert low half", "f2fp: pack halves", "same"]
+    );
+    let mut dec70 = Decoder::new(70);
+    let pack = dec70.decode(items[1].word).expect("sm_70 PRMT");
+    assert_eq!(pack.op_or(OP_RC, 255), 255);
+}
+
+#[test]
+fn a_packed_conversion_of_another_format_is_refused() {
+    for (operand, value, what) in [
+        (OP_DSTFMT, 1, "dstfmt"),
+        (OP_SATFINITE, 1, "satfinite"),
+        (OP_RELU, 1, "relu"),
+        (OP_RNDMODE, 3, "rndMode"),
+    ] {
+        let word = with_operand(small_f2fp(), operand, value);
+        let refused = match translate_f2fp_items(word, 1) {
+            Ok(_) => panic!("{what}: translated"),
+            Err(refused) => refused,
+        };
+        assert_eq!(
+            refused.0,
+            "F2FP with a destination format or a rounding that is not translated at 0x0",
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn the_half_and_tanh_test_kernels_are_translated() {
+    let half = include_bytes!("../../../../tests/kernels/translate/k_half.sm75.cubin");
+    let result = translate(half, true).expect("k_half cubin");
+    assert_eq!(result.report.len(), 1);
+    assert_eq!(result.report[0].refused, None);
+    let map = result.map.expect("a map");
+    let count = |what: &str| map.iter().filter(|entry| entry.3 == what).count();
+    assert_eq!(count("zero fill: load where the predicate holds"), 1);
+    assert_eq!(count("zero fill: zeros elsewhere"), 4);
+    assert_eq!(count("f2fp: convert high half"), 1);
+    assert_eq!(count("f2fp: convert low half"), 1);
+    assert_eq!(count("f2fp: pack halves"), 1);
+
+    let tanh = include_bytes!("../../../../tests/kernels/translate/k_tanh.sm75.cubin");
+    let res_t = translate(tanh, true).expect("k_tanh cubin");
+    assert_eq!(res_t.report.len(), 1);
+    assert_eq!(res_t.report[0].refused, None);
+    let map_t = res_t.map.expect("tanh map");
+    assert!(map_t.iter().any(|entry| entry.3 == "tanh: times 2 log2 e"));
+    assert!(map_t.iter().any(|entry| entry.3 == "tanh: reciprocal"));
+}
+
+const TANH_WORD: u128 = 0x000e6400000024000000005400537308;
+
+fn small_tanh() -> u128 {
+    with_operand(with_operand(TANH_WORD, OP_RD, 2), OP_RB, 3)
+}
+
+fn translate_tanh_to_items(word: u128) -> Result<Vec<Item>, Refused> {
+    let mut dec75 = Decoder::new(75);
+    let exit = assemble::assemble("exit_", &[]).unwrap();
+    let fd = FuncData {
+        name: "tanh_test".into(),
+        registers: 8,
+        tables: vec![],
+        src: vec![
+            dec75.decode(word).expect("sm_75 MUFU.TANH"),
+            dec75.decode(exit).expect("sm_75 EXIT"),
+        ],
+        uniform: vec![],
+        pairs: vec![],
+        pool_need: 0,
+        uniform_predicates: vec![],
+        highest: 3,
+        scratch_need: 1,
+        ampere_scratch_need: 0,
+        scratch_align: 1,
+        needs_lane: false,
+        product_count: 0,
+        entered_inside: false,
+        ampere: false,
+        ampere_ops: HashMap::new(),
+        norm_to_orig: None,
+    };
+    let predicates = super::context::stand_ins(&fd).unwrap();
+    let mut dec70 = Decoder::new(70);
+    super::function::translate_function(
+        &mut dec70,
+        &fd,
+        &predicates,
+        &HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(4),
+        5,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &HashMap::new(),
+        None,
+        None,
+    )
+    .map(|result| result.items)
+}
+
+#[test]
+fn a_turing_tanh_is_exp2_and_reciprocal() {
+    let items = translate_tanh_to_items(small_tanh()).expect("a translation");
+    assert_eq!(
+        items.iter().map(|item| item.what).collect::<Vec<_>>(),
+        [
+            "tanh: times 2 log2 e",
+            "tanh: exp 2x",
+            "tanh: exp 2x plus one",
+            "tanh: reciprocal",
+            "tanh: twice, negated",
+            "tanh: one more",
+            "tanh: say the result is there",
+            "same",
+        ]
+    );
+    let mut dec70 = Decoder::new(70);
+    let mut d = |k: usize| dec70.decode(items[k].word).expect("sm_70");
+    let first = d(0);
+    assert_eq!((first.op_or(OP_RD, 255), first.op_or(OP_RA, 255)), (4, 3));
+    assert_eq!(first.op_or(OP_SB, 0), 0x4038AA3B);
+    assert_eq!(first.op_or(OP_REQ_BIT_SET, 0), (TANH_WORD >> 116) as u32 & 63);
+    assert_eq!((d(1).op_or(OP_RD, 255), d(1).op_or(OP_MUFUOP, 0)), (4, 2));
+    assert_eq!(d(1).op_or(OP_DST_WR_SB, 7), 4);
+    assert_eq!(d(2).op_or(OP_SC, 0), 0x3F800000);
+    assert_eq!(d(2).op_or(OP_REQ_BIT_SET, 0), 1 << 4);
+    assert_eq!(d(3).op_or(OP_MUFUOP, 0), 4);
+    assert_eq!(d(4).op_or(OP_SB, 0), 0xC0000000);
+    assert_eq!((d(5).op_or(OP_RD, 255), d(5).op_or(OP_RA, 255)), (2, 4));
+    assert_eq!(d(5).op_or(OP_PG, 7), 7);
+    assert_eq!(d(6).op_or(OP_MUFUOP, 0), 4);
+    assert_eq!((d(6).op_or(OP_RB, 255), d(6).op_or(OP_DST_WR_SB, 7)), (2, 1));
+}
+
+#[test]
+fn a_guarded_turing_tanh_keeps_its_guard() {
+    for (pg, pg_not) in [(0u64, 0u64), (2, 1)] {
+        let word = with_operand(with_operand(small_tanh(), OP_PG, pg), OP_PG_AT_NOT, pg_not);
+        let items = translate_tanh_to_items(word).expect("a translation");
+        let mut dec70 = Decoder::new(70);
+        let last = dec70.decode(items[5].word).expect("sm_70");
+        assert_eq!(last.op_or(OP_PG, 7), pg as u32);
+        assert_eq!(last.op_or(OP_PG_AT_NOT, 0), pg_not as u32);
+        let say = dec70.decode(items[6].word).expect("sm_70");
+        assert_eq!(say.op_or(OP_PG, 7), 7);
+    }
+}
+
 
 
 

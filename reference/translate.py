@@ -82,6 +82,7 @@ ARRIVES = 4                        # the scoreboard on which a load added by the
 SEQUENCE = 5                       # the scoreboard of the instructions of a sequence that stands for a matrix instruction
 MATRIX = ('ldsm__sImmOffset', 'ldsm__URsIR', 'hmma_x8_')      # Turing's matrix load and product (`Function.matrix_load`, `matrix_product`)
 MATRIX_SCRATCH = 8                 # the registers that the sequence of a matrix instruction computes into
+TOP_FRAME_ROOM = 16                # words a top-addressed frame keeps for the registers room-making puts away at once
 KEPT = 4                           # the registers of what a function with a product keeps of the lane (`Function.kept`)
 GATHERED = 4                       # the registers that keep the elements of B a product gathered (`Function.matrix_product`)
 AROUND = ('wait', 'save', 'restore', 'lane', 'kept', 'settled', 'to pairs', 'from pairs')   # what the translation puts around an instruction, which is not what the instruction became
@@ -576,7 +577,10 @@ class Function:
         self.needs_lane = any(d.c.name in MATRIX for d in self.src)
         self.has_product = any(d.c.name == 'hmma_x8_' for d in self.src)
         self.product_count = sum(1 for d in self.src if d.c.name == 'hmma_x8_')
-        self.scratch_need = MATRIX_SCRATCH if self.needs_lane else 0
+        self.scratch_need = MATRIX_SCRATCH if self.needs_lane else (
+            1 if (any(d.c.name == 'f2fp__RRR' and d.ops.get('Ra', 255) != 255 for d in self.src)
+                  or any(d.c.name == 'mufu__RRR_RR' and d.ops.get('mufuop') == 9 for d in self.src))
+            and not self.needs_pool else 0)
         self.q = None                               # the plan of pairs on whole rows (`plan_pairs`)
         self.borrow = None                          # the registers of its own that the translation may take (`Borrowed`)
         self.entered_inside = False                 # set by `translate`: a symbol of another function points into it
@@ -784,7 +788,7 @@ class Function:
                 delay(i, p)
         self.save_slots = 1 + max((k for a, b, k in runs), default=-1)
 
-    def translate(self, place, pool, save, lane, kept, gathered, scratch, free, rows_at=None, kept_rows=None, comp_at=None, hold_at=None):
+    def translate(self, place, pool, save, lane, kept, gathered, scratch, free, rows_at=None, kept_rows=None, comp_at=None, hold_at=None, frame_base=None):
         """`place`, `pool`, `save`, `lane`, `kept`, `gathered`, `scratch`, `free`: where the
         uniform registers go, the two registers to compute into, the first of the registers to
         save predicates in, the register of the lane, the first of the registers of what is kept
@@ -793,6 +797,7 @@ class Function:
         (`placement`)."""
         mc = self.mc
         self.place, self.pool_at, self.save_at, self.next_register = place, pool, save, free
+        self.frame_base = frame_base
         self.pool_taken = {}                        # the instructions whose sequence took borrowed registers: the first of them
         self.pool_width = {}                        # and how many
         # Level 3, everything at the instruction: what the instruction at hand was given (a
@@ -836,7 +841,7 @@ class Function:
                 self._entry_sets_r1 = stack_top(d) and d.writes == [('R', 1)] and pairing.unguarded(d)
             elif stack_top(d) and self._top_again is None:
                 self._top_again = i
-            if frame and (stack_top(d) if i else not (stack_top(d) and d.writes == [('R', 1)] and pairing.unguarded(d))):
+            if self.borrow is not None and self.borrow.from_r1 and frame and (stack_top(d) if i else not (stack_top(d) and d.writes == [('R', 1)] and pairing.unguarded(d))):
                 # The frame is the top of the thread's local memory, and the program's own frame
                 # is kept under it by lowering the stack pointer where it is set: at the first
                 # instruction of a kernel, once.
@@ -930,10 +935,15 @@ class Function:
                 # A store reads its operands late: it says when, and what follows waits; what
                 # is brought back arrives on a scoreboard, and what follows the last waits.
                 b, stl, saves, back = self.borrow, mc.md70.by_name['stl__sImmOffset'], [], []
+                if b.from_r1:
+                    base_reg, top_frame = 1, False
+                else:
+                    base_reg, top_frame = self.frame_top(i, saves), True
                 for k, r in enumerate(self.spilled[i]):
-                    offset = b.depth[i] + 4 * (b.slot_count() + k)
-                    saves.append(self.late(stl, mc.assemble('stl__sImmOffset', Ra=1, Rb=r, Ra_offset=offset), i, 'room: R%d away' % r))
-                    back.append(Item(mc.assemble('ldl__sImmOffset', Rd=r, Ra=1, Ra_offset=offset, dst_wr_sb=ARRIVES), i, 'room: R%d back' % r))
+                    word = b.slot_count() + k
+                    offset = ((4 * word - b.frame_bytes) & 0xFFFFFF) if top_frame else b.depth[i] + 4 * word
+                    saves.append(self.late(stl, mc.assemble('stl__sImmOffset', Ra=base_reg, Rb=r, Ra_offset=offset), i, 'room: R%d away' % r))
+                    back.append(Item(mc.assemble('ldl__sImmOffset', Rd=r, Ra=base_reg, Ra_offset=offset, dst_wr_sb=ARRIVES), i, 'room: R%d back' % r))
                 back[-1].then = ARRIVES
                 b.spill = max(b.spill, len(self.spilled[i]))
                 new = saves + new + back
@@ -955,7 +965,7 @@ class Function:
                 new = self.converted(i, self.q.before) + new + self.converted(i, self.q.after)
                 # The companions of address registers, made where the plan has them.
                 new = self.accompanied(i, self.q.made_before) + new + self.accompanied(i, self.q.made_after)
-            if i == 0 and (frame or (self.borrow is not None and self.borrow.room and self._entry_sets_r1)):
+            if i == 0 and self.borrow is not None and self.borrow.from_r1 and (frame or (self.borrow.room and self._entry_sets_r1)):
                 # Level 3: the stack pointer starts under the frame (checked above: this
                 # instruction sets it to the top, and nothing else reads the top). (With room
                 # to be made, how large the frame is is known at the end: `_lower`.)
@@ -1013,9 +1023,12 @@ class Function:
             # The frame with the room made: the uniform registers, then as many words as an
             # instruction put away at once.
             b = self.borrow
-            b.frame_bytes = (4 * (b.slot_count() + b.spill) + 15) & ~15
-            if b.frame_bytes and self._top_again is not None:
-                raise Refused('a frame for the translation, and the top of the stack is read again at 0x%x' % (16 * self._top_again))
+            if b.from_r1:
+                b.frame_bytes = (4 * (b.slot_count() + b.spill) + 15) & ~15
+                if b.frame_bytes and self._top_again is not None:
+                    raise Refused('a frame for the translation, and the top of the stack is read again at 0x%x' % (16 * self._top_again))
+            elif 4 * (b.slot_count() + b.spill) > b.frame_bytes:
+                raise Refused('a top-addressed frame too small for the room made')
             if self._lower is not None:
                 if b.frame_bytes:
                     self._lower.word = mc.assemble('iadd3_imm__RsIR_RIR', Rd=1, Ra=1, Sb=-b.frame_bytes, Rc=255) | (self._lower.word & (63 << WAIT))
@@ -1227,6 +1240,70 @@ class Function:
         add(mc.assemble('prmt__RuIR_RIR', Rd=rd, Ra=s0, Sb=0x5410, Rc=s1), 'both halves')
         return new
 
+    def f2fp_f16(self, i, d, guard):
+        """Turing's F2FP.F16.F32 packs two f32 values into two f16 halves of one register.
+        Volta's F2F.F16.F32 converts one; two of them and a PRMT pack the pair. Only the plain
+        rounding to f16 is translated."""
+        ops = d.ops
+        if ops.get('dstfmt', 0) or ops.get('satfinite', 0) or ops.get('relu', 0) or ops.get('merge', 0) or ops.get('rndMode', 0):
+            raise Refused('F2FP with a destination format or a rounding that is not translated at 0x%x' % (16 * i))
+        rd, high, low = ops['Rd'], ops['Ra'], ops['Rb']
+        if rd == 255 or low == 255:
+            raise Refused('F2FP without a destination or a low source at 0x%x' % (16 * i))
+        new = []
+        if high == 255:
+            upper = 255
+        else:
+            try:
+                upper = self.pool(1)
+            except Refused:
+                # No pool: the high half is converted in the scratch register placed for it
+                # (one per function, not one for each conversion: they do not overlap).
+                upper = self.scratch(1)
+        def convert(dest, source, guarded, what):
+            word = self.mc.assemble('f2f_f32_downconvert__RRR_RRR', Rd=dest, Rb=source,
+                                    **{'dstfmt.srcfmt': 'F16.F32'}, **(guard if guarded else {}))
+            item = Item((word & ~(7 << WRITE_BARRIER)) | (ARRIVES << WRITE_BARRIER) | (63 << WAIT), i, what)
+            item.then = ARRIVES
+            new.append(item)
+        if high != 255:
+            convert(upper, high, False, 'f2fp: convert high half')
+        convert(rd, low, True, 'f2fp: convert low half')
+        permute = self.mc.assemble('prmt__RuIR_RIR', Rd=rd, Ra=rd, Sb=0x5410, Rc=upper, **guard)
+        permute = (permute & ~(7 << WRITE_BARRIER)) | ((d.word >> WRITE_BARRIER) & 7) << WRITE_BARRIER
+        new.append(Item(permute, i, 'f2fp: pack halves'))
+        return new
+
+    def tanh(self, i, d, guard):
+        """Turing's MUFU.TANH Rd, Rb: sm_70 has no tanh. The lowering is the one the PTX path uses
+        for tanh.approx.f32: tanh(x) = 1 - 2/(exp(2x) + 1), from MUFU.EX2 and MUFU.RCP, through one
+        register of the translation. Each step waits on the previous one by its scoreboard; the
+        last step, a MUFU, signals the source's scoreboard after the destination is written."""
+        ops = d.ops
+        rd, x = ops['Rd'], ops['Rb']
+        src_wait = ops.get('req_bit_set', 0)
+        board = ops.get('dst_wr_sb', 7)
+        try:
+            t = self.pool(1)
+        except Refused:
+            t = self.scratch(1)
+        if t == rd:
+            t = self.take(1, 'no scratch register apart from the destination of a MUFU.TANH')
+        def step(name, what, **kw):
+            return Item(self.mc.assemble(name, **kw), i, what)
+        wait = 1 << ARRIVES
+        new = [
+            step('fmul__RIR_RI', 'tanh: times 2 log2 e', Rd=t, Ra=x, Sb=0x4038AA3B, req_bit_set=src_wait),
+            step('mufu__RRR_RR', 'tanh: exp 2x', Rd=t, Rb=t, mufuop='EX2', dst_wr_sb=ARRIVES),
+            step('fadd__RRI_RI', 'tanh: exp 2x plus one', Rd=t, Ra=t, Sc=0x3F800000, req_bit_set=wait),
+            step('mufu__RRR_RR', 'tanh: reciprocal', Rd=t, Rb=t, mufuop='RCP', dst_wr_sb=ARRIVES),
+            step('fmul__RIR_RI', 'tanh: twice, negated', Rd=t, Ra=t, Sb=0xC0000000, req_bit_set=wait),
+            step('fadd__RRI_RI', 'tanh: one more', Rd=rd, Ra=t, Sc=0x3F800000, **guard),
+        ]
+        if board != 7:
+            new.append(step('mufu__RRR_RR', 'tanh: say the result is there', Rd=t, Rb=rd, mufuop='RCP', dst_wr_sb=board))
+        return new
+
     def bf16_pack(self, i, d):
         """sm_80's F2FP.BF16.PACK_AB Rd, Ra, Rb: the f32 of Rb rounded to bf16 in the low half,
         that of Ra in the high half. (Ra of the surrogate is the low one, Rc the high one.)"""
@@ -1269,6 +1346,7 @@ class Function:
         if r is None:
             raise Refused(why or 'no %s nothing at 0x%x' % ('register holds' if width == 1 else '%d registers in a row hold' % width, 16 * self.at))
         self.given |= ((1 << width) - 1) << r
+        self.next_register = max(self.next_register, r + width)
         if made:
             self.spilled.setdefault(self.at, []).extend(range(r, r + width))
         else:
@@ -1285,9 +1363,14 @@ class Function:
         it cannot be."""
         i = self.at
         d = self.src[i]
-        if i == 0 or not self._entry_sets_r1 or self.borrow.depth[i] is None or any(l == 'R' and r == 1 for l, r in d.writes):
-            # (Nor at an instruction that moves the stack pointer: what is put away before it
-            # would be looked for elsewhere after it.)
+        if i == 0:
+            return None
+        if self.borrow.from_r1:
+            if not self._entry_sets_r1 or self.borrow.depth[i] is None or any(l == 'R' and r == 1 for l, r in d.writes):
+                # (Nor at an instruction that moves the stack pointer: what is put away before it
+                # would be looked for elsewhere after it.)
+                return None
+        elif self.frame_base is None:
             return None
         if not (self.successors[i] == [i + 1] and not self.external[i] and (d.kind != 'BRU' or d.mnemonic in ('BSSY', 'BMOV'))):
             return None
@@ -1304,16 +1387,17 @@ class Function:
             return self._lane_taken[self.at]
         raise Refused('a sequence that goes by the lane in a function that was not given a register for it')
 
-    def scratch(self):
-        """The first of the registers that the sequence of a matrix instruction computes into
-        (`MATRIX_SCRATCH` of them). Like the pool, they hold nothing from one sequence to the
-        next: a sequence ends when every instruction of it that reads late has read
-        (`matrix_load`). At level 3: that many in a row from an even one, at the instruction."""
+    def scratch(self, width=MATRIX_SCRATCH):
+        """The first of the `width` registers that a sequence computes into (`MATRIX_SCRATCH` for a
+        matrix instruction, one for the high half of an F2FP or the temporary of a MUFU.TANH). Like
+        the pool, they hold nothing from one sequence to the next: a sequence ends when every
+        instruction of it that reads late has read (`matrix_load`). At level 3: `width` in a row
+        from an even one when there is more than one, at the instruction."""
         if self.matrix_at is not None:
             return self.matrix_at
         if self.borrow is not None and self.borrow.everything:
             if self.at not in self._scratch_taken:
-                self._scratch_taken[self.at] = self.take(MATRIX_SCRATCH)
+                self._scratch_taken[self.at] = self.take(width)
             return self._scratch_taken[self.at]
         raise Refused('a sequence that needs registers of its own in a function that was not given them')
 
@@ -1322,7 +1406,9 @@ class Function:
         memory (c[0x0][0x28]; the frame of the translation is right under it): loaded once, by
         an item added to `items`. Not the stack pointer: the program moves that one."""
         if self._base is None:
-            self._base = self.take(1)
+            # A top-addressed frame with room to make keeps a register for its base, so none is
+            # taken (the instruction may have none to give).
+            self._base = self.frame_base if self.frame_base is not None else self.take(1)
             items.append(Item(self.mc.assemble('mov__RCR_RC', Rd=self._base, Sb_bank=0, Sb_addr=0x28 // 4), i, 'mem: base'))
         return self._base
 
@@ -1495,13 +1581,14 @@ class Function:
 
     def unmarked(self, word, what):
         """`word`, an sm_70 instruction of kind `what`, without its marks of register reuse. In
-        an instruction of the program (kept as it is, on ordinary registers, or a load without
-        its cache hint) the three bits are marks only when its operands can bear them and its
-        stall ends a group (`machine.with_stall`); otherwise they name a batch, which is no hint
-        and stays. (Cleared whatever they were until 2026-11-20: a texture load of the program
-        that reads a borrowed register lost its batch; and a load without its cache hint until
-        2026-11-26.) What the translation adds names no batch."""
-        if what in ('same', 'ordinary registers', 'without its cache hint') and not (marked(self.mc.decode(70, word)) and 17 <= (word >> USCHED) & 31 <= 27):
+        an instruction of the program (kept as it is, on ordinary registers, a load without its
+        cache hint, or a load rebuilt with its zero-fill predicate) the three bits are marks only
+        when its operands can bear them and its stall ends a group (`machine.with_stall`);
+        otherwise they name a batch, which is no hint and stays. (Cleared whatever they were until
+        2026-11-20: a texture load of the program that reads a borrowed register lost its batch;
+        a load without its cache hint until 2026-11-26, and a zero-fill load until 2026-11-30.)
+        What the translation adds names no batch."""
+        if what in ('same', 'ordinary registers', 'without its cache hint', 'zero fill: load where the predicate holds') and not (marked(self.mc.decode(70, word)) and 17 <= (word >> USCHED) & 31 <= 27):
             return word
         return word & ~REUSE
 
@@ -1513,6 +1600,10 @@ class Function:
         ops = d.ops
         guard = {'Pg': ops['Pg'], 'Pg_not': ops.get('Pg@not', 0)} if 'Pg' in ops else {}
         wait = w & (63 << WAIT)
+        if name == 'f2fp__RRR':
+            return self.f2fp_f16(i, d, guard)
+        if name == 'mufu__RRR_RR' and ops.get('mufuop') == 9:
+            return self.tanh(i, d, guard)
         if name in ('ldsm__sImmOffset', 'ldsm__URsIR'):
             if self.q is not None and i in self.q.loads:
                 return self.whole_rows(i, d, guard, wait)
@@ -1616,6 +1707,8 @@ class Function:
         if name in ('ldg__sImmOffset', 'ld__sImmOffset') and ops.get('sp2') and mc.decode(70, self.put(d.c, w, 'sp2', 0)) is not None:
             # What the load says to the cache about its neighbours: sm_70 has no such thing to say.
             return [Item(self.put(d.c, w, 'sp2', 0), i, 'without its cache hint')]
+        if name == 'ldg__sImmOffset' and mc.decode(70, w) is None:
+            return self.ldg_without_hints(i, d)
         if name in mc.rule_of:
             out = self.rule(d, mc.rule_of[name], i)
             after = mc.decode(70, out)
@@ -2251,6 +2344,58 @@ class Function:
             word = self.mc.assemble('shfl__RRI', shflmd=0, Pu=7, Rd=r, Ra=r, Rb=self.kept_rows['pi' if to == pairing.Q else 'inv'], Sc=31, dst_wr_sb=SEQUENCE)
             out.append(Item(word | ((1 << (WAIT + SEQUENCE)) if k and k % 8 == 0 else 0), i, 'to pairs' if to == pairing.Q else 'from pairs'))
         out[-1].then = SEQUENCE
+        return out
+
+    def with_batch(self, name, d, word):
+        """`word`, the rebuilt form of the load `d`: it keeps the batch and the wait hint of the
+        original scheduling table, which is the same table on both architectures. (The load is
+        the program's own instruction; only its cache hint changes.)"""
+        opex = next((v for k, v in d.ops.items() if k.startswith('TABLES_opex_0')), 0)
+        if not opex:
+            return word
+        cls = self.mc.md70.by_name[name]
+        for kind, fields, data in self.mc.d70.plan(cls):
+            if kind == 'table' and data[0] == 'TABLES_opex_0':
+                return fields[0].put(word, opex)
+        return word
+
+    def ldg_without_hints(self, i, d):
+        """A Turing global load whose sm_70 form is not the same word: the cache/scope table it
+        carries is not sm_70's, and it may name a zero-fill predicate (Pnz). The word is rebuilt
+        with sm_70's table. When Pnz is named, the load is done where the predicate holds and the
+        destinations are set to zero elsewhere, as ptxas writes such a load for Volta itself."""
+        mc, ops = self.mc, d.ops
+        fill = ops.get('TABLES_Pnz_0(Pnz@not,Pnz)', 0)
+        def rebuild(pg, pg_not):
+            e, sz, sem, sco, cop = (ops.get(k) for k in ('e', 'sz', 'sem', 'sco', 'cop'))
+            if (e not in (0, 1) or sz not in (4, 5, 6) or sem is None or sem > 3
+                    or sco is None or sco > 3 or cop is None or cop > 5):
+                return None
+            target = mc.assemble('ldg__sImmOffset', e=e, sz=sz, sem=sem, sco=sco, cop=cop,
+                Pu=ops.get('Pu', 7), Rd=ops['Rd'], Ra=ops['Ra'], Ra_offset=ops.get('Ra_offset', 0),
+                Pg=pg, Pg_not=pg_not,
+                src_rel_sb=ops.get('src_rel_sb', 7), dst_wr_sb=ops.get('dst_wr_sb', 7))
+            return None if target is None else self.with_batch('ldg__sImmOffset', d, target)
+        unavailable = Refused("no translation for the Turing global load's cache or scope at 0x%x" % (16 * i))
+        if fill == 0:
+            target = rebuild(ops.get('Pg', 7), ops.get('Pg@not', 0))
+            if target is None or mc.decode(70, target) is None:
+                raise unavailable
+            return [Item(target, i, 'without its cache hint')]
+        if ops.get('Pg', 7) != 7 or ops.get('Pg@not', 0):
+            raise Refused('a Turing global load with a guard and a zero-fill predicate at 0x%x' % (16 * i))
+        # The table of Pnz: 0 is PT, 1 to 7 are P6 down to P0 (the table of an operand's
+        # predicate and that of the instruction's guard number them differently), bit 3 negates.
+        index, not_ = fill & 7, (fill >> 3) & 1
+        predicate = 7 if index == 0 else 7 - index
+        target = rebuild(predicate, not_)
+        if target is None or mc.decode(70, target) is None:
+            raise unavailable
+        out = [Item(target, i, 'zero fill: load where the predicate holds')]
+        for letter, register, *_ in d.writes:
+            if letter == 'R':
+                zero = mc.assemble('mov__RRR_RR', Pg=predicate, Pg_not=1 - not_, Rd=register, Rb=255)
+                out.append(Item(zero, i, 'zero fill: zeros elsewhere'))
         return out
 
     def uniform_address(self, i, d, plain):
@@ -3003,8 +3148,26 @@ def translate(data, mc=None, listing=None, lives=None):
                     b.everything = True
                     b.assign_slots(sorted(f.uniform), f.pairs)
                     # (`VF_BORROW=5`: room is made where there is none, and the frame is
-                    # addressed from the stack pointer; in a function that never moves it.)
-                    b.room = b.from_r1 = BORROW >= 5 and b.r1_fixed
+                    # addressed from the stack pointer; in a function that never moves it. A
+                    # kernel that never uses R1 needs no stack pointer: its frame is addressed
+                    # from the top of the thread's local memory at each instruction, and no room
+                    # is made: spilling victims is addressed from the pointer.)
+                    first = f.src[0]
+                    entry_sets_r1 = stack_top(first) and first.writes == [('R', 1)] and pairing.unguarded(first)
+                    uses_r1 = any(l == 'R' and r == 1 for d in f.src
+                                  for l, r, *_ in d.reads + [w + (None,) for w in d.writes])
+                    b.room = b.from_r1 = BORROW >= 5 and b.r1_fixed and (entry_sets_r1 or uses_r1)
+                    # A top-addressed frame can make room too, with one register above the
+                    # kernel's own for the base of the frame. The frame is sized before
+                    # translation, its offsets measured from that size.
+                    frame_base = None
+                    first_free = max(b.highest + 1, f.registers)
+                    if BORROW >= 5 and not b.from_r1 and b.top > b.highest and first_free <= b.top and first_free <= 253:
+                        frame_base = first_free
+                        b.room = True
+                        for k in range(len(b.taken)):
+                            b.taken[k] |= 1 << frame_base
+                        b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & ~15
                     # A uniform predicate held in a register between the instructions that name
                     # it: one register that holds nothing through all its lives.
                     spans = collections.defaultdict(set)
@@ -3022,7 +3185,7 @@ def translate(data, mc=None, listing=None, lives=None):
                             raise Refused('no register holds nothing through the lives of uniform predicate UP%d' % q)
                     # Above the registers that may be taken: those the predicates are saved in, only.
                     where = placement(b.top + 1, [], set(), False, f.save_slots, False, 0, False, {}, [], {}, [])
-                    out = {indices[0]: f.translate(dict(b.homes), None, where[2], None, None, None, None, where[7], {}, {}, {}, held_at)}
+                    out = {indices[0]: f.translate(dict(b.homes), None, where[2], None, None, None, None, where[7], {}, {}, {}, held_at, frame_base)}
                     if os.environ.get('VF_BORROW_SAY'):
                         print('  registers\t%s\t%d\t%d\tlevel 3\tuniform %d\thomed %d\tin memory %d\tframe %d\tsaves %d\theld %d\tproducts %d\tgave up: %s'
                               % (f.name, f.registers, max(r[2] for r in out.values()), len(f.uniform), len(b.homes),
@@ -3060,6 +3223,17 @@ def translate(data, mc=None, listing=None, lives=None):
                 return out
             gave_up = []
             alone = len(fs) == 1 and indices[0] in entries
+            def extend_level3():
+                """At level 3, when the registers of the program are not enough, a kernel that is
+                entered from outside may take those above the ones the program names: no caller
+                keeps anything there, and the V100 has them (up to R252). Not one that requires
+                its block: how many registers that block may have is settled after the chain."""
+                if not alone:
+                    raise Refused('not a kernel entered from outside')
+                info = e.section('.nv.info.' + fs[0].name)
+                if info is not None and required_threads(info.data) is not None:
+                    raise Refused('a kernel that requires its block')
+                return attempt(False, False, 3, max(0, 252 - fs[0].save_slots))
             def usual():
                 try:
                     if BORROW and alone:
@@ -3129,12 +3303,19 @@ def translate(data, mc=None, listing=None, lives=None):
                         raise
                     gave_up.append(str(why))
                     done = None
-                    for way in (lambda: attempt(True, True, 1), lambda: attempt(True, True, 2), lambda: attempt(False, False, 3)):
+                    for level, way in ((1, lambda: attempt(True, True, 1)), (2, lambda: attempt(True, True, 2)),
+                                       (3, lambda: attempt(False, False, 3))):
                         try:
                             done = way()
                             break
                         except Refused as also:
                             gave_up.append(str(also))
+                            if level == 3:
+                                try:
+                                    done = extend_level3()
+                                    break
+                                except Refused as extended:
+                                    gave_up.append(str(extended))
                     if done is None:
                         if os.environ.get('VF_BORROW_SAY'):
                             print('  refused\t%s\t%s\tand with borrowed registers: %s' % (fs[0].name, why, '; '.join(gave_up[1:])), file=sys.stderr)
@@ -3174,12 +3355,19 @@ def translate(data, mc=None, listing=None, lives=None):
                         raise
                     gave_up.append(str(why))
                     done = None
-                    for way in (lambda: attempt(True, True, 1), lambda: attempt(True, True, 2), lambda: attempt(False, False, 3)):
+                    for level, way in ((1, lambda: attempt(True, True, 1)), (2, lambda: attempt(True, True, 2)),
+                                       (3, lambda: attempt(False, False, 3))):
                         try:
                             done = way()
                             break
                         except Refused as also:
                             gave_up.append(str(also))
+                            if level == 3:
+                                try:
+                                    done = extend_level3()
+                                    break
+                                except Refused as extended:
+                                    gave_up.append(str(extended))
                     if done is None:
                         if os.environ.get('VF_BORROW_SAY'):
                             print('  refused\t%s\t%s\tand with borrowed registers: %s' % (fs[0].name, why, '; '.join(gave_up[1:])), file=sys.stderr)

@@ -23,6 +23,9 @@ use super::{
     regset_empty, regset_set, regset_test, with_stall,
 };
 
+/// The words a top-addressed frame keeps for the registers room-making may put away at once.
+const TOP_FRAME_ROOM: u32 = 16;
+
 /// Translate an sm_75 or supported sm_80 cubin to sm_70.
 pub fn translate(data: &[u8], want_map: bool) -> Result<TranslateResult, String> {
     translate_with_options(data, want_map, &Options::default())
@@ -742,8 +745,22 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         sorted_uniform.sort();
                         b.assign_slots(&sorted_uniform, &pairs_set);
                         if opts.borrow >= 5 && b.r1_fixed {
-                            b.room = true;
-                            b.from_r1 = true;
+                            let first = &fs[0].src[0];
+                            let entry_sets_r1 = super::stack_top(first)
+                                && first.writes == [(LETTER_R, 1)]
+                                && crate::pairing::unguarded(first);
+                            let uses_r1 = fs[0].src.iter().any(|d| {
+                                d.reads
+                                    .iter()
+                                    .any(|&(letter, register, _)| letter == LETTER_R && register == 1)
+                                    || d.writes
+                                        .iter()
+                                        .any(|&(letter, register)| letter == LETTER_R && register == 1)
+                            });
+                            if entry_sets_r1 || uses_r1 {
+                                b.room = true;
+                                b.from_r1 = true;
+                            }
                         }
                         let mut spans_by_q: std::collections::BTreeMap<u32, std::collections::BTreeSet<usize>> =
                             std::collections::BTreeMap::new();
@@ -786,6 +803,27 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                 level3_saves = 0;
                             }
                         }
+                        // A top-addressed frame (a kernel that does not use R1 as its stack
+                        // pointer) can make room too, with one register above the kernel's own for
+                        // the frame's base. The frame is sized before translation, because its
+                        // offsets are measured from that size.
+                        let first_free = (b.highest + 1).max(f.registers);
+                        let frame_base = if opts.borrow >= 5
+                            && !b.from_r1
+                            && b.top > b.highest
+                            && first_free <= b.top
+                            && first_free <= 253
+                        {
+                            let base = first_free;
+                            b.room = true;
+                            for regs in b.taken.iter_mut() {
+                                regset_set(regs, base);
+                            }
+                            b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & !15;
+                            Some(base)
+                        } else {
+                            None
+                        };
                         let mut no_holes = regset_empty();
                         let placed = placement_with_holes(
                             b.top + 1,
@@ -829,6 +867,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             false, // no has_product_non_pair
                             &held_at,
                             borrowed.as_mut(),
+                            frame_base,
                             None,
                             opts.list_schedule,
                             use_int8_sass_tc,
@@ -1229,6 +1268,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             has_product_flags[k],
                             &hold_at,
                             borrowed.as_mut(),
+                            None,
                             compact_overlay.as_ref(),
                             opts.list_schedule,
                             use_int8_sass_tc,
@@ -1275,6 +1315,16 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         }
                     })
                 };
+                // At level 3, when the registers of the program are not enough, a kernel that is
+                // entered from outside may take those above the ones the program names: no
+                // caller keeps anything there, and the V100 has them (up to R252).
+                let extend_level3 = |attempt: &mut AttemptFn<'_>, gave_up: &[String]| -> Tried {
+                    if required.is_none() && alone {
+                        attempt(false, 3, Some(252u32.saturating_sub(saves)), gave_up)
+                    } else {
+                        Err(Refused(String::new()))
+                    }
+                };
                 let plain = |attempt: &mut AttemptFn<'_>, gave_up: &[String]| {
                     attempt(true, 0, None, gave_up).or_else(|refused| {
                         if has_pairs_to_drop() {
@@ -1319,7 +1369,14 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                 if bl == 4 && !can_add_frame {
                                     continue;
                                 }
-                                match attempt(do_p, bl, bound, &gave_up) {
+                                let mut result = attempt(do_p, bl, bound, &gave_up);
+                                if bl == 3
+                                    && result.is_err()
+                                    && let Ok(d) = extend_level3(&mut attempt, &gave_up)
+                                {
+                                    result = Ok(d);
+                                }
+                                match result {
                                     Ok(d) => { done = Some(d); break; }
                                     Err(e) => { gave_up.push(e.0); }
                                 }
@@ -1470,14 +1527,19 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                                 Ok(d) => Ok(d),
                                                 Err(e3) => {
                                                     gave_up.push(e3.0);
-                                                    if std::env::var("VF_BORROW_SAY").is_ok() {
-                                                        eprintln!(
-                                                            "  refused\t{}\t{}\tand with borrowed registers: {}",
-                                                            fs[0].name, original_msg,
-                                                            gave_up[1..].join("; ")
-                                                        );
+                                                    match extend_level3(&mut attempt, &gave_up) {
+                                                        Ok(d) => Ok(d),
+                                                        Err(_) => {
+                                                            if std::env::var("VF_BORROW_SAY").is_ok() {
+                                                                eprintln!(
+                                                                    "  refused\t{}\t{}\tand with borrowed registers: {}",
+                                                                    fs[0].name, original_msg,
+                                                                    gave_up[1..].join("; ")
+                                                                );
+                                                            }
+                                                            Err(Refused(original_msg))
+                                                        }
                                                     }
-                                                    Err(Refused(original_msg))
                                                 }
                                             }
                                         }

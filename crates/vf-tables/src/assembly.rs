@@ -10,7 +10,7 @@
 
 /// Assembly setters: (name_id, field_id, scale, default_value, enum_entries_offset).
 /// enum_entries_offset is 0xFFFFFFFF when the operand is not an enum.
-pub static ASM_SETTERS: [(u16, u16, u16, u32, u32); 402] = [
+pub static ASM_SETTERS: [(u16, u16, u16, u32, u32); 426] = [
     (0, 1, 0, 7, 0x0),
     (10, 10, 0, 255, 0xa),
     (13, 12, 0, 255, 0xa),
@@ -413,9 +413,33 @@ pub static ASM_SETTERS: [(u16, u16, u16, u32, u32); 402] = [
     (14, 17, 0, 0, 0xffffffff),
     (15, 18, 0, 7, 0xffffffff),
     (16, 19, 0, 7, 0xffffffff),
+    (0, 1, 0, 7, 0x0),
+    (99, 68, 0, 0, 0x46c),
+    (125, 4, 0, 4, 0x475),
+    (65, 25, 0, 0, 0x415),
+    (79, 61, 0, 0, 0x466),
+    (10, 10, 0, 255, 0xa),
+    (11, 11, 0, 255, 0xa),
+    (38, 28, 0, 0, 0xffffffff),
+    (14, 17, 0, 0, 0xffffffff),
+    (0, 1, 0, 7, 0x0),
+    (63, 55, 0, 0, 0x410),
+    (65, 25, 0, 0, 0x415),
+    (79, 61, 0, 0, 0x466),
+    (10, 10, 0, 255, 0xa),
+    (11, 11, 0, 255, 0xa),
+    (87, 28, 0, 0, 0xffffffff),
+    (14, 17, 0, 0, 0xffffffff),
+    (0, 1, 0, 7, 0x0),
+    (129, 82, 0, 0, 0x47d),
+    (10, 10, 0, 255, 0xa),
+    (13, 12, 0, 255, 0xa),
+    (14, 17, 0, 0, 0xffffffff),
+    (15, 18, 0, 7, 0xffffffff),
+    (16, 19, 0, 7, 0xffffffff),
 ];
 
-pub static ASM_ENUM_ENTRIES: [(&str, u32); 1141] = [
+pub static ASM_ENUM_ENTRIES: [(&str, u32); 1159] = [
     ("P0", 0x0),
     ("P1", 0x1),
     ("P2", 0x2),
@@ -1557,9 +1581,27 @@ pub static ASM_ENUM_ENTRIES: [(&str, u32); 1141] = [
     ("H1_H0", 0x0),
     ("H1_H1", 0x3),
     ("", 0xffffffff),
+    ("D2", 0x3),
+    ("D4", 0x2),
+    ("D8", 0x1),
+    ("M2", 0x5),
+    ("M4", 0x6),
+    ("M8", 0x7),
+    ("noscale", 0x4),
+    ("", 0xffffffff),
+    ("COS", 0x0),
+    ("EX2", 0x2),
+    ("LG2", 0x3),
+    ("RCP", 0x4),
+    ("RCP64H", 0x6),
+    ("RSQ", 0x5),
+    ("RSQ64H", 0x7),
+    ("SIN", 0x1),
+    ("SQRT", 0x8),
+    ("", 0xffffffff),
 ];
 
-pub static ASM_ATTR_SETTERS: [(&str, u16); 86] = [
+pub static ASM_ATTR_SETTERS: [(&str, u16); 95] = [
     ("Pg_not", 15),
     ("Pg_not", 15),
     ("Pp_not", 30),
@@ -1646,11 +1688,20 @@ pub static ASM_ATTR_SETTERS: [(&str, u16); 86] = [
     ("Ra_negate", 2),
     ("Rc_absolute", 70),
     ("Rc_negate", 37),
+    ("Pg_not", 15),
+    ("Ra_absolute", 36),
+    ("Ra_negate", 2),
+    ("Pg_not", 15),
+    ("Ra_absolute", 36),
+    ("Ra_negate", 2),
+    ("Pg_not", 15),
+    ("Rb_absolute", 58),
+    ("Rb_negate", 59),
 ];
 
 /// Assembly templates: (name, base_lo, base_hi, setter_off, setter_len, attr_off, attr_len).
 #[allow(clippy::type_complexity)]
-pub static ASM_TEMPLATES: [(&str, u64, u64, u16, u16, u16, u16); 46] = [
+pub static ASM_TEMPLATES: [(&str, u64, u64, u16, u16, u16, u16); 49] = [
     ("mov__RRR_RR", 0x0000000000000202, 0x000fc20000000000, 0, 5, 0, 1),
     ("isetp__RRR_RR", 0x000000000000020c, 0x000fc20000000000, 5, 12, 1, 3),
     ("sel__RRR_RRR", 0x0000000000000207, 0x000fc20000000000, 17, 6, 4, 2),
@@ -1809,4 +1860,7 @@ pub static ASM_TEMPLATES: [(&str, u64, u64, u16, u16, u16, u16); 46] = [
     ("bra_", 0x0000000000000947, 0x000fc20000000000, 374, 6, 74, 2),
     ("fadd__RRR_RR", 0x0000000000000221, 0x000fc20000000000, 380, 8, 76, 5),
     ("hfma2__RIR", 0x0000000000000831, 0x0000020000000000, 388, 14, 81, 5),
+    ("fmul__RIR_RI", 0x0000000000000820, 0x000fc20000000000, 402, 9, 86, 3),
+    ("fadd__RRI_RI", 0x0000000000000421, 0x000fc20000000000, 411, 8, 89, 3),
+    ("mufu__RRR_RR", 0x0000000000000308, 0x0000020000000000, 419, 7, 92, 3),
 ];

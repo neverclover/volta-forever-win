@@ -156,7 +156,12 @@ pub(super) fn late(class_name: &str, word: u128, i: usize, what: &'static str) -
 pub(super) fn unmarked(class_name: &str, word: u128, what: &str) -> u128 {
     if matches!(
         what,
-        "same" | "ordinary registers" | "without its cache hint" | "half of a pair" | "product"
+        "same"
+            | "ordinary registers"
+            | "without its cache hint"
+            | "zero fill: load where the predicate holds"
+            | "half of a pair"
+            | "product"
     ) {
         let classes = &crate::generated::classes::VF_CLASSES;
         let bears_marks = classes.iter().find(|class| class.0 == class_name).is_some_and(|class| {

@@ -1,0 +1,30 @@
+//
+// k_half.ptx: the base of k_half.sm75.cubin, built by make_half_cubin.py.
+//
+// It is host-only data for the tests of the translator (the unit tests, tests/sass/compare.sh,
+// tests/sass/controls.sh): it is not run on a GPU. make_half_cubin.py replaces one global load
+// with a Turing zero-fill load (Pnz) and one IADD3 with Turing's packed f32-to-f16 conversion
+// (F2FP.PACK_AB), words the repository's own compiler output does not carry; the replacements
+// are the ones the CUDA 13.5 cuBLAS half GEMM has, with this kernel's registers. The Pnz load's
+// batch is set to 5, as ptxas writes the same loads in Volta code.
+//
+//    toolkits/cuda-12.9.2/bin/ptxas -arch=sm_75 -o IN.cubin tests/kernels/translate/k_half.ptx
+//    python3 -I tests/kernels/translate/make_half_cubin.py IN.cubin tests/kernels/translate/k_half.sm75.cubin
+//
+.version 8.0
+.target sm_75
+.address_size 64
+.visible .entry k(.param .u64 p)
+{
+    .reg .b64 %rd<3>;
+    .reg .b32 %r<9>;
+    ld.param.u64 %rd1, [p];
+    // The address, in an ordinary pair: the pointer is loaded from memory, not a kernel parameter.
+    ld.global.u64 %rd2, [%rd1];
+    ld.global.L2::128B.v4.b32 {%r2, %r3, %r4, %r5}, [%rd2];
+    add.u32 %r6, %r2, %r3;
+    add.u32 %r7, %r4, %r5;
+    add.u32 %r8, %r6, %r7;
+    st.global.b32 [%rd1], %r8;
+    ret;
+}

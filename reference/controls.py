@@ -47,9 +47,12 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
                 function (what the map does not have, the check did not look at)
     batched     an instruction with marks of register reuse that gets a stall which does not end
                 its group keeps the marks, which then name a batch (as until 2026-11-17)
-    rebatched   a load without its cache hint names another batch than the load: none where it
-                names one (as the translator gave it where it was made to say when it had read,
-                until 2026-11-26), BARRIER_EXEMPT where it names none
+    rebatched   a load the translation rebuilt (without its cache hint, or zero-filling) names
+                another batch than the load: none where it names one (as the translator gave it
+                where it was made to say when it had read, until 2026-11-26; a zero-fill load
+                until 2026-11-30), BARRIER_EXEMPT where it names none
+    f2fp_without_pack   the packed f32-to-f16 conversion without the PRMT that packs the halves
+    ldg_missing_zeros   a zero-filled load without the MOVs of RZ under its complement
     unmoved     the relocations on code stay at the offsets they had, where other instructions
                 are now (as until 2026-11-17; cuFFT has such kernels)
     named       the first relocation on code is made to name the function it is on, and the
@@ -578,6 +581,24 @@ def patched(control):
     kept_for_rows, whole_rows, half_of_pair, converted, accompanied = (
         Function.kept_for_rows, Function.whole_rows, Function.half_of_pair, Function.converted, Function.accompanied)
     given_back = Function.given_back
+    f2fp_f16, ldg_without_hints = Function.f2fp_f16, Function.ldg_without_hints
+    tanh = Function.tanh
+
+    def f2fp_without_pack(self, i, d, guard):
+        """The packed conversion without the instruction that packs the halves: the high half
+        is converted into a register of the translation and never used. The validator's rule
+        for the sequence must object."""
+        return [item for item in f2fp_f16(self, i, d, guard) if item.what != 'f2fp: pack halves']
+
+    def ldg_missing_zeros(self, i, d):
+        """A zero-filled load without the MOVs that zero it where its predicate does not hold:
+        what is out of range is loaded. The validator's rule for the sequence must object."""
+        return [item for item in ldg_without_hints(self, i, d) if item.what != 'zero fill: zeros elsewhere']
+
+    def tanh_without_reciprocal(self, i, d, guard):
+        """The tanh lowering without the reciprocal step: exp(2x) + 1, never inverted. The
+        validator's rule for the sequence must object."""
+        return [item for item in tanh(self, i, d, guard) if item.what != 'tanh: reciprocal']
 
     NOP = 0x000fc000000000000000000000007918
 
@@ -1339,6 +1360,9 @@ def patched(control):
         'lepc_second_predicate': {'callee_returns_through_lepc': lepc_second_predicate},
         'lepc_guarded': {'lepc_premise': lepc_guarded},
         'lepc_beside_call': {'return_addresses': lepc_beside_call},
+        'f2fp_without_pack': {'f2fp_f16': f2fp_without_pack},
+        'ldg_missing_zeros': {'ldg_without_hints': ldg_missing_zeros},
+        'tanh_without_reciprocal': {'tanh': tanh_without_reciprocal},
         'unsaved': {'stand_ins': unsaved},
         'blind': {'liveness': blind},
         'cut': {'liveness': cut},
@@ -1837,6 +1861,13 @@ def patched(control):
 
 CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'late_rule_nowait', 'close', 'doublesoon', 'doubleacross', 'drainless', 'undrained', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'lane_unread', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
 
+# Encodings of sm_75 that compilers of the repository do not write: a Turing zero-fill load
+# (Pnz) and an F2FP, both in k_half.sm75.cubin (make_half_cubin.py), as the CUDA 13.5 cuBLAS
+# half kernels have them; and MUFU.TANH, in k_tanh.sm75.cubin (from k_tanh.ptx), whose lowering
+# is in the CUDA 13.5 image's CUTLASS GELU kernels. tests/sass/controls.sh runs them in its
+# default pass (they change nothing on the cubins that have none of the encodings); they can also
+# be run by name with `-c`.
+HALF_CONTROLS = ['f2fp_without_pack', 'ldg_missing_zeros', 'tanh_without_reciprocal']
 # A direct call whose return address is the program counter of the LEPC immediately before it
 # (NVIDIA's libraries have such calls): the k_lepc cubins of tests/kernels/translate (made by
 # make_lepc_cubin.py) carry the pair and the cases that are not one, so these run in the passes of
@@ -1995,7 +2026,7 @@ def run(mc, control, path, out_dir, untouched, validated=True):
     """(problems validate.py finds, its first objection) for one cubin; (None, '') when the control
     changed nothing in its translation, which `untouched` holds by path. (`validated` false: the
     translation as it is is kept there and not validated.)"""
-    originals = {name: getattr(Function, name) for name in ('stand_ins', 'liveness', 'late', 'schedule', 'return_addresses', 'callee_returns_through_lepc', 'lepc_premise', 'matrix_load', 'matrix_product', 'kept', 'kept_gathering', 'given_back', 'all_predicates', 'waits_for', 'masked', 'translate', 'one',
+    originals = {name: getattr(Function, name) for name in ('stand_ins', 'liveness', 'late', 'schedule', 'return_addresses', 'callee_returns_through_lepc', 'lepc_premise', 'matrix_load', 'matrix_product', 'kept', 'kept_gathering', 'given_back', 'all_predicates', 'waits_for', 'masked', 'translate', 'one', 'f2fp_f16', 'ldg_without_hints', 'tanh',
                                                              'kept_for_rows', 'whole_rows', 'half_of_pair', 'converted', 'accompanied',
                                                              'from_memory', 'to_memory', 'frame_top', 'load_word', 'store_word', 'read_back')}
     for name, replacement in patched(control).items():
@@ -2265,13 +2296,14 @@ def run(mc, control, path, out_dir, untouched, validated=True):
             section.data = bytes(data)
         out = container.write()
     elif control == 'rebatched':
-        # Every load without its cache hint: no batch where it names one, BARRIER_EXEMPT (5)
-        # where it names none, with the same stall (where NVIDIA's table has that combination).
-        # On the translation as the translator gives it, after its last attempt (an attempt it
-        # gives up is not in it), by the map's rows: nothing of Function.translate is patched.
+        # Every load the translation rebuilt (one without its cache hint, or a zero-filling one):
+        # no batch where it names one, BARRIER_EXEMPT (5) where it names none, with the same stall
+        # (where NVIDIA's table has that combination). On the translation as the translator gives
+        # it, after its last attempt (an attempt it gives up is not in it), by the map's rows:
+        # nothing of Function.translate is patched.
         container = elf.Elf(out)
         for name, new, old, what in listing:
-            if what != 'without its cache hint':
+            if what not in ('without its cache hint', 'zero fill: load where the predicate holds'):
                 continue
             section = container.section('.text.' + name)
             data = bytearray(section.data)
@@ -3362,7 +3394,7 @@ def run(mc, control, path, out_dir, untouched, validated=True):
 def main():
     args, chosen, paths, unchecked = sys.argv[1:], [], [], False
     while args:
-        if args[0] == '-c' and len(args) > 1 and (args[1] in CONTROLS or args[1] in LEPC_CONTROLS):
+        if args[0] == '-c' and len(args) > 1 and (args[1] in CONTROLS or args[1] in HALF_CONTROLS or args[1] in LEPC_CONTROLS):
             chosen.append(args[1])
             args = args[2:]
         elif args[0] == '-u':
@@ -3376,7 +3408,7 @@ def main():
     ok, untouched = True, {}
     with tempfile.TemporaryDirectory(prefix='vf-controls-') as out_dir:
         print('%-10s %s' % ('control', '  '.join('%14s' % os.path.basename(p)[:14] for p in paths)))
-        for control in CONTROLS + [c for c in LEPC_CONTROLS if c not in CONTROLS]:
+        for control in CONTROLS + [c for c in HALF_CONTROLS + LEPC_CONTROLS if c not in CONTROLS]:
             if chosen and control not in chosen and control != 'as it is':
                 continue
             if control in PAIR_CONTROLS and not translate.PAIRS:

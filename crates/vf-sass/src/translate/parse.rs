@@ -225,6 +225,9 @@ pub(super) fn parse_function(
 
     // Turing's matrix instructions become sequences that go by the lane of the thread, read
     // once when the function is entered, and compute into exact-sized scratch registers.
+    // Turing's F2FP converts its high half in a register of its own (the pool's first one when
+    // the function has a pool), which is placed with the scratch registers. Turing's MUFU.TANH
+    // keeps its intermediate in one too.
     let needs_lane = src.iter().any(|d| is_matrix(d.name));
     let mut scratch_need: u32 = 0;
     for d in &src {
@@ -238,6 +241,14 @@ pub(super) fn parse_function(
             scratch_need = scratch_need.max(imma_scratch_need());
         }
     }
+    let needs_f2fp_temp = src.iter().any(|d| d.name == "f2fp__RRR" && d.op_or(OP_RA, 255) != 255);
+    let needs_tanh_temp = src
+        .iter()
+        .any(|d| d.name == "mufu__RRR_RR" && d.op_or(OP_MUFUOP, 0) == 9);
+    if scratch_need == 0 && (needs_f2fp_temp || needs_tanh_temp) && pool_need == 0 {
+        scratch_need = 1;
+    }
+    let scratch_align = if scratch_need == 1 && !needs_lane { 1 } else { 2 };
     let product_count = src.iter().filter(|d| d.name == "hmma_x8_").count() as u32;
 
     Ok(FuncData {
@@ -252,7 +263,7 @@ pub(super) fn parse_function(
         highest,
         scratch_need,
         ampere_scratch_need: 0,
-        scratch_align: 2,
+        scratch_align,
         needs_lane,
         product_count,
         entered_inside: false,
