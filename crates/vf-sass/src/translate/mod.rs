@@ -181,7 +181,7 @@ const AROUND: &[&str] = &[
 /// immediate (R_CUDA_ABS32_LO_32, R_CUDA_ABS32_HI_32).
 const HALVES: &[u32] = &[56, 57];
 /// The kinds whose results are written when they arrive (`docs/translator.md`, "Timing rules").
-const LATE_WRITER_KINDS: &[Kind] = &[Kind::MioFast, Kind::MioSlow];
+pub(super) const LATE_WRITER_KINDS: &[Kind] = &[Kind::MioFast, Kind::MioSlow];
 /// Fixed-time arithmetic whose result is written two cycles after the others'.
 const DEEP_WRITER_MNEMONICS: &[&str] = &["DADD", "DMUL", "DFMA", "HMMA"];
 
@@ -193,7 +193,7 @@ fn unannounced(d: &Decoded) -> bool {
 }
 
 /// The scoreboard on which a load added by the translation says its result is there.
-const ARRIVES: u32 = 4;
+pub(super) const ARRIVES: u32 = 4;
 /// The scoreboard of the instructions of a sequence that stands for a matrix instruction.
 const SEQUENCE: u32 = 5;
 /// The registers that the sequence of a matrix instruction computes into.
@@ -245,6 +245,15 @@ fn with_no_yield(word: u128, stall: u32, reuse: u128) -> u128 {
 #[inline]
 fn stall_of(word: u128) -> u32 {
     ((word >> USCHED) & 15) as u32
+}
+
+/// The scheduling field of `word` is 0, which is not a stall of no cycles: the descriptions of
+/// both instruction sets call it DRAIN (nothing issues after the instruction until what was
+/// issued before has drained). Every ERRBAR of NVIDIA's code has it; in its code for sm_70, no
+/// other instruction but the padding after the end of a function. Port of `machine.drains`.
+#[inline]
+pub(super) fn drains(word: u128) -> bool {
+    (word >> USCHED) & 31 == 0
 }
 
 #[inline]

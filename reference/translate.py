@@ -33,7 +33,7 @@ import elf
 import ampere
 import machine as MC
 import pairing
-from machine import ZERO, USCHED, WRITE_BARRIER, READ_BARRIER, WAIT, REUSE, NOP, marked, stall_of, with_stall
+from machine import ZERO, USCHED, WRITE_BARRIER, READ_BARRIER, WAIT, REUSE, NOP, drains, marked, stall_of, with_stall
 
 
 class Refused(Exception):
@@ -319,8 +319,11 @@ class Borrowed:
             if unannounced(d):
                 never |= bits(d.writes)
         # (`top`: the highest register that may be taken. The function's own highest; or, with
-        # a budget, registers above it too, which hold nothing anywhere.)
-        self.top = f.highest if top is None else max(top, f.highest)
+        # a budget, registers above it too, which hold nothing anywhere. Never past R254, the
+        # last register there is: at VF_BORROW=8 a function with products may take 16 above its
+        # own, and for one whose own reach R240 `kept` gave RZ and R256 to uniform predicates
+        # before the attempt was refused for its registers; the Rust translator stopped there.)
+        self.top = min(f.highest if top is None else max(top, f.highest), 254)
         self.busy = [(b | never) & ((1 << 255) - 1) for b in busy]
         # To make room (`victims_at`): what each instruction reads or writes itself, the
         # registers that receive a result nothing announces, the function's highest register.
@@ -1039,7 +1042,7 @@ class Function:
                     # part of a sequence whose later instruction says when the result is there,
                     # and what follows waits for it: the late arrival is handled.)
                     raise Refused('a borrowed register receives at 0x%x a result that nothing announces' % (16 * item.origin))
-                if board != 7 and written.intersection(item.borrows):
+                if board != 7 and written.intersection(item.borrows) and board not in item.also:
                     # A result of the translation that is written when it arrives, in a register
                     # the program may write next (where nothing reads it on some way, it would
                     # arrive over what the program wrote): the next instruction waits until it
@@ -1070,6 +1073,7 @@ class Function:
                 raise Refused('the translation of the instruction at 0x%x (%s) is not an sm_70 instruction: %032x' % (16 * item.origin, self.src[item.origin].c.name, item.word))
         self.return_addresses()
         self.schedule()
+        self.check_lepc_pairs()
         return self.finish()
 
     def liveness(self):
@@ -1109,14 +1113,15 @@ class Function:
             if d.mnemonic == 'EXIT' and unguarded:
                 falls = False
             elif name == 'ret__REL':
-                falls, target = not unguarded, None
+                # (A return under its second predicate is a conditional one: `unconditional`.)
+                falls, target = not pairing.unconditional(d), None
                 successors[i] += returns_to
             elif name == 'brx_' and 16 * i in self.tables:
                 # To one of the places its table lists.
                 falls, target = not unguarded, None
                 successors[i] += [t // 16 for t in self.tables[16 * i] if t % 16 == 0 and 0 <= t < 16 * n]
             elif d.mnemonic == 'RET' or d.mnemonic in ('BRX', 'JMX', 'JMP'):
-                falls, ends[i] = not unguarded, everything
+                falls, ends[i] = not (pairing.unconditional(d) if d.mnemonic == 'RET' else unguarded), everything
                 target = None
             elif d.mnemonic == 'BRA' and unguarded and true('Pp') and not ops.get('cond'):
                 # (BRA.DIV and BRA.CONV go by whether the threads of the warp are together: the
@@ -1490,12 +1495,13 @@ class Function:
 
     def unmarked(self, word, what):
         """`word`, an sm_70 instruction of kind `what`, without its marks of register reuse. In
-        an instruction of the program (kept as it is, or on ordinary registers) the three bits
-        are marks only when its operands can bear them and its stall ends a group
-        (`machine.with_stall`); otherwise they name a batch, which is no hint and stays. (Cleared
-        whatever they were until 2026-11-20: a texture load of the program that reads a borrowed
-        register lost its batch.) What the translation adds names no batch."""
-        if what in ('same', 'ordinary registers') and not (marked(self.mc.decode(70, word)) and 17 <= (word >> USCHED) & 31 <= 27):
+        an instruction of the program (kept as it is, on ordinary registers, or a load without
+        its cache hint) the three bits are marks only when its operands can bear them and its
+        stall ends a group (`machine.with_stall`); otherwise they name a batch, which is no hint
+        and stays. (Cleared whatever they were until 2026-11-20: a texture load of the program
+        that reads a borrowed register lost its batch; and a load without its cache hint until
+        2026-11-26.) What the translation adds names no batch."""
+        if what in ('same', 'ordinary registers', 'without its cache hint') and not (marked(self.mc.decode(70, word)) and 17 <= (word >> USCHED) & 31 <= 27):
             return word
         return word & ~REUSE
 
@@ -1613,18 +1619,34 @@ class Function:
         if name in mc.rule_of:
             out = self.rule(d, mc.rule_of[name], i)
             after = mc.decode(70, out)
-            def uniform(operand):
-                # Whether `operand` of the result stands for a uniform operand of the instruction:
-                # the register that stands for it in the whole function, or the one it was loaded
-                # into from the frame for this instruction.
-                back = ordinary_back(operand, ops)
-                return back != operand and (ops.get(back) in self.place or ops.get(back) in self._mem_regs)
-            if after is not None and after.kind in MC.LATE and any(
-                    letter == 'R' and operand in after.ops and uniform(operand)
-                    for letter, operand, span in mc._uses[(70, after.c.name)].reads):
-                # It reads a uniform register, and reads its operands late (`late`).
-                return [self.late(after.c, out, i, 'ordinary registers')]
-            return [Item(out, i, 'ordinary registers')]
+            await_write = False
+            if after is not None:
+                if after.kind in LATE_WRITERS and (out >> WRITE_BARRIER) & 7 == 7:
+                    writes_reg = any(l == 'R' and r != 255 for l, r in after.writes)
+                    writes_borrowed = self.borrow is not None and any(
+                        l == 'R' and r != 255 and r in self.borrow.used for l, r in after.writes)
+                    upgraded_writer = d.kind not in LATE_WRITERS and writes_reg
+                    if writes_borrowed or upgraded_writer:
+                        out = (out & ~(7 << WRITE_BARRIER)) | (ARRIVES << WRITE_BARRIER)
+                        await_write = upgraded_writer
+                def uniform(operand):
+                    # Whether `operand` of the result stands for a uniform operand of the instruction:
+                    # the register that stands for it in the whole function, or the one it was loaded
+                    # into from the frame for this instruction.
+                    back = ordinary_back(operand, ops)
+                    return back != operand and (ops.get(back) in self.place or ops.get(back) in self._mem_regs)
+                if after.kind in MC.LATE and any(
+                        letter == 'R' and operand in after.ops and uniform(operand)
+                        for letter, operand, span in mc._uses[(70, after.c.name)].reads):
+                    # It reads a uniform register, and reads its operands late (`late`).
+                    item = self.late(after.c, out, i, 'ordinary registers')
+                    if await_write:
+                        item.also.append(ARRIVES)
+                    return [item]
+            item = Item(out, i, 'ordinary registers')
+            if await_write:
+                item.also.append(ARRIVES)
+            return [item]
         raise Refused('no translation for %s (%s) at 0x%x' % (d.c.name, d.mnemonic, 16 * i))
 
     # ---- Turing's matrix instructions ---------------------------------------------------------------------------
@@ -2332,10 +2354,69 @@ class Function:
         return moved
 
     # ---- return addresses ----------------------------------------------------------------------------------
+    def lepc_premise(self, lepc, call):
+        """What a LEPC and the direct call after it must be for the callee to be asked whether
+        the LEPC is the call's return address: both under no predicate. A guarded LEPC leaves its
+        register as it was in the lanes it skips, which then call with something else there; a
+        call under a guard or under its second predicate is not made in some lanes, which go on
+        past it. And the LEPC's register is the first of a pair of general registers, Rd:Rd+1,
+        which is what `LEPC Rd` writes and `RET.ABS Ra` reads: an even one below R254. RZ holds
+        no address, and an odd register or R254 is no such pair (the descriptions make them
+        illegal; the decoders do not enforce that)."""
+        register = lepc.ops.get('Rd', 255)
+        return pairing.unconditional(lepc) and pairing.unconditional(call) and register % 2 == 0 and register < 254
+
+    def callee_returns_through_lepc(self, flow, target, register):
+        """Whether every RET the callee can reach is RET.ABS on `register`, adding 0x20 (the
+        call is two instructions after the LEPC), and nothing of the callee writes `register`.
+        A callee that calls others, exits, or has an unreachable RET is not shown to return
+        through it."""
+        src = self.src
+        if not 0 <= target < len(src):
+            return False
+        seen, work, rets = set(), [target], 0
+        while work:
+            i = work.pop()
+            if i in seen:
+                continue
+            seen.add(i)
+            d = src[i]
+            if d.c.name.startswith('call') or d.c.name == 'exit_':
+                return False
+            if d.mnemonic == 'RET':
+                if d.c.name not in ('ret__ABS', 'ret__ABS_UR') or d.ops.get('Ra') != register or d.ops.get('Ra_offset') != 0x20:
+                    return False
+                rets += 1
+                if pairing.unconditional(d):
+                    continue
+                # A guarded return is one way out; the other falls through, and must be a way
+                # back through the pair too. So is a return under its second predicate.
+            # LEPC Rd writes the pair Rd:Rd+1, and RET.ABS Ra reads the pair: a write of either
+            # half between them makes the return address wrong.
+            if any(l == 'R' and r != 255 and (r == register or r == register + 1) for l, r in d.writes):
+                return False
+            for t in flow.succ[i]:
+                if 0 <= t < len(src):
+                    work.append(t)
+        return rets > 0
+
+    def check_lepc_pairs(self):
+        """The scheduling may put fillers between items: the LEPC and the call it gives the
+        return address of must still be next to each other, or the callee returns into the
+        filler."""
+        for lepc_old, call_old in self.lepc_pairs:
+            lepc = next((i for i, it in enumerate(self.items)
+                         if 16 * it.origin == lepc_old and it.d is not None and it.d.mnemonic == 'LEPC'), None)
+            call = next((i for i, it in enumerate(self.items)
+                         if 16 * it.origin == call_old and it.d is not None and it.d.c.name.startswith('call_rel')), None)
+            if lepc is None or call is None or call != lepc + 1:
+                raise Refused('the LEPC at 0x%x and the call it gives the return address of are not adjacent after scheduling' % lepc_old)
+
     def return_addresses(self):
         """A callee is told where to return by a number: the offset of the instruction after the call,
         put in a register by a MOV before the call. When the code moves, so must that number. The MOV
         is found by what it does, and a function in which it is not found exactly is refused."""
+        self.lepc_pairs = []
         mc, items = self.mc, self.items
         def immediate(item):
             d = item.d
@@ -2351,6 +2432,25 @@ class Function:
         for k, item in enumerate(items):
             if item.first:
                 first_of[16 * item.origin] = k
+        # A LEPC immediately before a direct call is that call's return address: both instructions
+        # move with the code, so the address the LEPC reads stays the instruction after the call.
+        lepc_links = set()
+        for k in range(1, len(items)):
+            if not items[k].d.c.name.startswith('call_rel') or 16 * items[k].origin in self.targets:
+                continue
+            if items[k - 1].d.mnemonic == 'LEPC':
+                lepc_links.add(k - 1)
+        # The callee decides; the flow of the source is built only when there is a pair to
+        # judge. Only an accepted pair exempts its LEPC from "without a call after it".
+        flow = pairing.Flow(self) if lepc_links else None
+        accepted_lepc, accepted_call = set(), set()
+        if flow is not None and flow.known:
+            for k in lepc_links:
+                item = items[k + 1]
+                if self.lepc_premise(items[k].d, item.d) and item.target is not None and self.callee_returns_through_lepc(
+                        flow, item.target // 16, items[k].d.ops['Rd']):
+                    accepted_lepc.add(k)
+                    accepted_call.add(k + 1)
         for k, item in enumerate(items):
             name = item.d.c.name
             if name == 'brx_' and 16 * item.origin in self.tables:
@@ -2368,15 +2468,25 @@ class Function:
                 if not name.startswith('call_rel'):
                     raise Refused('%s at 0x%x: a jump that is not understood' % (item.d.mnemonic, 16 * item.origin))
                 back = 16 * item.origin + 16
-                found = [j for j in movs.get(back, [])]
-                if len(found) != 1 or found[0] > k:
-                    raise Refused('the return address of the call at 0x%x is not given by exactly one MOV' % (16 * item.origin))
-                j = found[0]
-                register = items[j].d.ops['Rd']
-                for between in items[j + 1:k]:
-                    if ('R', register) in between.d.writes or (between.first and 16 * between.origin in self.targets) or between.d.kind == 'BRU':
-                        raise Refused('the return address of the call at 0x%x does not reach it in a straight line' % (16 * item.origin))
-                items[j].fix = back
+                # The callee decides: when every one of its RETs returns with RET.ABS on the
+                # register of the LEPC immediately before the call, and nothing of it writes
+                # that register, the pair is this call's return address and no MOV of the same
+                # number is one (it may be data). Otherwise the call is an ordinary one:
+                # exactly one MOV of the return address before it, reaching it in a straight
+                # line, is fixed up, as without a LEPC; none or several are refused.
+                pair = k in accepted_call
+                if pair:
+                    self.lepc_pairs.append((16 * items[k - 1].origin, 16 * item.origin))
+                else:
+                    found = [j for j in movs.get(back, [])]
+                    if len(found) != 1 or found[0] > k:
+                        raise Refused('the return address of the call at 0x%x is not given by exactly one MOV' % (16 * item.origin))
+                    j = found[0]
+                    register = items[j].d.ops['Rd']
+                    for between in items[j + 1:k]:
+                        if ('R', register) in between.d.writes or (between.first and 16 * between.origin in self.targets) or between.d.kind == 'BRU':
+                            raise Refused('the return address of the call at 0x%x does not reach it in a straight line' % (16 * item.origin))
+                    items[j].fix = back
             elif name.startswith('call_abs'):
                 # Through a register: the address to return to is the program counter (LEPC) plus the
                 # difference of two numbers, added by the IADD3 that reads the three.
@@ -2404,7 +2514,7 @@ class Function:
                     raise Refused('the call at 0x%x: its return address 0x%x is not an instruction' % (16 * item.origin, back))
                 items[values[0]].fix, items[values[1]].fix = back, 16 * items[lepc].origin
             elif item.d.mnemonic == 'LEPC':
-                if not any(items[j].d.c.name.startswith('call_abs') for j in range(k + 1, min(len(items), k + 16))):
+                if k not in accepted_lepc and not any(items[j].d.c.name.startswith('call_abs') for j in range(k + 1, min(len(items), k + 16))):
                     raise Refused('LEPC at 0x%x without a call after it' % (16 * item.origin))
 
     # ---- scheduling -----------------------------------------------------------------------------------------
@@ -2538,7 +2648,12 @@ class Function:
                     break
                 named = {(items[j].word >> WRITE_BARRIER) & 7, (items[j].word >> READ_BARRIER) & 7} - {7}
                 if (items[j].changed or items[k].changed or items[j].says) and any(mask >> s & 1 for s in named):
-                    items[k - 1].word = with_stall(items[k - 1].word, stall_of(items[k - 1].word) + 2 - distance, marked(items[k - 1].d))
+                    # (On the instruction before the wait; before that one where it drains: an
+                    # ERRBAR keeps its field, `delay`.)
+                    m = k - 1
+                    while m > j and drains(items[m].word):
+                        m -= 1
+                    items[m].word = with_stall(items[m].word, stall_of(items[m].word) + 2 - distance, marked(items[m].d))
                     break
 
     def goes_on(self, a):
@@ -2601,11 +2716,16 @@ class Function:
 
     def delay(self, k, cycles, inserted):
         """Make what follows item `k` start `cycles` later: a longer stall on it, and instructions
-        that do nothing but wait after it when a stall cannot hold it all."""
+        that do nothing but wait after it when a stall cannot hold it all. An instruction that
+        drains (`drains`: ERRBAR) keeps its field, and the cycles are all in instructions that
+        do nothing after it: NVIDIA's code has no ERRBAR that does not drain. (Until 2026-11-27
+        its field was made a stall: after MEMBAR.ALL.SYS, an ERRBAR before a store that the
+        translation rewrote no longer drained, in PyTorch's `c10d::cuda::detail::kernel_barrier`.)"""
         item = self.items[k]
-        room = 15 - stall_of(item.word)
+        room = 0 if drains(item.word) else 15 - stall_of(item.word)
         take = min(room, cycles)
-        item.word = with_stall(item.word, stall_of(item.word) + take, marked(item.d))
+        if take:
+            item.word = with_stall(item.word, stall_of(item.word) + take, marked(item.d))
         left = cycles - take
         while left > 0:
             step = min(15, left)

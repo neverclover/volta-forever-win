@@ -18,6 +18,9 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
                 predicates are a mask, a number: the tables do not say which)
     nowait      the instruction after one that reads late a register of the translation does not
                 wait for it
+    late_rule_nowait
+                the instruction after a late writer translated from a non-late instruction under
+                no scoreboard does not wait for its write scoreboard
     close       a wait comes one cycle after the instruction that names its scoreboard
     doublesoon  the instruction after an instruction of double precision, which reads its
                 result, comes 6 cycles after it, as in code for sm_80 (Volta's own code has 8 or
@@ -28,6 +31,15 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
                 the branch (as the reciprocal of a double-precision division is in code for
                 sm_80: the schedule sees straight-line code, and so did the validator's rule
                 until 2026-11-25)
+    drainless   where an instruction whose scheduling field is DRAIN (an ERRBAR after
+                MEMBAR.SC.GPU) stands between an instruction of double precision and a reader of
+                its result that is closer than Volta's distance, the drain becomes a stall of
+                one, and the reader is brought one cycle under that distance if it is not
+                already (from the instruction before it): what the validator lets pass after a
+                drain, it must not let pass without one, wait for a scoreboard or not
+    undrained   where the schedule needs cycles after an instruction that drains (ERRBAR), they
+                are a stall of it, which then no longer drains (as until 2026-11-27: PyTorch's
+                `c10d::cuda::detail::kernel_barrier`)
     returns     a number that makes a return address is off by one instruction
     waitless    what an instruction waited for, the first instruction of what it became does not
                 wait for (ULDC lost its wait that way until a review found it)
@@ -35,6 +47,9 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
                 function (what the map does not have, the check did not look at)
     batched     an instruction with marks of register reuse that gets a stall which does not end
                 its group keeps the marks, which then name a batch (as until 2026-11-17)
+    rebatched   a load without its cache hint names another batch than the load: none where it
+                names one (as the translator gave it where it was made to say when it had read,
+                until 2026-11-26), BARRIER_EXEMPT where it names none
     unmoved     the relocations on code stay at the offsets they had, where other instructions
                 are now (as until 2026-11-17; cuFFT has such kernels)
     named       the first relocation on code is made to name the function it is on, and the
@@ -44,6 +59,11 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
     unguarded   the loads that stand for a matrix load under a guard have no guard
     lanes       in the sequence that stands for a matrix load or product, a value is taken from
                 another lane, or another part of the lane's number
+    lane_unread the lane is not read: every S2R of SR_LANEID that the translator puts in for
+                matrix sequences (at the entry below level 3, at the instruction at level 3) is
+                left out, with its line of the map, at every attempt: the sequences take for the
+                lane what their register holds (the first head of pull request #16 did so at
+                VF_BORROW=3 in 37 Triton functions)
     unwaited    in such a sequence, what reads the result of shuffles does not wait for them
     unordered   where a store before a matrix load reads, as nothing orders it, a destination
                 that the sequence writes with arithmetic first: the lanes of the rows of a plain
@@ -91,6 +111,31 @@ sm_75 cubins named with it, and counts what validate.py finds. A control that pa
     misruled    the immediate of the first instruction translated by a rule to ordinary registers
                 is altered by one
 
+With a LEPC immediately before a direct call (the k_lepc cubins of tests/kernels/translate):
+
+    lepc_not_adjacent
+                a NOP between the LEPC and the call of a pair: the callee returns into it
+    lepc_register_changed
+                the LEPC of a pair writes another even pair than the one the callee returns
+                through
+    lepc_upper_unseen
+                a write of Rd+1, the upper half of the LEPC's pair, does not end the pair
+                (k_lepc.upper-written: the callee writes R5 between `LEPC R4` and its return)
+    lepc_guarded_return
+                every return ends the walk of the callee: the lanes of a guarded one go on
+                unseen (k_lepc.guarded-return: they return by a RET.REL through a MOV left as it
+                was)
+    lepc_second_predicate
+                a return is conditional by its guard only, not by its second predicate
+                (k_lepc.second-predicate: the same with `RET.ABS.NODEC P0, R6 0x20`)
+    lepc_guarded
+                a LEPC under a guard is taken as the return address of the call after it
+                (k_lepc.guarded-lepc: `@P0 LEPC R6`, which every lane that calls skips)
+    lepc_beside_call
+                a LEPC before a direct call that is not a pair is let be, and the call is
+                translated as an ordinary one (k_lepc.beside-call: the program stores the LEPC's
+                number, which the translation changes)
+
 With pairs of products on whole rows (the translation as it is has them, unless VF_PAIRS=0:
 these change nothing then):
 
@@ -112,6 +157,37 @@ these change nothing then):
                 must object: nothing else looks at the states of the accumulators)
     notalso     a load whose result in Turing's layout something else reads does not give it
                 (the same: only the checker of plans knows who reads what)
+    halfsplit   the first half of a pair names another scoreboard than its partner, which shares
+                its accumulators (each half still waits for its own scoreboard)
+    halfnoarrive
+                in a function with a whole-row load whose program's load named no scoreboard, the
+                halves of pairs name another scoreboard and do not wait for the load's own
+    halfreuse   the first step of a half of a pair marks its accumulator source (Rc) for register
+                reuse with the no-yield stall bit set: the next step reads Rc+2 (or RZ) and the
+                first step may write Rc itself
+    halfnoyield the first three steps of a half of a pair carry register-reuse marks on A and B
+                without the no-yield stall bit (bit 4 of usched): on Volta those bits then name a
+                batch (REQ_BAR) instead of register reuse
+    halfgroups  the halves of pairs that do not interfere with the first pair of a function (no
+                register that one writes is read or written by the other, as their steps name
+                them) say on another scoreboard than it, each group on one, and each half still
+                waits for SEQUENCE: main's rule (all halves on one scoreboard) must object, as it
+                did before the decoded checks of pull request #23, which do not
+    halfsource  in the ORIGINAL, the first product of a later pair of a function adds to what the
+                first product of its first pair wrote (its Rc made that one's Rd), and that program
+                is translated as it is; the halves of a pair whose first half reads what another
+                pair writes, and writes nothing that pair writes, say on another scoreboard and do
+                not wait for SEQUENCE: two halves that interfere only through a source register
+
+With companions (VF_COMPANIONS=1: address shuffles hoisted out of loops, docs/pairs.md section 12):
+
+    compnotsettled
+                the instruction before companion shuffles stalls 2 cycles, not 15
+    compbadlane a companion's lane offset or shuffle clamp is corrupted
+    compdrop    the first place that makes companions leaves them out
+    compnonwhole
+                a companion is also made at a reachable non-whole place (every companion still
+                stands, so only qcheck.py's whole-place rule objects)
 
 With a predicate that the program writes late (a comparison of doubles, an instruction of a late
 kind: docs/translator.md, "Predicates written late"; the translator takes such a predicate only
@@ -142,6 +218,8 @@ at the default; with VF_BORROW=1 every function does:
     no_late_borrow
                 an instruction of the program that reads a borrowed register late does not say
                 when it has read
+    late_writer a late writer (MIO_FAST or MIO_SLOW) that writes a borrowed register does not say
+                when it writes
     written_pair
                 the pair given at an instruction is one that the original instruction writes
     shared_home what the homes take is forgotten once they are chosen: a register given at an
@@ -318,8 +396,10 @@ Printed for each control and cubin: the number of problems; `=` when the control
 nothing in that cubin's translation, its map or its lives (it has nothing of what the control
 takes away, and says nothing); or `refused` when all that the control changed is functions that
 the translator then refused: they are traps, and nothing of what the control did reaches the
-validator. The exit status is 0 when the translation as it is has no problem and every control is
-objected to in every cubin whose translation it changes, but the cases of RIGHT_THERE (below).
+validator (for `written_pair` also when no instruction has a pair that it writes in the result:
+the translator refused every such pair and translated otherwise, `pairs_written`). The exit
+status is 0 when the translation as it is has no problem and every control is objected to in
+every cubin whose translation it changes, but the cases of RIGHT_THERE (below).
 (Until 2026-11-23 a control objected to in one cubin passed here, whatever the others.) Which cubins: ones that have what the controls take away
 (predicates saved, a P2R of the program next to a uniform predicate, a call that is told where
 to return). With -c, only the controls named (and the translation as it is). With -u, the
@@ -342,7 +422,7 @@ tests/sass/controls.sh fail on each but those of RIGHT_THERE, each looked at.
 import collections, inspect, os, re, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import elf, machine, translate
-from machine import READ_BARRIER, WRITE_BARRIER, WAIT, stall_of, with_stall
+from machine import READ_BARRIER, REUSE, USCHED, WRITE_BARRIER, WAIT, stall_of, with_stall
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 Function = translate.Function
@@ -446,13 +526,163 @@ def complemented(mc, data, same, listing):
     return None
 
 
+SOURCED = []     # the products that halfsource put on another scoreboard, in the cubin at hand
+
+
+def sourced(mc, data, listing):
+    """The cubin `data` changed in the first function where the translation as it is (its map,
+    `listing`) makes halves of pairs of two pairs or more: the first product of a later pair (one
+    after both products of the first pair, before the other product of its own, which has the
+    same A and the other B of the pair), whose accumulators are apart from those of the first
+    pair and which adds to its own destination, is made to add to the destination of the first
+    product of the first pair (its Rc made that one's Rd). None when no function has one."""
+    at = collections.defaultdict(set)
+    for function, new, old, what in listing:
+        if what == 'half of a pair':
+            at[function].add(old)
+    four = lambda base: set(range(base, base + 4))
+    container = elf.Elf(data)
+    for s in container.sections:
+        if not s.name.startswith('.text.') or s.type != 1:
+            continue
+        products = []
+        for x in sorted(at[s.name[len('.text.'):]]):
+            d = mc.decode(75, int.from_bytes(s.data[x:x + 16], 'little'))
+            if d is not None and d.c.name == 'hmma_x8_' and all(o in d.ops for o in ('Rd', 'Ra', 'Rb', 'Rc')):
+                products.append((x, d))
+        if len(products) < 4:
+            continue
+        pair = lambda d: (d.ops['Ra'], d.ops['Rb'] >> 1)
+        x0, d0 = products[0]
+        first = [(x, d) for x, d in products if pair(d) == pair(d0)]
+        theirs = set().union(*(four(d.ops['Rd']) for x, d in first))
+        for x, d in products:
+            mate = [(y, e) for y, e in products if y > x and pair(e) == pair(d) and e.ops['Rb'] == d.ops['Rb'] ^ 1]
+            if (x <= max(y for y, e in first) or pair(d) == pair(d0) or not mate or d.ops['Rc'] != d.ops['Rd']
+                    or four(d.ops['Rd']) & theirs or four(mate[0][1].ops['Rd']) & theirs):
+                continue
+            c = d.c
+            for kind, fields, what in mc.d75.plan(c):
+                if kind == 'operand' and what == 'Rc':
+                    word = fields[0].put(int.from_bytes(s.data[x:x + 16], 'little'), d0.ops['Rd'])
+                    s.data = s.data[:x] + word.to_bytes(16, 'little') + s.data[x + 16:]
+                    return container.write()
+    return None
+
+
 def patched(control):
     """{method name: replacement} for `control`."""
     stand_ins, liveness, late, schedule, return_addresses = (
         Function.stand_ins, Function.liveness, Function.late, Function.schedule, Function.return_addresses)
     matrix_load, matrix_product, kept = Function.matrix_load, Function.matrix_product, Function.kept
-    kept_for_rows, whole_rows, half_of_pair, converted = Function.kept_for_rows, Function.whole_rows, Function.half_of_pair, Function.converted
+    kept_for_rows, whole_rows, half_of_pair, converted, accompanied = (
+        Function.kept_for_rows, Function.whole_rows, Function.half_of_pair, Function.converted, Function.accompanied)
     given_back = Function.given_back
+
+    NOP = 0x000fc000000000000000000000007918
+
+    def lepc_not_adjacent(self):
+        """The LEPC of a direct call and the call, with a NOP between them: the callee returns
+        into the NOP, not to it. The validator's adjacency rule for the pair must object."""
+        out = return_addresses(self)
+        for k in range(len(self.items) - 1):
+            one, two = self.items[k], self.items[k + 1]
+            if one.d is not None and two.d is not None and one.d.mnemonic == 'LEPC' and two.d.c.name.startswith('call_rel'):
+                nop = translate.Item(NOP, one.origin, 'same', changed=False)
+                nop.d = self.mc.decode(75, NOP)
+                self.items.insert(k + 1, nop)
+                break
+        # So that the translation with the filler reaches the validator: the translator's own
+        # check after scheduling would refuse it, and the point here is what the validator sees.
+        self.check_lepc_pairs = lambda: None
+        return out
+
+    def lepc_register_changed(self):
+        """The LEPC of a direct call writes another register than the one the callee returns
+        through. The validator's rule for the pair must object."""
+        out = return_addresses(self)
+        for item in self.items:
+            if item.d is not None and item.d.mnemonic == 'LEPC':
+                # (Another even pair: R7, which this made of R6 until 2026-11-27, is no pair at
+                # all, and would fall to a rule of the register's alignment as well.)
+                register = item.d.ops['Rd']
+                item.word = self.put(item.d.c, item.word, 'Rd', register ^ 2 if register < 254 else 4)
+                break
+        return out
+
+    # The translator's walk of the callee of a LEPC and a direct call, and its premise of a pair,
+    # as they are, given what an earlier version of them saw: the source with an instruction
+    # changed, or a LEPC without its guard. The arguments are bound by their names, and the
+    # change is made again at every call, so at every attempt of the translator at a function.
+    walk, premise = Function.callee_returns_through_lepc, Function.lepc_premise
+    walk_parameters, premise_parameters = inspect.signature(walk), inspect.signature(premise)
+
+    def seen_as(d, writes=None, **ops):
+        """A copy of the decoded instruction `d`, with `writes` and the operands `ops` changed
+        (`Pg_not` is `Pg@not`)."""
+        out = machine.Decoded()
+        for slot in machine.Decoded.__slots__:
+            setattr(out, slot, getattr(d, slot))
+        out.ops = dict(d.ops, **{k.replace('_not', '@not'): v for k, v in ops.items()})
+        if writes is not None:
+            out.writes = writes
+        return out
+
+    def walking(change, doc):
+        """The walk, on the source as `change(d, register)` makes each instruction of it."""
+        def walk_changed(*args, **kwargs):
+            given = walk_parameters.bind(*args, **kwargs)
+            self, register = given.arguments['self'], given.arguments['register']
+            src = self.src
+            self.src = [change(d, register) for d in src]
+            try:
+                return walk(*given.args, **given.kwargs)
+            finally:
+                self.src = src
+        walk_changed.__doc__ = doc
+        return walk_changed
+
+    lepc_upper_unseen = walking(
+        lambda d, register: seen_as(d, writes=[w for w in d.writes if w != ('R', register + 1)]) if ('R', register + 1) in d.writes else d,
+        """A write of the upper half of the LEPC's pair, Rd+1, does not end the pair (as until
+        8e6fce7): a callee that writes it is taken to return through the pair.""")
+    lepc_guarded_return = walking(
+        lambda d, register: seen_as(d, Pg=7, Pg_not=0, Pp=7, Pp_not=0) if d.mnemonic == 'RET' else d,
+        """Every return ends the walk of the callee (as until 8e6fce7): the lanes of a guarded one
+        that fall through are taken to have returned.""")
+    lepc_second_predicate = walking(
+        lambda d, register: seen_as(d, Pp=7, Pp_not=0) if d.mnemonic == 'RET' else d,
+        """A return is taken to be conditional by its guard only, not by its second predicate (as
+        at 8e6fce7).""")
+
+    def lepc_guarded(*args, **kwargs):
+        """A LEPC under a guard is taken as the call's return address (as at 8e6fce7)."""
+        given = premise_parameters.bind(*args, **kwargs)
+        given.arguments['lepc'] = seen_as(given.arguments['lepc'], Pg=7, Pg_not=0)
+        return premise(*given.args, **given.kwargs)
+
+    def lepc_beside_call(self):
+        """A LEPC immediately before a direct call that is not a pair is let be, and the call is
+        translated as an ordinary one, its MOV fixed (as until 8e6fce7): each LEPC that the
+        translator refuses as one without a call after it, and that is right before a direct
+        call, is kept out of the sight of return_addresses, and put back after it."""
+        hidden, relocate = [], list(self.relocate)
+        try:
+            while True:
+                try:
+                    return return_addresses(self)
+                except translate.Refused as refused:
+                    m = re.match(r'LEPC at 0x([0-9a-f]+) without a call after it$', str(refused))
+                    at = int(m.group(1), 16) if m else None
+                    k = next((k for k in range(len(self.items) - 1) if at is not None and 16 * self.items[k].origin == at
+                              and self.items[k].d.mnemonic == 'LEPC' and self.items[k + 1].d.c.name.startswith('call_rel')), None)
+                    if k is None:
+                        raise
+                    hidden.append((k, self.items.pop(k)))
+                    self.relocate = list(relocate)
+        finally:
+            for k, item in reversed(hidden):
+                self.items.insert(k, item)
 
     def alive_scratch_pred(self):
         """For each minimum (scratch_at): replace its predicate with the HIGHEST one that
@@ -564,6 +794,50 @@ def patched(control):
                 written -= set(y.d.writes)
                 if not written:
                     break
+
+    def drainless(self):
+        schedule(self)
+        items = self.items
+        for k, item in enumerate(items):
+            if item.d.mnemonic not in ('DADD', 'DMUL', 'DFMA', 'DSETP'):
+                continue
+            written, cycles, drains = set(item.d.writes), stall_of(item.word), []
+            for b in range(k + 1, min(k + 12, len(items))):
+                y = items[b]
+                reads = [(letter, role) for letter, register, role in y.d.reads if (letter, register) in written]
+                if reads:
+                    need = max(15 if letter == 'P' and (role == 'guard' or y.d.kind == 'BRU')
+                               else 8 if y.d.kind == 'FMALITE' else 9 for letter, role in reads)
+                    # A stall of one where the drain was; and where the reader is not then under
+                    # the floor (one cycle short of it), the cycles it lacks taken from the
+                    # instruction before it, which keeps one at least.
+                    short = cycles + len(drains) - need + 1
+                    before = items[b - 1]
+                    if drains and (short <= 0 or b - 1 not in drains and stall_of(before.word) - short >= 1):
+                        for j in drains:
+                            items[j].word = with_stall(items[j].word, 1)
+                        if short > 0:
+                            before.word = with_stall(before.word, stall_of(before.word) - short, machine.marked(before.d))
+                    break
+                if y.d.kind == 'BRU' and y.d.mnemonic not in ('BSSY', 'BMOV'):
+                    break
+                written -= set(y.d.writes)
+                if not written:
+                    break
+                if (y.word >> machine.USCHED) & 31 == 0:
+                    drains.append(b)
+                cycles += stall_of(y.word)
+
+    def undrained(self, k, cycles, inserted):
+        # Function.delay as it was until 2026-11-27: the cycles on the item, whatever its field.
+        item = self.items[k]
+        take = min(15 - stall_of(item.word), cycles)
+        item.word = with_stall(item.word, stall_of(item.word) + take, machine.marked(item.d))
+        left = cycles - take
+        while left > 0:
+            inserted.append((k, with_stall(machine.NOP, min(15, left))))
+            left -= min(15, left)
+        return cycles
 
     def returns(self):
         return_addresses(self)
@@ -766,6 +1040,180 @@ def patched(control):
         finally:
             load['also'] = was
 
+    # (The controls of halves below and those of companions wrap `half_of_pair(self, i, d,
+    # wait)` and `accompanied(self, i, plan)`, as `halfswap`, `halfk`, `inplace` and `stepfast`
+    # do: translate.py calls each at one place, with the arguments in their places. They take
+    # `i`, the first, by its place and give the others on as they come; a call by names would
+    # end the control's process with a TypeError, which controls.sh reports, and none could take
+    # one argument for another, as `unpaired` did of `Function.translate` until it bound them by
+    # name. Each alters every call, so every attempt of the translator. What one keeps from a call
+    # to the next is kept beside the plan it was worked out for (`interfering`, `compnonwhole`),
+    # so that an attempt with another plan works it out again; `halfsource` notes the products it
+    # moved, for `run` to tell a cubin where it moved none.)
+    def halfsplit(self, i, *args):
+        new = half_of_pair(self, i, *args)
+        if i in self.q.sites and self.q.sites[i]['half'] == 0 and len(self.q.sites) >= 2:
+            sb = (new[3].word >> WRITE_BARRIER) & 7
+            alt = (sb + 1) & 3
+            new[3].word = (new[3].word & ~(7 << WRITE_BARRIER)) | (alt << WRITE_BARRIER)
+            new[0].word |= 1 << (WAIT + alt)
+        return new
+
+    def halfnoarrive(self, i, d, wait):
+        new = half_of_pair(self, i, d, wait)
+        arrive_rds = {self.q.loads[j]['rd'] for j in self.q.loads
+                      if ((self.src[j].word >> WRITE_BARRIER) & 7) == 7}
+        if arrive_rds and any(
+                (s['ra'] in arrive_rds or s['rb'] in arrive_rds)
+                and not (((self.src[k].word >> WAIT) & 63) >> translate.SEQUENCE & 1)
+                for k, s in self.q.sites.items()):
+            sb = (new[3].word >> WRITE_BARRIER) & 7
+            if sb == translate.SEQUENCE:
+                alt = 3
+                new[3].word = (new[3].word & ~(7 << WRITE_BARRIER)) | (alt << WRITE_BARRIER)
+                new[0].word |= 1 << (WAIT + alt)
+            if not (wait & (1 << (WAIT + translate.SEQUENCE))):
+                new[0].word &= ~(1 << (WAIT + translate.SEQUENCE))
+        return new
+
+    def halfreuse(self, *args):
+        new = half_of_pair(self, *args)
+        # Mark Rc for reuse on STEP0 with no-yield usched=18 (batch==0): STEP1 reads Rc+2 (or RZ),
+        # and STEP0 may write Rc itself when accumulating in place.
+        reuse_shift = (REUSE & -REUSE).bit_length() - 1
+        new[0].word = (new[0].word & ~(31 << USCHED) & ~REUSE) | (18 << USCHED) | (4 << reuse_shift)
+        return new
+
+    def halfnoyield(self, *args):
+        new = half_of_pair(self, *args)
+        # Mark Ra and Rb for reuse on STEP0..2 without the no-yield bit (16 << USCHED):
+        # on Volta the same bits then name a batch (REQ_BAR) instead of register reuse.
+        reuse_shift = (REUSE & -REUSE).bit_length() - 1
+        for item in new[:3]:
+            item.word = (item.word & ~(16 << USCHED)) | (3 << reuse_shift)
+        return new
+
+    def interfering(self):
+        """{site: the first site of its group} for the plan of this function: the products of
+        pairs joined when one writes a register that the other reads or writes, by the registers
+        that half_of_pair gives their steps (A, B and the accumulators each step reads, the
+        accumulators of both products it writes). Kept beside the plan it is for."""
+        q = self.q
+        kept = getattr(self, '_interfering', None)
+        if kept is not None and kept[0] is q:
+            return kept[1]
+        four = lambda base: set(range(base, base + 4)) if base is not None else set()
+        uses = {}
+        for k, site in q.sites.items():
+            wrote = four(site['x']) | four(site['y'])
+            a, b = self.half_row(site['ra'], site['a'], site['half']), self.half_row(site['rb'], site['p'], site['half'])
+            uses[k] = ({a, a + 1, b, b + 1} | (wrote if site['half'] else four(site['cx']) | four(site['cy'])), wrote)
+        first = {k: k for k in uses}
+        def root(k):
+            while first[k] != k:
+                k = first[k]
+            return k
+        for u in sorted(uses):
+            for v in sorted(uses):
+                if u < v and (uses[u][1] & uses[v][1] or uses[u][0] & uses[v][1] or uses[u][1] & uses[v][0]):
+                    ru, rv = root(u), root(v)
+                    first[max(ru, rv)] = min(ru, rv)
+        groups = {k: root(k) for k in uses}
+        self._interfering = (q, groups)
+        return groups
+
+    def moved(word_0, word_3, board):
+        """The first and last steps of a half that says on `board` when its result is there, and
+        waits for it on its first step."""
+        return word_0 | (1 << (WAIT + board)), (word_3 & ~(7 << WRITE_BARRIER)) | (board << WRITE_BARRIER)
+
+    def halfgroups(self, i, *args):
+        new = half_of_pair(self, i, *args)
+        groups = interfering(self)
+        if groups[i] != min(groups):
+            new[0].word, new[3].word = moved(new[0].word, new[3].word, 2)
+        return new
+
+    def halfsource(self, i, d, wait):
+        new = half_of_pair(self, i, d, wait)
+        four = lambda base: set(range(base, base + 4)) if base is not None else set()
+        sites = self.q.sites
+        half_0 = i if sites[i]['half'] == 0 else sites[i]['partner']
+        mine = four(sites[half_0]['x']) | four(sites[half_0]['y'])
+        reads = four(sites[half_0]['cx']) | four(sites[half_0]['cy'])
+        if any(reads & (four(s['x']) | four(s['y'])) and not mine & (four(s['x']) | four(s['y']))
+               for k, s in sites.items() if k not in (half_0, sites[half_0]['partner'])):
+            new[0].word, new[3].word = moved(new[0].word, new[3].word, 2)
+            if not wait & (1 << (WAIT + translate.SEQUENCE)):
+                new[0].word &= ~(1 << (WAIT + translate.SEQUENCE))
+            SOURCED.append(i)
+        return new
+
+    def compnotsettled(self, i, plan):
+        new = accompanied(self, i, plan)
+        if new:
+            new[0].word = with_stall(new[0].word, 2)
+        return new
+
+    def compbadlane(self, i, plan):
+        new = accompanied(self, i, plan)
+        c = self.mc.md70.by_name['iadd3_imm__RsIR_RIR']
+        for item in new:
+            if item.what == 'companion: lane':
+                item.word = self.put(c, item.word, 'Sb', self.mc.d70.operands(c, item.word)['Sb'] ^ 2)
+                return new
+        shfl = self.mc.md70.by_name['shfl__RRI']
+        for item in new:
+            if item.what == 'companion':
+                item.word = self.put(shfl, item.word, 'Sc', 15)
+                return new
+        return new
+
+    def compdrop(self, i, plan):
+        if plan and i == next(iter(plan)):
+            return []
+        return accompanied(self, i, plan)
+
+    def compnonwhole(self, i, plan):
+        # (The place and the root are the plan's: worked out again for each plan that the
+        # function is translated with, at every attempt, and kept beside the plan they were
+        # worked out for. As the control was first written, the first plan's were kept on the
+        # function: a later attempt with a plan of other roots would make a companion of a root
+        # that plan does not have.)
+        if plan is self.q.made_before and self.q.roots:
+            if getattr(self, '_compnonwhole_cfg', None) is None:
+                import qflow
+                cfg = qflow.CFG(self.src, self.tables).build(self.mc)
+                reachable, work = set(), [0]
+                while work:
+                    u = work.pop()
+                    if u in reachable:
+                        continue
+                    reachable.add(u)
+                    work.extend(cfg.succ[u])
+                self._compnonwhole_cfg = (cfg, reachable)
+            cfg, reachable = self._compnonwhole_cfg
+            q = self.q
+            key = (frozenset(q.roots), frozenset(q.made_before), frozenset(q.made_after), frozenset(q.before), frozenset(q.after),
+                   frozenset(q.loads), frozenset(q.sites), frozenset(self.delayed))
+            kept = getattr(self, '_compnonwhole_at', None)
+            if kept is None or kept[0] is not q or kept[1] != key:
+                root = next(iter(q.roots))
+                candidates = [p for p in range(1, len(self.src))
+                              if p in reachable and not cfg.whole[p]
+                              and p not in q.made_before and p not in q.made_after
+                              and p not in q.before and p not in q.after
+                              and p not in q.loads and p not in q.sites
+                              and cfg.kind[p] == 'plain']
+                pick = next((p for p in candidates if p not in self.delayed), candidates[0] if candidates else None)
+                if pick is None and not cfg.whole[0] and 0 not in q.made_before and 0 not in q.before:
+                    pick = 0
+                kept = self._compnonwhole_at = (q, key, pick, [root])
+            _, _, pick, roots = kept
+            if pick is not None and i == pick:
+                return accompanied(self, i, {i: roots})
+        return accompanied(self, i, plan)
+
     def unpermuted(self, i, plan):
         if not {'pi', 'inv'} <= set(self.kept_rows):
             return converted(self, i, plan)
@@ -818,6 +1266,31 @@ def patched(control):
         given.arguments['place'], given.arguments['free'] = place, free
         return translate_orig(*given.args, **given.kwargs)
 
+    def lane_unread(*args, **kwargs):
+        # (When `translate` has made what each instruction becomes and goes on to the return
+        # addresses: the S2Rs of the lane are taken out there, what each waited for given to the
+        # instruction after it, so that the map, the schedule and the offsets are made without
+        # them. At every call, so at every attempt of the translator at a function.)
+        given = translate_parameters.bind(*args, **kwargs)
+        self = given.arguments['self']
+
+        def unread():
+            for k in reversed(range(len(self.items))):
+                lane = self.items[k]
+                if lane.what == 'lane':
+                    if k + 1 < len(self.items):
+                        after = self.items[k + 1]
+                        after.word |= lane.word & (63 << WAIT)
+                        after.also = list(after.also) + list(lane.also)
+                        after.first = after.first or (lane.first and after.origin == lane.origin)
+                    del self.items[k]
+            return return_addresses(self)
+        self.return_addresses = unread
+        try:
+            return translate_orig(*given.args, **given.kwargs)
+        finally:
+            del self.return_addresses
+
     def unpaired_from_memory(self, i, d):
         items = from_memory(self, i, d)
         if d.c.name in self.mc.rule_of and self.borrow and self.borrow.slots:
@@ -859,19 +1332,30 @@ def patched(control):
 
     all_controls = {
         'as it is': {},
+        'lepc_not_adjacent': {'return_addresses': lepc_not_adjacent},
+        'lepc_register_changed': {'return_addresses': lepc_register_changed},
+        'lepc_upper_unseen': {'callee_returns_through_lepc': lepc_upper_unseen},
+        'lepc_guarded_return': {'callee_returns_through_lepc': lepc_guarded_return},
+        'lepc_second_predicate': {'callee_returns_through_lepc': lepc_second_predicate},
+        'lepc_guarded': {'lepc_premise': lepc_guarded},
+        'lepc_beside_call': {'return_addresses': lepc_beside_call},
         'unsaved': {'stand_ins': unsaved},
         'blind': {'liveness': blind},
         'cut': {'liveness': cut},
         'masks': {'liveness': masks},
         'nowait': {'late': nowait},
+        'late_rule_nowait': {},
         'close': {'schedule': close},
         'doublesoon': {'schedule': doublesoon},
         'doubleacross': {'schedule': doubleacross},
+        'drainless': {'schedule': drainless},
+        'undrained': {'delay': undrained},
         'returns': {'return_addresses': returns},
         'waitless': {'schedule': waitless},
         'unlisted': {},
         'swapped': {},
         'batched': {},
+        'rebatched': {},
         'unmoved': {},
         'named': {},
         'unguarded': {'matrix_load': unguarded},
@@ -902,6 +1386,16 @@ def patched(control):
         'unpermuted': {'converted': unpermuted},
         'unconverted': {'converted': unconverted},
         'notalso': {'whole_rows': notalso},
+        'halfsplit': {'half_of_pair': halfsplit},
+        'halfnoarrive': {'half_of_pair': halfnoarrive},
+        'halfreuse': {'half_of_pair': halfreuse},
+        'halfnoyield': {'half_of_pair': halfnoyield},
+        'halfgroups': {'half_of_pair': halfgroups},
+        'halfsource': {'half_of_pair': halfsource},
+        'compnotsettled': {'accompanied': compnotsettled},
+        'compbadlane': {'accompanied': compbadlane},
+        'compdrop': {'accompanied': compdrop},
+        'compnonwhole': {'accompanied': compnonwhole},
         'slowno': {},
         'slowshort': {},
         'slownowait': {},
@@ -913,6 +1407,7 @@ def patched(control):
         'alive_home': {},
         'no_borrow_wait': {},
         'no_late_borrow': {},
+        'late_writer': {},
         'written_pair': {},
         'shared_home': {},
         'overlap_pool': {},
@@ -920,6 +1415,7 @@ def patched(control):
         'pool_in_home_unsaid': {},
         'unpaired': {'translate': unpaired_translate, 'from_memory': unpaired_from_memory},
         'misruled': {'one': misruled_one},
+        'lane_unread': {'translate': lane_unread},
     }
     # ---- level 3 controls (the frame) ----
     from_memory, to_memory = Function.from_memory, Function.to_memory
@@ -1339,12 +1835,25 @@ def patched(control):
     return all_controls[control]
 
 
-CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'close', 'doublesoon', 'doubleacross', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'unmoved', 'named', 'unguarded', 'lanes', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
+CONTROLS = ['as it is', 'unsaved', 'blind', 'cut', 'masks', 'nowait', 'late_rule_nowait', 'close', 'doublesoon', 'doubleacross', 'drainless', 'undrained', 'returns', 'waitless', 'unlisted', 'swapped', 'batched', 'rebatched', 'unmoved', 'named', 'unguarded', 'lanes', 'lane_unread', 'unwaited', 'unordered', 'complement_rewritten', 'complement_same', 'soon', 'partial', 'boardless', 'unmasked', 'early', 'unheld', 'unwritten', 'stale', 'unkept', 'unpaired', 'misruled', 'slowno', 'slowshort', 'slownowait', 'slownever', 'slowfree', 'slowsaved', 'alive_scratch']
+
+# A direct call whose return address is the program counter of the LEPC immediately before it
+# (NVIDIA's libraries have such calls): the k_lepc cubins of tests/kernels/translate (made by
+# make_lepc_cubin.py) carry the pair and the cases that are not one, so these run in the passes of
+# tests/sass/controls.sh: lepc_not_adjacent and lepc_register_changed change the pair of
+# k_lepc.sm75.cubin, the others make a pair of the case each is named for.
+LEPC_CONTROLS = ['lepc_not_adjacent', 'lepc_register_changed', 'lepc_upper_unseen', 'lepc_guarded_return', 'lepc_second_predicate',
+                 'lepc_guarded', 'lepc_beside_call']
+CONTROLS += LEPC_CONTROLS
 # (Those of pairs of products on whole rows: only when the translator makes them, not with VF_PAIRS=0.)
-PAIR_CONTROLS = ['rowlane', 'otherrow', 'rowwait', 'rowread', 'halfswap', 'halfk', 'inplace', 'stepfast', 'unsettled', 'unsynced', 'unpermuted', 'unconverted', 'notalso']
+PAIR_CONTROLS = ['rowlane', 'otherrow', 'rowwait', 'rowread', 'halfswap', 'halfk', 'inplace', 'stepfast', 'unsettled', 'unsynced', 'unpermuted', 'unconverted', 'notalso',
+                 'halfsplit', 'halfnoarrive', 'halfreuse', 'halfnoyield', 'halfgroups', 'halfsource']
 CONTROLS += PAIR_CONTROLS
+# (Those of companions: only when VF_PAIRS!=0 and VF_COMPANIONS=1.)
+COMPANION_CONTROLS = ['compnotsettled', 'compbadlane', 'compdrop', 'compnonwhole']
+CONTROLS += COMPANION_CONTROLS
 # (Those of borrowed registers: only when VF_BORROW=1.)
-BORROW_CONTROLS = ['alive_pair', 'alive_home', 'no_borrow_wait', 'no_late_borrow', 'written_pair', 'shared_home', 'overlap_pool', 'short_home', 'pool_in_home_unsaid']
+BORROW_CONTROLS = ['alive_pair', 'alive_home', 'no_borrow_wait', 'no_late_borrow', 'late_writer', 'written_pair', 'shared_home', 'overlap_pool', 'short_home', 'pool_in_home_unsaid']
 CONTROLS += BORROW_CONTROLS
 # (Those of level 3: only when VF_BORROW>=2 and a function uses the frame.)
 FRAME_CONTROLS = ['no_lane_l3', 'odd_pair_l3', 'no_r1_lower', 'wrong_r1_lower', 'wrong_slot_load', 'no_store_l3', 'held_busy_l3', 'unkept_holder_l3', 'shared_holder_l3', 'home_unsaid', 'guarded_store_l3', 'no_old_load_l3', 'no_load_wait', 'store_no_read_sb', 'wrong_base_const', 'missing_pool_line', 'room_lane_unsaid', 'no_attr_raise', 'no_borrow_wait_l3', 'no_c3_wait',
@@ -1389,17 +1898,20 @@ RIGHT_THERE = {
     ('1', 'alive_home', '0142.sm_75.cubin'): FREE_TOO,
     ('1', 'no_borrow_wait', 'k_params.sm75.cubin'): NOTHING_IN_FLIGHT,
     ('1', 'no_borrow_wait', '0142.sm_75.cubin'): NOTHING_IN_FLIGHT,
-    ('1', 'written_pair', '0086.sm_75.cubin'): ('the translator gives level 2 up for the pair (a borrowed register '
-                                                'receives a result that nothing announces) and translates the four '
-                                                'functions at level 1, with pairs that their instructions do not write'),
+    # (`written_pair` at VF_BORROW=1 in cuDNN's 0086 was a case here until 2026-12-01: the
+    # translator gives level 2 up for the pairs and translates the four functions at level 1, with
+    # pairs that their instructions do not write. It is `refused` since, as every such cubin:
+    # pairs_written().)
     ('default', 'held_busy_l3', '0854.sm_75.cubin'): ROUTINE_ONLY,
     ('8', 'held_busy_l3', '0854.sm_75.cubin'): ROUTINE_ONLY,
 }
 
 
 def setting():
-    """The setting of the translator as RIGHT_THERE names it: `default`, or the value of VF_BORROW."""
-    return os.environ.get('VF_BORROW') or 'default'
+    """The setting of the translator as RIGHT_THERE names it: `default`, `companions`, or the value of VF_BORROW."""
+    if os.environ.get('VF_BORROW'):
+        return os.environ['VF_BORROW']
+    return 'companions' if translate.pairing.COMPANIONS else 'default'
 
 
 def unobjected(control, setting, cubins, counts):
@@ -1430,6 +1942,25 @@ def naming_code(data):
                 s.data = struct.pack('<QQ', offset, (own << 32) | (info & 0xffffffff)) + s.data[16:]
                 return container.write()
     return None
+
+
+def pairs_written(mc, source, lives):
+    """Whether the translation whose lives are `lives` gives an instruction of the original
+    `source` (the bytes of the cubin) a pair of which it writes a register (a `pool` line): what
+    `written_pair` makes. Where it gives none, the translator gave up what it was trying when it
+    was given such pairs (a borrowed register that receives a result nothing announces: level 2)
+    and translated the function otherwise, at level 1 with pairs above the program's registers:
+    the translation then differs from the one as it is, and nothing of the control is in it.
+    (Until 2026-12-01 such a cubin counted as changed by the control, and `triton_dot.sm_75.cubin`
+    at `VF_BORROW=1` as a hole of the validator, which rightly found nothing.)"""
+    original = elf.Elf(source)
+    for name, width, first, how, offsets in lives:
+        section = original.section('.text.' + name) if how == 'pool' else None
+        for at in offsets if section is not None else ():
+            d = mc.decode(75, int.from_bytes(section.data[at:at + 16], 'little'))
+            if d is not None and any(letter == 'R' and first <= register < first + width for letter, register in d.writes):
+                return True
+    return False
 
 
 def frozen(row):
@@ -1464,8 +1995,8 @@ def run(mc, control, path, out_dir, untouched, validated=True):
     """(problems validate.py finds, its first objection) for one cubin; (None, '') when the control
     changed nothing in its translation, which `untouched` holds by path. (`validated` false: the
     translation as it is is kept there and not validated.)"""
-    originals = {name: getattr(Function, name) for name in ('stand_ins', 'liveness', 'late', 'schedule', 'return_addresses', 'matrix_load', 'matrix_product', 'kept', 'kept_gathering', 'given_back', 'all_predicates', 'waits_for', 'masked', 'translate', 'one',
-                                                             'kept_for_rows', 'whole_rows', 'half_of_pair', 'converted',
+    originals = {name: getattr(Function, name) for name in ('stand_ins', 'liveness', 'late', 'schedule', 'return_addresses', 'callee_returns_through_lepc', 'lepc_premise', 'matrix_load', 'matrix_product', 'kept', 'kept_gathering', 'given_back', 'all_predicates', 'waits_for', 'masked', 'translate', 'one',
+                                                             'kept_for_rows', 'whole_rows', 'half_of_pair', 'converted', 'accompanied',
                                                              'from_memory', 'to_memory', 'frame_top', 'load_word', 'store_word', 'read_back')}
     for name, replacement in patched(control).items():
         setattr(Function, name, replacement)
@@ -1687,6 +2218,11 @@ def run(mc, control, path, out_dir, untouched, validated=True):
         source = complemented(mc, source, control == 'complement_same', untouched[(path, 'rest')]['listing'])
         if source is None:
             return None, ''
+    if control == 'halfsource':
+        source = sourced(mc, source, untouched[(path, 'rest')]['listing'])
+        if source is None:
+            return None, ''
+        SOURCED.clear()
     try:
         listing, lives = [], []
         out, report = translate.translate(source, mc, listing, lives)
@@ -1696,6 +2232,8 @@ def run(mc, control, path, out_dir, untouched, validated=True):
             setattr(Function, name, original)
         for name, original in borrow_saved.items():
             setattr(Borrowed, name, original)
+    if control == 'halfsource' and not SOURCED:
+        return None, ''                     # (the program changed, and no half put on another scoreboard)
     if control == 'as it is':
         untouched[path] = out
         untouched[(path, 'rest')] = {'listing': list(listing), 'lives': [frozen(row) for row in lives], 'report': dict(report)}
@@ -1726,6 +2264,31 @@ def run(mc, control, path, out_dir, untouched, validated=True):
                     break
             section.data = bytes(data)
         out = container.write()
+    elif control == 'rebatched':
+        # Every load without its cache hint: no batch where it names one, BARRIER_EXEMPT (5)
+        # where it names none, with the same stall (where NVIDIA's table has that combination).
+        # On the translation as the translator gives it, after its last attempt (an attempt it
+        # gives up is not in it), by the map's rows: nothing of Function.translate is patched.
+        container = elf.Elf(out)
+        for name, new, old, what in listing:
+            if what != 'without its cache hint':
+                continue
+            section = container.section('.text.' + name)
+            data = bytearray(section.data)
+            word = int.from_bytes(data[new:new + 16], 'little')
+            d = mc.decode(70, word)
+            if d is None:
+                continue
+            field, table = next((fields[0], x[0]) for kind, fields, x in mc.d70.plan(d.c) if kind == 'table' and x[0].startswith('TABLES_opex'))
+            values = {(int(a[0]), int(a[1])): int(v) for a, v in mc.md70.tables[table]}
+            batch, stall = next(key for key, v in values.items() if v == field.get(word))
+            other = values.get((0 if batch else 5, stall))
+            if other is not None:
+                data[new:new + 16] = field.put(word, other).to_bytes(16, 'little')
+                section.data = bytes(data)
+        out = container.write()
+        if out == untouched[path]:
+            return None, ''
     elif control == 'unmoved':
         # The translation as it is; the relocations on code where they were in the original.
         container, before = elf.Elf(out), elf.Elf(source)
@@ -1735,7 +2298,7 @@ def run(mc, control, path, out_dir, untouched, validated=True):
         out = container.write()
         if out == untouched[path]:
             return None, ''
-    elif control in ('named', 'complement_rewritten', 'complement_same'):
+    elif control in ('named', 'complement_rewritten', 'complement_same', 'halfsource'):
         # The check is given the original that was translated: the one with the relocation, or the
         # instruction, changed.
         given = os.path.join(out_dir, 'original.' + os.path.basename(path))
@@ -1938,6 +2501,56 @@ def run(mc, control, path, out_dir, untouched, validated=True):
                     pos += 4 + val if fmt == 4 else 4
                     opos += 4 + oval if ofmt == 4 else 4
                 s.data = bytes(d)
+        out = container.write()
+        if out == untouched[path]:
+            return None, ''
+    elif control == 'late_writer':
+        # A late writer (MIO_FAST or MIO_SLOW) of the translation that writes a borrowed register
+        # does not name a write scoreboard (WRITE_BARRIER = 7).
+        container = elf.Elf(out)
+        original = elf.Elf(source)
+        def highest(function):
+            sec = original.section('.text.' + function)
+            top = 0
+            for at in range(0, len(sec.data) if sec is not None else 0, 16):
+                d = mc.decode(75, int.from_bytes(sec.data[at:at + 16], 'little'))
+                if d is not None:
+                    top = max([top] + [r for letter, r, *role in d.reads + d.writes if letter == 'R'])
+            return top
+        borrowed = collections.defaultdict(set)
+        for row in lives or []:
+            if len(row) < 5:
+                continue
+            rname, a, b, kind = row[0], row[1], row[2], row[3]
+            h = highest(rname)
+            if kind in ('home', 'held') and 2 <= b <= h:
+                borrowed[rname].add(b)
+            elif kind in ('pool', 'room'):
+                borrowed[rname].update(r for r in range(b, b + a) if 2 <= r <= h)
+        changed = False
+        by_func = collections.defaultdict(list)
+        for row in listing:
+            by_func[row[0]].append(row)
+        for rname, rows in by_func.items():
+            bregs = borrowed.get(rname)
+            section = container.section('.text.' + rname)
+            if not bregs or section is None:
+                continue
+            data = bytearray(section.data)
+            for _, new_off, _, what in rows:
+                if what == 'same' or what.startswith('mem: ') or what.startswith('room: '):
+                    continue
+                word = int.from_bytes(data[new_off:new_off + 16], 'little')
+                d70 = mc.decode(70, word)
+                if d70 is None or d70.kind not in ('MIO_FAST', 'MIO_SLOW'):
+                    continue
+                if (word >> WRITE_BARRIER) & 7 != 7 and any(l == 'R' and r in bregs for l, r in d70.writes):
+                    word |= 7 << WRITE_BARRIER
+                    data[new_off:new_off + 16] = word.to_bytes(16, 'little')
+                    changed = True
+            section.data = bytes(data)
+        if not changed:
+            return None, ''
         out = container.write()
         if out == untouched[path]:
             return None, ''
@@ -2671,6 +3284,55 @@ def run(mc, control, path, out_dir, untouched, validated=True):
         if not changed:
             return None, ''
         out = container.write()
+    elif control == 'late_rule_nowait':
+        # A late writer (MIO_FAST or MIO_SLOW) translated from a non-late instruction under no
+        # scoreboard (such as UFLO -> FLO): clear the wait for its write scoreboard on the
+        # instructions that follow until the next non-NOP instruction.
+        container = elf.Elf(out)
+        original = elf.Elf(source)
+        by_func = collections.defaultdict(list)
+        for row in listing:
+            by_func[row[0]].append(row)
+        changed = False
+        nop_mask = ~(0x3ffff << machine.USCHED)
+        nop_bits = machine.NOP & nop_mask
+        for rname, rows in by_func.items():
+            section = container.section('.text.' + rname)
+            orig_sec = original.section('.text.' + rname)
+            if section is None or orig_sec is None:
+                continue
+            data = bytearray(section.data)
+            orig_data = orig_sec.data
+            for _, new_off, old_off, what in rows:
+                if what != 'ordinary registers' or old_off + 16 > len(orig_data):
+                    continue
+                w70 = int.from_bytes(data[new_off:new_off + 16], 'little')
+                d70 = mc.decode(70, w70)
+                if d70 is None or d70.kind not in ('MIO_FAST', 'MIO_SLOW'):
+                    continue
+                if not any(l == 'R' and r != 255 for l, r in d70.writes):
+                    continue
+                w75 = int.from_bytes(orig_data[old_off:old_off + 16], 'little')
+                d75 = mc.decode(75, w75)
+                if d75 is None or d75.kind in ('MIO_FAST', 'MIO_SLOW') or (w75 >> WRITE_BARRIER) & 7 != 7:
+                    continue
+                wb = (w70 >> WRITE_BARRIER) & 7
+                if wb == 7:
+                    continue
+                for at in range(new_off + 16, len(data) - 15, 16):
+                    nw = int.from_bytes(data[at:at + 16], 'little')
+                    if ((nw >> WAIT) & 63) >> wb & 1:
+                        nw &= ~(1 << (WAIT + wb))
+                        data[at:at + 16] = nw.to_bytes(16, 'little')
+                        changed = True
+                    if nw & nop_mask != nop_bits:
+                        break
+            section.data = bytes(data)
+        if not changed:
+            return None, ''
+        out = container.write()
+        if out == untouched[path]:
+            return None, ''
     elif out == untouched[path]:
         return None, ''
     if control != 'as it is':
@@ -2680,6 +3342,8 @@ def run(mc, control, path, out_dir, untouched, validated=True):
         newly = refused_only(out, listing, lives, report, untouched[path], rest)
         if newly:
             return 'refused', '%d functions refused by the translator, among them %s' % (len(newly), min(newly)[:60])
+        if control == 'written_pair' and not pairs_written(mc, source, lives):
+            return 'refused', 'the translator refused every pair that the control gave, and translated otherwise'
     new = os.path.join(out_dir, os.path.basename(path))
     open(new, 'wb').write(out)
     with open(new + '.map', 'w') as f:
@@ -2698,7 +3362,7 @@ def run(mc, control, path, out_dir, untouched, validated=True):
 def main():
     args, chosen, paths, unchecked = sys.argv[1:], [], [], False
     while args:
-        if args[0] == '-c' and len(args) > 1 and args[1] in CONTROLS:
+        if args[0] == '-c' and len(args) > 1 and (args[1] in CONTROLS or args[1] in LEPC_CONTROLS):
             chosen.append(args[1])
             args = args[2:]
         elif args[0] == '-u':
@@ -2712,10 +3376,12 @@ def main():
     ok, untouched = True, {}
     with tempfile.TemporaryDirectory(prefix='vf-controls-') as out_dir:
         print('%-10s %s' % ('control', '  '.join('%14s' % os.path.basename(p)[:14] for p in paths)))
-        for control in CONTROLS:
+        for control in CONTROLS + [c for c in LEPC_CONTROLS if c not in CONTROLS]:
             if chosen and control not in chosen and control != 'as it is':
                 continue
             if control in PAIR_CONTROLS and not translate.PAIRS:
+                continue
+            if control in COMPANION_CONTROLS and not (translate.PAIRS and translate.pairing.COMPANIONS):
                 continue
             if control in BORROW_CONTROLS and not translate.BORROW:
                 continue
@@ -2748,6 +3414,8 @@ def main():
                     print('           (and rightly not in %s: RIGHT_THERE)' % ', '.join(right))
     if not translate.PAIRS:
         print('(the controls of pairs on whole rows were not run: the translator makes none with VF_PAIRS=0)')
+    elif not translate.pairing.COMPANIONS:
+        print('(the controls of companions were not run: the translator makes none without VF_COMPANIONS=1)')
     if not translate.BORROW:
         print('(the controls of borrowed registers were not run: the translator does not borrow with VF_BORROW=0)')
     print('every control is objected to, and the translation as it is to nothing' if ok else 'NOT EVERY CONTROL IS OBJECTED TO (a hole in the check, a fault in the translation, or cubins that lack what a control takes away): see above')

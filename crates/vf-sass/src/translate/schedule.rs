@@ -10,7 +10,7 @@ use crate::generated::fields::*;
 use crate::generated::special::*;
 
 use super::{
-    Item, Refused, RegSet, marked, regset_andnot, regset_or, regset_set, regset_test, stall_of, with_stall,
+    Item, Refused, RegSet, drains, marked, regset_andnot, regset_or, regset_set, regset_test, stall_of, with_stall,
 };
 
 // ---- Block-exit liveness for tail stalls ----
@@ -298,9 +298,9 @@ fn is_schedule_barrier(item: &Item, reloc_origins: &HashSet<usize>) -> bool {
     if wait_mask == 63 {
         return true;
     }
-    // Preserve `batch_t` encodings (`REUSE` bits set while `USCHED` is outside `17..=27`).
+    // Preserve `batch_t` encodings (`REUSE` bits set while `USCHED` is outside `17..=27`) and DRAIN (`usched == 0`).
     let usched = ((item.word >> USCHED) & 31) as u32;
-    if (item.word & super::REUSE) != 0 && !(17..=27).contains(&usched) {
+    if usched == 0 || ((item.word & super::REUSE) != 0 && !(17..=27).contains(&usched)) {
         return true;
     }
     false
@@ -1269,8 +1269,14 @@ pub(super) fn schedule_with_options(
             if (items[j].changed || items[k].changed || items[j].says)
                 && named.iter().any(|&s| s != 7 && (mask >> s) & 1 != 0)
             {
-                let before = items[k - 1].word;
-                items[k - 1].word = with_stall(before, stall_of(before) + 2 - distance, marked(&items[k - 1].d));
+                // (On the instruction before the wait; before that one where it drains: an
+                // ERRBAR keeps its field, `delay`.)
+                let mut m = k - 1;
+                while m > j && drains(items[m].word) {
+                    m -= 1;
+                }
+                let before = items[m].word;
+                items[m].word = with_stall(before, stall_of(before) + 2 - distance, marked(&items[m].d));
                 break;
             }
         }
@@ -1374,9 +1380,17 @@ pub(super) fn masked(d: &Decoded, writes: &[(u8, u32)]) -> Vec<(u8, u32)> {
 }
 
 fn delay(items: &mut [Item], k: usize, cycles: u32, inserted: &mut Vec<(usize, u128)>) -> u32 {
-    let room = 15 - stall_of(items[k].word);
+    // An instruction that drains (ERRBAR) keeps its field, and the cycles are all in
+    // instructions that do nothing after it: NVIDIA's code has no ERRBAR that does not drain.
+    let room = if drains(items[k].word) {
+        0
+    } else {
+        15 - stall_of(items[k].word)
+    };
     let take = room.min(cycles);
-    items[k].word = with_stall(items[k].word, stall_of(items[k].word) + take, marked(&items[k].d));
+    if take > 0 {
+        items[k].word = with_stall(items[k].word, stall_of(items[k].word) + take, marked(&items[k].d));
+    }
     let mut left = cycles as i32 - take as i32;
     while left > 0 {
         let step = (left as u32).min(15);

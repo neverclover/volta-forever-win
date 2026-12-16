@@ -827,15 +827,42 @@ fn translate_uniform_bitop(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Optio
             16 * i
         ))
     })?;
-    let out = (out & !SCHEDULING) | (w & SCHEDULING);
-    if ctx.dec70.decode(out).is_none() {
+    let mut out = (out & !SCHEDULING) | (w & SCHEDULING);
+    let Some(after_d) = ctx.dec70.decode(out) else {
         return Err(Refused(format!(
             "{} at 0x{:x} has a value that sm_70 does not have",
             d.name,
             16 * i
         )));
+    };
+    let mut await_write = false;
+    if super::LATE_WRITER_KINDS.contains(&after_d.kind) && ((out >> WRITE_BARRIER) & 7) == 7 {
+        let writes_reg = after_d
+            .writes
+            .iter()
+            .any(|&(letter, r)| letter == crate::decode::LETTER_R && r != 255);
+        let writes_borrowed = ctx.borrow.as_ref().is_some_and(|b| {
+            after_d
+                .writes
+                .iter()
+                .any(|&(letter, r)| letter == crate::decode::LETTER_R && r != 255 && b.used.contains(&r))
+        });
+        let upgraded_writer = !super::LATE_WRITER_KINDS.contains(&d.kind) && writes_reg;
+        if writes_borrowed || upgraded_writer {
+            out = (out & !(7 << WRITE_BARRIER)) | (u128::from(ARRIVES) << WRITE_BARRIER);
+            await_write = upgraded_writer;
+        }
     }
-    Ok(Some(vec![late(target, out, i, "ordinary registers")?]))
+    let reads_uniform_reg = d.reads.iter().any(|&(l, r, _)| l == LETTER_U && r != 63);
+    let mut item = if after_d.kind.is_late() && reads_uniform_reg {
+        late(target, out, i, "ordinary registers")?
+    } else {
+        Item::new(out, i, "ordinary registers", true)
+    };
+    if await_write {
+        item.also.push(ARRIVES);
+    }
+    Ok(Some(vec![item]))
 }
 
 /// `I2IP.{U8,S8,U16,S16,U4,S4,U2,S2}.S32.SAT Rd, Ra, Rb/Sb/URb/Cb, Rc`:

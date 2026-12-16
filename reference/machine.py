@@ -188,6 +188,14 @@ def stall_of(word):
     return (word >> USCHED) & 15
 
 
+def drains(word):
+    """The scheduling field of `word` is 0, which is not a stall of no cycles: the descriptions of
+    both instruction sets call it DRAIN (nothing issues after the instruction until what was
+    issued before has drained). Every ERRBAR of NVIDIA's code has it; in its code for sm_70, no
+    other instruction but the padding after the end of a function (docs/validation.md, section 8)."""
+    return (word >> USCHED) & 31 == 0
+
+
 def with_stall(word, stall, marks=False):
     """`word` with a stall of `stall` cycles (1 to 15), keeping how it ends its group when it can.
 

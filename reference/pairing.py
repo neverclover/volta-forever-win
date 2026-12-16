@@ -36,6 +36,13 @@ def unguarded(d):
     return true(d.ops, 'Pg') and true(d.ops, 'UPg')
 
 
+def unconditional(d):
+    """Under no predicate at all: no guard, and no second predicate `Pp`. A branch, a call and a
+    return carry `Pp` as a condition of their own (nvdisasm prints `RET.ABS.NODEC P1, R30 0x20`):
+    a return under one other than PT is a conditional return, whose lanes may fall through."""
+    return unguarded(d) and true(d.ops, 'Pp')
+
+
 def written_predicates(d):
     """The predicates an instruction may write: those its operands say, and for R2P those of its
     mask (every one, when the mask is not a constant): they are not among its operands. (Left
@@ -78,8 +85,10 @@ class Flow:
                 out = [self.named[i]] if self.named[i] is not None else []
             elif kind == 'cond':
                 out = after + ([self.named[i]] if self.named[i] is not None else [])
-            elif kind == 'exit' or src[i].mnemonic == 'RET':
-                out = [] if unguarded(src[i]) else after
+            elif kind == 'exit':
+                out = []
+            elif src[i].mnemonic == 'RET':
+                out = [] if unconditional(src[i]) else after
             elif src[i].mnemonic == 'BRX':
                 out = [t // 16 for t in f.tables[16 * i] if t % 16 == 0 and 0 <= t < 16 * n] + ([] if unguarded(src[i]) else after)
             elif src[i].mnemonic in LEAVES:
@@ -180,7 +189,7 @@ class Flow:
     def removes(self, i):
         """It may leave fewer lanes active after it than before (or more)."""
         d = self.src[i]
-        return d.mnemonic in LANES or (d.mnemonic in ('EXIT', 'RET') and not unguarded(d))
+        return d.mnemonic in LANES or (d.mnemonic == 'EXIT' and not unguarded(d)) or (d.mnemonic == 'RET' and not unconditional(d))
 
     def whole_places(self):
         """`whole[i]`: whenever a lane runs instruction i, the 32 lanes of the warp run it together

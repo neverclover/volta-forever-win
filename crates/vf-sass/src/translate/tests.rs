@@ -74,6 +74,10 @@ fn items_of(list: &[Given]) -> Vec<Item> {
             let word = match name {
                 "BRA" => 0x000fc200038000000000000000007947,
                 "BRA P3" => 0x000fc200018000000000000000007947,
+                // (And these two as NVIDIA's compiler has them for sm_70: MEMBAR.SC.GPU with a
+                // stall of five, ERRBAR with its field of 0.)
+                "MEMBAR.SC.GPU" => 0x000fca00000020000000000000007992,
+                "ERRBAR" => 0x000fc0000000000000000000000079ab,
                 _ => assemble::assemble(name, &operands).expect(name),
             };
             let mut item = Item::new(word, i, what, changed);
@@ -5356,6 +5360,458 @@ fn int8_sass_tc_8816_32lane_bit_exact_all_signs_extremes_and_aliasing() {
         }
     }
 }
+
+#[test]
+fn an_errbar_keeps_its_drain() {
+    use crate::generated::special::{READ_BARRIER, WAIT};
+    let mut items = items_of(&[
+        ("mov__RCR_RC", &[("Rd", 12)], "constant", true),
+        ("MEMBAR.SC.GPU", &[], "same", false),
+        ("ERRBAR", &[], "same", false),
+        ("stg__sImmOffset", &[("Ra", 12), ("Rb", 0)], "on", true),
+        ("nop_", &[], "same", false),
+    ]);
+    assert!(drains(items[2].word));
+    super::schedule::schedule(&mut items, &[]).unwrap();
+    assert!(
+        drains(items[2].word),
+        "the ERRBAR no longer drains: field {}",
+        stall_of(items[2].word)
+    );
+    assert_eq!(items[3].what, "wait");
+    let stg = items.iter().position(|item| item.what == "on").unwrap();
+    let cycles: u32 = items[..stg].iter().map(|item| stall_of(item.word)).sum();
+    let need = crate::distance::least(
+        LETTER_R,
+        0,
+        items[0].d.as_ref().unwrap(),
+        items[stg].d.as_ref().unwrap().kind,
+    );
+    assert!(
+        cycles >= need,
+        "{cycles} cycles from the MOV to the store, {need} needed"
+    );
+    let mut items = items_of(&[
+        ("stg__sImmOffset", &[("Ra", 12), ("Rb", 0)], "on", true),
+        ("ERRBAR", &[], "same", false),
+        ("mov__RCR_RC", &[("Rd", 0)], "same", false),
+        ("nop_", &[], "same", false),
+    ]);
+    items[0].word = (items[0].word & !(7u128 << READ_BARRIER)) | (0u128 << READ_BARRIER);
+    items[2].word |= 1u128 << WAIT;
+    super::schedule::schedule(&mut items, &[]).unwrap();
+    assert!(
+        drains(items[1].word),
+        "the ERRBAR no longer drains: field {}",
+        stall_of(items[1].word)
+    );
+    assert!(
+        stall_of(items[0].word) >= 2,
+        "the store names the scoreboard {} cycle before the wait",
+        stall_of(items[0].word)
+    );
+}
+
+#[test]
+fn a_load_without_its_cache_hint_keeps_its_batch() {
+    let original = include_bytes!("../../../../tests/kernels/translate/k_hints.batched.sm75.cubin");
+    let input = crate::elf::Elf::parse(original).unwrap();
+    let word = |elf: &crate::elf::Elf, function: &str, at: u64| {
+        let code = &elf.sections[elf.section(&format!(".text.{function}")).unwrap()].data;
+        u128::from_le_bytes(code[at as usize..at as usize + 16].try_into().unwrap())
+    };
+    let sp2 = 3u128 << 68;
+    for borrow in [BORROW_DEFAULT, 1, 3, 8] {
+        let opts = Options {
+            borrow,
+            ..Options::default()
+        };
+        let result = translate_with_options(original, true, &opts).unwrap();
+        assert!(result.report.iter().all(|function| function.refused.is_none()));
+        let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let mut seen = 0;
+        for (function, new, old, what) in result.map.unwrap() {
+            if what != "without its cache hint" {
+                continue;
+            }
+            let (before, after) = (word(&input, &function, old), word(&out, &function, new));
+            assert_ne!(before & sp2, 0);
+            assert_eq!(after & sp2, 0);
+            assert_eq!(
+                after & REUSE,
+                before & REUSE,
+                "{function}+{old:#x} at VF_BORROW={borrow}"
+            );
+            seen += usize::from(before & REUSE == 5 << 122);
+        }
+        assert_eq!(seen, 27, "VF_BORROW={borrow}");
+    }
+}
+
+const LEPC_R128: u128 = 0x008fe40000000000000000000080734e;
+const CALL_TO_NEXT: u128 = 0x000fc200038000000000000000007944;
+const RET_ABS_R128_20: u128 = 0x140fea0003e000000000002080007950;
+const RET_REL: u128 = 0x000fc2000380000000000000ff007950;
+const MOV_R5_30: u128 = 0x000fc20000000f000000003000057802;
+const NOP_WORD: u128 = 0x000fc000000000000000000000007918;
+
+fn fd_from_src(words: &[u128]) -> super::parse::FuncData {
+    let mut dec75 = Decoder::new(75);
+    let mut fd = make_borrow_func(&[], 128, &[], &[], false);
+    fd.src = words.iter().map(|&w| dec75.decode(w).expect("decode")).collect();
+    fd
+}
+
+fn same_items(words: &[u128]) -> Vec<Item> {
+    let mut dec75 = Decoder::new(75);
+    words
+        .iter()
+        .enumerate()
+        .map(|(k, &word)| {
+            let mut item = Item::new(word, k, "same", false);
+            item.first = true;
+            item.d = Some(dec75.decode(word).expect("decode"));
+            item
+        })
+        .collect()
+}
+
+fn a_lepc_before_a_call(lepc: u128, call: u128, callee: &[u128]) -> Result<Vec<(u64, u64)>, Refused> {
+    let mut words = vec![lepc, call];
+    words.extend_from_slice(callee);
+    let fd = fd_from_src(&words);
+    let mut items = same_items(&[lepc, call]);
+    items[1].target = Some(0x20);
+    let no_relocs = HashSet::new();
+    super::return_addr::return_addresses(&mut items, &[], &fd, &no_relocs).map(|(_, pairs)| pairs)
+}
+
+fn with_operand(word: u128, operand: u16, value: u64) -> u128 {
+    let d = Decoder::new(75).decode(word).expect("decode");
+    super::util::put_operand(&d, operand, value, 75).expect("put the operand")
+}
+
+#[test]
+fn a_program_counter_before_a_direct_call_is_its_return_address() {
+    let fd = fd_from_src(&[LEPC_R128, CALL_TO_NEXT, RET_ABS_R128_20]);
+    let mut items = same_items(&[LEPC_R128, CALL_TO_NEXT]);
+    items[1].target = Some(0x20);
+    let no_relocs = HashSet::new();
+    let (moved, pairs) =
+        super::return_addr::return_addresses(&mut items, &[], &fd, &no_relocs).expect("the pair is the return address");
+    assert!(moved.is_empty());
+    assert_eq!(pairs, vec![(0, 16)]);
+    assert_eq!(items[0].word, LEPC_R128);
+    assert_eq!(items[1].word, CALL_TO_NEXT);
+    assert_eq!(items[0].fix, None);
+}
+
+#[test]
+fn a_mov_beside_a_lepc_is_left_alone_when_the_callee_returns_through_it() {
+    let fd = fd_from_src(&[MOV_R5_30, LEPC_R128, CALL_TO_NEXT, RET_ABS_R128_20]);
+    let mut items = same_items(&[MOV_R5_30, LEPC_R128, CALL_TO_NEXT]);
+    items[2].target = Some(0x30);
+    let no_relocs = HashSet::new();
+    let (_, pairs) =
+        super::return_addr::return_addresses(&mut items, &[], &fd, &no_relocs).expect("the callee returns through R128");
+    assert_eq!(pairs, vec![(16, 32)]);
+    assert_eq!(items[0].fix, None, "the MOV is data and must not move");
+}
+
+#[test]
+fn a_lepc_beside_an_ordinary_call_is_refused() {
+    let fd = fd_from_src(&[MOV_R5_30, LEPC_R128, CALL_TO_NEXT, RET_REL]);
+    let mut items = same_items(&[MOV_R5_30, LEPC_R128, CALL_TO_NEXT]);
+    items[2].target = Some(0x30);
+    let no_relocs = HashSet::new();
+    let refused = super::return_addr::return_addresses(&mut items, &[], &fd, &no_relocs).expect_err("refused");
+    assert_eq!(refused.0, "LEPC at 0x10 without a call after it");
+}
+
+#[test]
+fn a_callee_that_writes_the_upper_half_of_the_return_address_is_not_a_pair() {
+    let mut dec75 = Decoder::new(75);
+    let mut fd = fd_from_src(&[LEPC_R128, CALL_TO_NEXT]);
+    let mut write = dec75.decode(NOP_WORD).expect("NOP");
+    write.writes = vec![(LETTER_R, 129)];
+    fd.src.push(write);
+    fd.src.push(dec75.decode(RET_ABS_R128_20).expect("RET.ABS"));
+    let mut items = same_items(&[LEPC_R128, CALL_TO_NEXT]);
+    items[1].target = Some(0x20);
+    let no_relocs = HashSet::new();
+    let refused = super::return_addr::return_addresses(&mut items, &[], &fd, &no_relocs).expect_err("refused");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
+}
+
+#[test]
+fn a_guarded_return_does_not_end_the_walk_of_the_callee() {
+    let mut dec75 = Decoder::new(75);
+    let mut fd = fd_from_src(&[LEPC_R128, CALL_TO_NEXT]);
+    let ret = dec75.decode(RET_ABS_R128_20).expect("RET.ABS");
+    let guarded_word = super::util::put_operand(&ret, OP_PG, 0, 75).expect("guard it with P0");
+    let guarded = dec75.decode(guarded_word).expect("the guarded RET");
+    fd.src.push(guarded);
+    fd.src.push(dec75.decode(RET_REL).expect("RET.REL"));
+    let mut items = same_items(&[LEPC_R128, CALL_TO_NEXT]);
+    items[1].target = Some(0x20);
+    let no_relocs = HashSet::new();
+    let refused = super::return_addr::return_addresses(&mut items, &[], &fd, &no_relocs).expect_err("refused");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
+}
+
+#[test]
+fn a_lepc_pair_is_refused_when_a_filler_separates_it() {
+    let items = same_items(&[LEPC_R128, CALL_TO_NEXT]);
+    assert!(super::return_addr::lepc_pairs_adjacent(&items, &[(0, 16)]).is_ok());
+    let mut with_filler = same_items(&[LEPC_R128, NOP_WORD, CALL_TO_NEXT]);
+    with_filler[1].origin = 0;
+    with_filler[1].what = "fill";
+    let refused = super::return_addr::lepc_pairs_adjacent(&with_filler, &[(0, 16)]).expect_err("refused");
+    assert_eq!(
+        refused.0,
+        "the LEPC at 0x0 and the call it gives the return address of are not adjacent after scheduling"
+    );
+}
+
+#[test]
+fn a_return_under_a_second_predicate_does_not_end_the_walk_of_the_callee() {
+    let second = with_operand(RET_ABS_R128_20, OP_PP, 1);
+    let d = Decoder::new(75).decode(second).expect("RET.ABS.NODEC P1, R128 0x20");
+    assert!(crate::pairing::unguarded(&d));
+    assert!(!crate::pairing::unconditional(&d));
+    let refused = a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[second, RET_REL]).expect_err("not a pair");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
+    assert_eq!(
+        a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[second, RET_ABS_R128_20]).expect("a pair"),
+        vec![(0, 16)]
+    );
+    assert_eq!(
+        a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[RET_ABS_R128_20, RET_REL]).expect("a pair"),
+        vec![(0, 16)]
+    );
+}
+
+#[test]
+fn a_return_under_a_second_predicate_falls_through_in_the_lives_of_predicates() {
+    let lives = |words: &[u128]| super::liveness::compute_liveness(&fd_from_src(words)).successors;
+    assert_eq!(lives(&[RET_ABS_R128_20, NOP_WORD])[0], Vec::<usize>::new());
+    assert_eq!(lives(&[with_operand(RET_ABS_R128_20, OP_PP, 1), NOP_WORD])[0], vec![1]);
+    assert_eq!(lives(&[with_operand(RET_REL, OP_PP, 1), NOP_WORD])[0], vec![1]);
+}
+
+#[test]
+fn a_guarded_lepc_or_call_is_not_a_pair() {
+    let cases = [
+        ("@P0 LEPC", with_operand(LEPC_R128, OP_PG, 0), CALL_TO_NEXT),
+        ("@!PT LEPC", with_operand(LEPC_R128, OP_PG_AT_NOT, 1), CALL_TO_NEXT),
+        ("@P0 CALL.REL", LEPC_R128, with_operand(CALL_TO_NEXT, OP_PG, 0)),
+        ("CALL.REL P0", LEPC_R128, with_operand(CALL_TO_NEXT, OP_PP, 0)),
+    ];
+    for (what, lepc, call) in cases {
+        let refused = a_lepc_before_a_call(lepc, call, &[RET_ABS_R128_20]).expect_err(what);
+        assert_eq!(refused.0, "LEPC at 0x0 without a call after it", "{what}");
+    }
+    assert_eq!(
+        a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[RET_ABS_R128_20]).expect("a pair"),
+        vec![(0, 16)]
+    );
+}
+
+#[test]
+fn the_register_of_a_lepc_pair_is_an_even_general_register_below_r254() {
+    let through = |register: u64| {
+        let lepc = with_operand(LEPC_R128, OP_RD, register);
+        let ret = with_operand(RET_ABS_R128_20, OP_RA, register);
+        a_lepc_before_a_call(lepc, CALL_TO_NEXT, &[ret])
+    };
+    for register in [255, 129, 254] {
+        let refused = through(register).expect_err("not a pair");
+        assert_eq!(refused.0, "LEPC at 0x0 without a call after it", "R{register}");
+    }
+    assert_eq!(through(252).expect("R252:R253 is a pair"), vec![(0, 16)]);
+}
+
+#[test]
+fn the_lepc_test_kernels_are_translated_as_their_cases_say() {
+    let refused = |cubin: &[u8]| {
+        let result = translate(cubin, true).expect("a cubin");
+        assert_eq!(result.report.len(), 1);
+        result.report[0].refused.clone()
+    };
+    let cases: [(&str, &[u8]); 5] = [
+        (
+            "upper-written",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.upper-written.sm75.cubin"),
+        ),
+        (
+            "guarded-return",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.guarded-return.sm75.cubin"),
+        ),
+        (
+            "second-predicate",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.second-predicate.sm75.cubin"),
+        ),
+        (
+            "guarded-lepc",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.guarded-lepc.sm75.cubin"),
+        ),
+        (
+            "beside-call",
+            include_bytes!("../../../../tests/kernels/translate/k_lepc.beside-call.sm75.cubin"),
+        ),
+    ];
+    for (case, cubin) in cases {
+        assert_eq!(
+            refused(cubin).as_deref(),
+            Some("LEPC at 0x90 without a call after it"),
+            "{case}"
+        );
+    }
+    let pair = include_bytes!("../../../../tests/kernels/translate/k_lepc.sm75.cubin");
+    let result = translate(pair, true).expect("a cubin");
+    assert_eq!(result.report[0].refused, None);
+    let map = result.map.expect("a map");
+    let new_of = |old: u64| map.iter().filter(|entry| entry.2 == old).map(|entry| entry.1).min();
+    let (lepc, call) = (new_of(0x90).expect("the LEPC"), new_of(0xa0).expect("the call"));
+    assert_eq!(call, lepc + 16, "the LEPC right before the call");
+    let image = crate::elf::Elf::parse(&result.bytes).expect("the translation");
+    let code = &image.sections[image.section(".text.k_lepc").expect("its code")].data;
+    let word = |at: u64| u128::from_le_bytes(code[at as usize..at as usize + 16].try_into().unwrap());
+    let mut dec70 = Decoder::new(70);
+    assert_eq!(dec70.decode(word(lepc)).expect("sm_70").mnemonic, "LEPC");
+    let ret = dec70.decode(word(new_of(0x120).expect("the return"))).expect("sm_70");
+    assert_eq!(
+        (ret.name, ret.op_or(OP_RA, 255), ret.op_or(OP_RA_OFFSET, 0)),
+        ("ret__ABS", 6, 0x20)
+    );
+}
+
+#[test]
+fn a_return_that_adds_more_than_0x20_is_not_through_the_pair() {
+    let far = with_operand(RET_ABS_R128_20, OP_RA_OFFSET, 0x800000020 / 4);
+    let d = Decoder::new(75).decode(far).expect("RET.ABS.NODEC R128 0x800000020");
+    assert_eq!(d.op_or(OP_RA_OFFSET, 0), 0x20, "what the decoder keeps");
+    let refused = a_lepc_before_a_call(LEPC_R128, CALL_TO_NEXT, &[far]).expect_err("not a pair");
+    assert_eq!(refused.0, "LEPC at 0x0 without a call after it");
+}
+
+#[test]
+fn uflo_translates_and_announces_writes() {
+    let original = include_bytes!("../../../../tests/kernels/translate/k_uflo.sm75.cubin");
+    let mut dec70 = Decoder::new(70);
+    for borrow in [0u32, 1u32, 8u32] {
+        let opts = Options {
+            borrow,
+            ..Options::default()
+        };
+        let res = translate_with_options(original, true, &opts).unwrap();
+        assert!(
+            res.report.iter().all(|f| f.refused.is_none()),
+            "borrow={borrow} refused: {:?}",
+            res.report
+        );
+        let elf_out = crate::elf::Elf::parse(&res.bytes).unwrap();
+        let map = res.map.unwrap();
+        for (fname, origin) in [
+            ("k_uflo_u32", 0x50u64),
+            ("k_uflo_s32", 0x60u64),
+            ("k_uflo_s32", 0x70u64),
+            ("k_uflo_u32_sh", 0x60u64),
+        ] {
+            let code = &elf_out.sections[elf_out.section(&format!(".text.{fname}")).unwrap()].data;
+            let (_, new, _, _) = map
+                .iter()
+                .find(|(f, _, old, what)| f == fname && *old == origin && what == "ordinary registers")
+                .unwrap();
+            let at = *new as usize;
+            let w = u128::from_le_bytes(code[at..at + 16].try_into().unwrap());
+            let d = dec70.decode(w).unwrap();
+            assert_eq!(d.name, "flo__RRR_RRR", "borrow={borrow} {fname}@0x{origin:x}");
+            assert_eq!(
+                (w >> WRITE_BARRIER) & 7,
+                u128::from(ARRIVES),
+                "missing ARRIVES write barrier at borrow={borrow} {fname}@0x{origin:x}"
+            );
+            assert_eq!(
+                (w >> READ_BARRIER) & 7,
+                5,
+                "expected READ_BARRIER=5 distinct from ARRIVES at borrow={borrow} {fname}@0x{origin:x}"
+            );
+            assert!(
+                stall_of(w) >= 2,
+                "expected stall >= 2 before next wait on ARRIVES at borrow={borrow} {fname}@0x{origin:x}"
+            );
+            let next = u128::from_le_bytes(code[at + 16..at + 32].try_into().unwrap());
+            assert_ne!(
+                ((next >> WAIT) & 63) & (1u128 << ARRIVES),
+                0,
+                "next instruction must wait on ARRIVES at borrow={borrow} {fname}@0x{origin:x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn uflo_imm_and_urz_forms_announce_write_without_read_barrier() {
+    let template = include_bytes!("../../../../tests/kernels/translate/k_uflo.sm75.cubin");
+    let mut dec70 = Decoder::new(70);
+    let orig_word = 0x000fc800080e0000_00000004000472bd_u128;
+    let imm_word = 0x000fc400080e0000_12345678000478bd_u128;
+    let urz_word = 0x000fc400080e0000_0000003f000472bd_u128;
+    let urz_dest_word = (urz_word & !(0x3fu128 << 16)) | (0x3fu128 << 16);
+    for (label, replacement, expected_class, expected_wb) in [
+        ("uImm", imm_word, "flo__RuIR_RIR", u128::from(ARRIVES)),
+        ("URZ", urz_word, "flo__RRR_RRR", u128::from(ARRIVES)),
+        ("URd=URZ", urz_dest_word, "flo__RRR_RRR", 7u128),
+    ] {
+        let mut input = crate::elf::Elf::parse(template).unwrap();
+        let sec = input.section(".text.k_uflo_u32").unwrap();
+        let bytes = &mut input.sections[sec].data;
+        assert_eq!(&bytes[0x50..0x60], &orig_word.to_le_bytes());
+        bytes[0x50..0x60].copy_from_slice(&replacement.to_le_bytes());
+        let modified = input.write();
+
+        for borrow in [0u32, 8u32] {
+            let res = translate_with_options(
+                &modified,
+                true,
+                &Options {
+                    borrow,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                res.report.iter().all(|f| f.refused.is_none()),
+                "{label} borrow={borrow}: {:?}",
+                res.report
+            );
+            let eo = crate::elf::Elf::parse(&res.bytes).unwrap();
+            let co = &eo.sections[eo.section(".text.k_uflo_u32").unwrap()].data;
+            let (_, new, _, _) = res
+                .map
+                .unwrap()
+                .into_iter()
+                .find(|(f, _, o, _)| f == "k_uflo_u32" && *o == 0x50)
+                .unwrap();
+            let at = new as usize;
+            let w = u128::from_le_bytes(co[at..at + 16].try_into().unwrap());
+            assert_eq!(dec70.decode(w).unwrap().name, expected_class);
+            assert_eq!((w >> WRITE_BARRIER) & 7, expected_wb, "{label} borrow={borrow} wb");
+            assert_eq!((w >> READ_BARRIER) & 7, 7, "{label} borrow={borrow} rb");
+            if expected_wb != 7 {
+                assert!(stall_of(w) >= 2, "{label} borrow={borrow} stall");
+                let next = u128::from_le_bytes(co[at + 16..at + 32].try_into().unwrap());
+                assert_ne!(
+                    ((next >> WAIT) & 63) & (1u128 << ARRIVES),
+                    0,
+                    "{label} borrow={borrow} next wait"
+                );
+            }
+        }
+    }
+}
+
 
 
 

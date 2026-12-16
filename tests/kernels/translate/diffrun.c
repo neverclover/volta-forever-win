@@ -552,6 +552,9 @@ static void* load_file(const char* path, long* size) {
     return d;
 }
 
+// What the CPU computes for the next test_same_output, when the caller computed it (test_output_as).
+static const unsigned char* expected_output;
+
 // Run kernel `kname` of both modules on the same inputs and compare `bytes` of what each wrote:
 // its first argument is the output, `rest` the `count` arguments after it.
 static void test_same_output(const char* kname, CUmodule rm, CUmodule tm, size_t bytes, void** rest, int count) {
@@ -572,8 +575,11 @@ static void test_same_output(const char* kname, CUmodule rm, CUmodule tm, size_t
     for (size_t i = 0; i < bytes; i++) bad += host[0][i] != host[1][i];
     size_t written = 0;
     for (size_t i = 0; i < bytes; i++) written += host[0][i] != 0;
+    size_t wrong = 0;
+    for (size_t i = 0; expected_output && i < bytes; i++) wrong += host[0][i] != expected_output[i];
     if (bad) { printf("  %-30s FAIL (%zu of %zu bytes differ)\n", kname, bad, bytes); total_fail++; }
     else if (!written) { printf("  %-30s FAIL (the reference wrote nothing)\n", kname); total_fail++; }
+    else if (wrong) { printf("  %-30s FAIL (both give the same, and %zu of %zu bytes are not what the CPU computes)\n", kname, wrong, bytes); total_fail++; }
     else if (getenv("DIFFRUN_TIME")) {
         // $DIFFRUN_TIME launches of each, timed: what the translation costs against native code.
         int launches = atoi(getenv("DIFFRUN_TIME"));
@@ -594,6 +600,30 @@ static void test_same_output(const char* kname, CUmodule rm, CUmodule tm, size_t
     }
     else { printf("  %-30s PASS\n", kname); total_pass++; }
     cuMemFree_v2(out[0]); cuMemFree_v2(out[1]); free(host[0]); free(host[1]);
+}
+
+// The same, and what the reference wrote must be `expected`, what the CPU computes.
+static void test_output_as(const char* kname, CUmodule rm, CUmodule tm, size_t bytes, const void* expected, void** rest, int count) {
+    expected_output = expected;
+    test_same_output(kname, rm, tm, bytes, rest, count);
+    expected_output = NULL;
+}
+
+// PTX's `bfind` of `x`: the place of its highest bit that is set (signed: that differs from its
+// sign), or -1 where there is none; with `shiftamt`, 31 less that place.
+static int bfind(uint32_t x, int is_signed, int shiftamt) {
+    if (is_signed && (int32_t)x < 0) x = ~x;
+    if (!x) return -1;
+    int at = 31 - __builtin_clz(x);
+    return shiftamt ? 31 - at : at;
+}
+
+// What each kernel of k_uflo.cu writes: in each of the N threads, table[at] + ... + table[at + last]
+// and table[thread & 255].
+static void uflo_want(uint32_t* want, const int32_t* table, int at, int last) {
+    uint32_t sum = 0;
+    for (int i = 0; i <= last; i++) sum += (uint32_t)table[at + i];
+    for (int i = 0; i < N; i++) want[i] = sum + (uint32_t)table[i & 255];
 }
 
 int main(int argc, char** argv) {
@@ -961,6 +991,29 @@ int main(int argc, char** argv) {
         cuMemFree_v2(dw);
     }
 
+    // k_uflo.cu: uniform find-leading-one (`UFLO` -> `FLO`); each result also against what the
+    // CPU computes. k_uflo_imm is given x = 0xf0001234, the immediate that make_uflo_imm.py puts
+    // into its UFLOs in k_uflo.imm.sm75.cubin.
+    {
+        static uint32_t want[N];
+        int n = N, hi, sh;
+        uint32_t mask = 0x13579bdfu, x = 0xf0001234u, sum = (uint32_t)GRID + mask;
+        int32_t seed = -73;
+        CK(cuMemcpyHtoD_v2(da, ha, N * 4));
+        hi = sum ? __builtin_clz(sum) : 32;
+        uflo_want(want, ha, hi & 31, hi & 7);
+        test_output_as("k_uflo_u32", rm, tm, N * 4, want, (void*[]){&da, &n, &mask}, 3);
+        hi = bfind((uint32_t)(GRID * 3 + seed), 1, 0), sh = bfind((uint32_t)(GRID * 3 + seed), 1, 1);
+        uflo_want(want, ha, (hi & 15) + (sh & 15), hi & 7);
+        test_output_as("k_uflo_s32", rm, tm, N * 4, want, (void*[]){&da, &n, &seed}, 3);
+        sh = bfind((uint32_t)GRID * 5u ^ mask, 0, 1);
+        uflo_want(want, ha, sh & 31, sh & 7);
+        test_output_as("k_uflo_u32_sh", rm, tm, N * 4, want, (void*[]){&da, &n, &mask}, 3);
+        hi = bfind(x, 0, 0), sh = bfind(x, 1, 1);
+        uflo_want(want, ha, (hi & 15) + (sh & 15), hi & 7);
+        test_output_as("k_uflo_imm", rm, tm, N * 4, want, (void*[]){&da, &n, &x}, 3);
+    }
+
     // k_switch.cu: jump tables (a table of code offsets in the constants, a branch through a register).
     {
         int n = N;
@@ -1019,6 +1072,51 @@ int main(int argc, char** argv) {
         test_same_output("k_guarded_count", rm, tm, N * 4, (void*[]){&da, &n, &rounds, &limit}, 4);
         test_same_output("k_guarded_count64", rm, tm, N * 8, (void*[]){&da, &n, &rounds, &limit64, &step}, 5);
         test_same_output("k_guarded_state", rm, tm, N * 4, (void*[]){&da, &n, &rounds, &seed, &mask}, 5);
+    }
+
+    // k_hints.cu: loads with a cache hint (LTC64B, LTC128B), which sm_70 has no way to say, with
+    // the other modifiers of loads; each result also against what the CPU computes.
+    {
+        static uint32_t a[N], b[N], want[N];
+        const uint16_t* halves = (const uint16_t*)a;
+        for (int i = 0; i < N; i++) a[i] = (uint32_t)hb[i], b[i] = hu[i];
+        CUdeviceptr dha = dalloc(sizeof a), dhb = dalloc(sizeof b);
+        CK(cuMemcpyHtoD_v2(dha, a, sizeof a)); CK(cuMemcpyHtoD_v2(dhb, b, sizeof b));
+        int n = N, which, k;
+        for (int i = 0; i < N; i++) want[i] = a[b[i] & (N - 1)] * 2u + (a[(i * 7) & (N - 1)] ^ a[(i * 3) & (N - 1)]);
+        test_output_as("k_hint_gather", rm, tm, N * 4, want, (void*[]){&dha, &dhb, &n}, 3);
+        memset(want, 0, sizeof want);
+        for (int i = 0; i < N / 4; i++) {
+            const uint32_t* v = a + 4 * i, *w = a + 2 * ((i * 5) & (N / 2 - 1));
+            want[i] = v[0] + v[1] * 3u + v[2] * 5u + v[3] * 7u + (w[0] ^ w[1]);
+        }
+        test_output_as("k_hint_wide", rm, tm, N * 4, want, (void*[]){&dha, &n}, 2);
+        for (int i = 0; i < N; i++) want[i] = halves[(i * 11) & (2 * N - 1)] * 3u + b[(i * 13) & (N - 1)];
+        test_output_as("k_hint_small", rm, tm, N * 4, want, (void*[]){&dha, &dhb, &n}, 3);
+        for (which = 0; which <= 1; which++) {
+            for (int i = 0; i < N; i++) want[i] = (which ? a[(i * 9) & (N - 1)] : (((i % BLOCK) * 5) & 255) * 3u + 1u) + 1u;
+            test_output_as("k_hint_generic", rm, tm, N * 4, want, (void*[]){&dha, &n, &which}, 3);
+        }
+        for (k = 9; k <= 12; k += 3) {
+            for (int i = 0; i < N; i++) {
+                uint32_t acc = 0;
+                for (int t = 0; t < k; t += 4) {
+                    uint32_t x[4];
+                    for (int j = 0; j < 4; j++) x[j] = t + j < k ? a[(i + j + t * 33) & (N - 1)] : 0u;
+                    acc = acc * 3u + x[0] + x[1] * 2u + x[2] * 3u + x[3] * 4u;
+                }
+                want[i] = acc;
+            }
+            test_output_as("k_hint_tiles", rm, tm, N * 4, want, (void*[]){&dha, &n, &k}, 3);
+        }
+        k = 40;
+        for (int i = 0; i < N; i++) {
+            uint32_t acc = 0;
+            for (int t = 0; t < k; t++) acc = acc * 5u + a[t * 256 + (b[i % BLOCK] & 255)];
+            want[i] = acc;
+        }
+        test_output_as("k_hint_rows", rm, tm, N * 4, want, (void*[]){&dha, &dhb, &k}, 3);
+        cuMemFree_v2(dha); cuMemFree_v2(dhb);
     }
 
     // k_calls.cu: functions that are really called (the return address is a number the caller gives),

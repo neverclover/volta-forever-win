@@ -154,7 +154,10 @@ pub(super) fn late(class_name: &str, word: u128, i: usize, what: &'static str) -
 /// otherwise they name a batch, which is no hint and stays. What the translation adds names no
 /// batch.
 pub(super) fn unmarked(class_name: &str, word: u128, what: &str) -> u128 {
-    if matches!(what, "same" | "ordinary registers" | "half of a pair" | "product") {
+    if matches!(
+        what,
+        "same" | "ordinary registers" | "without its cache hint" | "half of a pair" | "product"
+    ) {
         let classes = &crate::generated::classes::VF_CLASSES;
         let bears_marks = classes.iter().find(|class| class.0 == class_name).is_some_and(|class| {
             crate::generated::classes::VF_OPERANDS[class.10 as usize..(class.10 + class.11) as usize]

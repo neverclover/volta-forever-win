@@ -234,6 +234,14 @@ pub(crate) fn unguarded(d: &Decoded) -> bool {
     true_guard(d, "Pg") && true_guard(d, "UPg")
 }
 
+/// Whether `d` is under no predicate at all: no guard, and no second predicate `Pp`. A branch,
+/// a call and a return carry `Pp` as a condition of their own (nvdisasm prints
+/// `RET.ABS.NODEC P1, R30 0x20`): a return under one other than PT is a conditional return,
+/// whose lanes may fall through.
+pub(crate) fn unconditional(d: &Decoded) -> bool {
+    unguarded(d) && true_guard(d, "Pp")
+}
+
 /// Whether instruction `d` always goes on to the next instruction and does not leave the
 /// section: it is not a branch (except BSSY and BMOV), not an exit, not a return, not an
 /// external call. The prototype's `straight(i)`:
@@ -461,8 +469,10 @@ impl Flow {
                     let mut v = after.clone();
                     v.extend(named[i]);
                     v
-                } else if k == "exit" || src[i].mnemonic == "RET" {
-                    if unguarded(&src[i]) { vec![] } else { after.clone() }
+                } else if k == "exit" {
+                    vec![]
+                } else if src[i].mnemonic == "RET" {
+                    if unconditional(&src[i]) { vec![] } else { after.clone() }
                 } else if matches!(src[i].mnemonic, "BRX" | "BRXU") {
                     let table = tables.iter().find(|(at, _)| *at == 16 * i as u64);
                     let mut v: Vec<usize> = match table {
@@ -669,7 +679,7 @@ impl Flow {
 
     fn removes(&self, src: &[Decoded], i: usize) -> bool {
         let m = src[i].mnemonic;
-        LANES.contains(&m) || (matches!(m, "EXIT" | "RET") && !unguarded(&src[i]))
+        LANES.contains(&m) || (m == "EXIT" && !unguarded(&src[i])) || (m == "RET" && !unconditional(&src[i]))
     }
 
     fn reads_reg(&self, src: &[Decoded], i: usize, r: u32) -> bool {

@@ -100,7 +100,8 @@ pub(super) fn compute_liveness(fd: &FuncData) -> Liveness {
         if d.mnemonic == "EXIT" && unguarded {
             falls = false;
         } else if d.name == "ret__REL" {
-            falls = !unguarded;
+            // (A return under its second predicate is a conditional one: `unconditional`.)
+            falls = !crate::pairing::unconditional(d);
             successors[i].extend_from_slice(&returns_to);
         } else if matches!(d.name, "brx_" | "brxu_")
             && let Some(places) = fd.table_at(16 * i as u64)
@@ -114,7 +115,11 @@ pub(super) fn compute_liveness(fd: &FuncData) -> Liveness {
                     .map(|&t| (t / 16) as usize),
             );
         } else if d.mnemonic == "RET" || matches!(d.mnemonic, "BRX" | "BRXU" | "JMX" | "JMP") {
-            falls = !unguarded;
+            falls = if d.mnemonic == "RET" {
+                !crate::pairing::unconditional(d)
+            } else {
+                !unguarded
+            };
             ends[i] = everything;
         } else if d.mnemonic == "BRA" && unguarded {
             // (BRA.DIV and BRA.CONV go by whether the threads of the warp are together: the code

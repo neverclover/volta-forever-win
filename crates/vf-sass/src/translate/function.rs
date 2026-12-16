@@ -729,7 +729,7 @@ pub(super) fn translate_function_with_options(
                     16 * item.origin
                 )));
             }
-            if board != 7 && !written.is_disjoint(&item.borrows) {
+            if board != 7 && !written.is_disjoint(&item.borrows) && !item.also.contains(&board) {
                 // A result of the translation that is written when it arrives, in a register
                 // the program may write next: the next instruction waits until it is there.
                 item.also.push(board);
@@ -817,8 +817,9 @@ pub(super) fn translate_function_with_options(
         });
     }
 
-    let relocate = return_addresses(&mut items, &targets, fd, reloc_origins)?;
+    let (relocate, lepc_pairs) = return_addresses(&mut items, &targets, fd, reloc_origins)?;
     schedule_with_options(&mut items, &targets, &fd.tables, list_schedule, reloc_origins)?;
+    super::return_addr::lepc_pairs_adjacent(&items, &lepc_pairs)?;
     let sese_zero_inner_spills = compact.is_some_and(|c| {
         !c.in_sese_region.is_empty()
             && items.iter().all(|it| {
