@@ -35,9 +35,9 @@ if (Test-Path $stageDir) {
 }
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-# Copy top-level runtime binaries (exclude backup *.prev* and stale root python copies)
+# Copy top-level runtime binaries (exclude backup *.prev*, build-time vf-fwdgen.exe, and stale root python copies)
 Get-ChildItem -File $distWin | Where-Object {
-    $_.Name -notlike "*.prev*" -and $_.Name -notlike "volta_forever_*.py"
+    $_.Name -notlike "*.prev*" -and $_.Name -notlike "volta_forever_*.py" -and $_.Name -ne "vf-fwdgen.exe"
 } | ForEach-Object {
     Copy-Item -Force $_.FullName $stageDir
 }

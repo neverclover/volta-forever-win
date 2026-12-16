@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 fn current_uid() -> u32 {
     #[cfg(unix)]
     {
-        current_uid()
+        unsafe { libc::geteuid() }
     }
     #[cfg(windows)]
     {
@@ -979,7 +979,7 @@ fn encode_translation(adapted: &vf_adapt::Adapted) -> Option<Vec<u8>> {
         return None;
     };
     let image = adapted.image.as_ref()?;
-    // What `decode_retargeted` would refuse is not written: it would be adapted again and written
+    // What `decode_translation` would refuse is not written: it would be adapted again and written
     // again at every start (and its length would not fit the stream's 32 bits above 4 GiB).
     if image.len() > MAX_RETARGETED_IMAGE_BYTES {
         return None;

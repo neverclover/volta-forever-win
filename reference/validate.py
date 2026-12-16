@@ -35,6 +35,13 @@ read as its kind allows:
   instruction before, no branch of the function leads nobody knows where, and no call is
   between them.
 
+A direct call returns where its callee is told. A LEPC immediately before it is that place only
+where the validator's own walk of the original shows the pair (`lepc_pairs`): then the two stay
+adjacent in the result, the LEPC as it was. A LEPC beside a direct call that is not such a pair is
+a problem (but before a call through a register, which computes its return address from it), and
+so is a direct call that is not one whose next instruction moved while no MOV of its return
+address says where it is now.
+
 A uniform predicate may have several ordinary ones stand for it, one for each of its lives; the
 translator says which (MAP.lives, next to MAP: function, uniform predicate, ordinary predicate,
 `free` or `saved`, the offsets of the life), and what it says is checked against the lives of
@@ -54,7 +61,7 @@ down (rule HW). It is above the program's, and nothing else of the translation u
 taken among the registers that hold nothing: it then holds nothing of the program all along the
 held life (rule H1), and may hold another uniform predicate along other lives.
 
-Five things of the schedule are checked too, on the words of the result (nvdisasm does not print
+Seven things of the schedule are checked too, on the words of the result (nvdisasm does not print
 them), with the translator's tables only for what kind an instruction is and what it reads:
 - what an instruction of the original waited for, the first instruction of what it became waits
   for (a wait holds for everything after it: the compiler may put on one instruction the wait for
@@ -72,12 +79,22 @@ them), with the translator's tables only for what kind an instruction is and wha
 - a register that a memory instruction reads as data (what a store stores, what a shuffle
   exchanges) is not written by arithmetic after it, in straight-line code, before a barrier or a
   wait for a scoreboard that it or a later memory instruction names (`data_overwritten`).
+- a register or a predicate that an instruction writes when a scoreboard says (one that names a
+  scoreboard for its result: a load, a shuffle, an S2R) is not read or written after it, in
+  straight-line code, before a wait for that scoreboard, or for one that a later instruction of
+  the same unit names (`results_unwaited`), where either of the two instructions is the
+  translation's: two of the program kept as they are keep the compiler's schedule.
 - a result of double precision (what DADD, DMUL, DFMA or DSETP writes) is read, along every
   path that the code's own branches give (not through a register, a BSYNC or a return), no
   earlier than Volta's own code reads one, whether or not a scoreboard announces it and
   the reader waits: 8 cycles later by an instruction of the same pipe (double or half
-  precision), 9 by any other, and a predicate of DSETP 15 as a guard or by a branch
-  (`double_read_early`; code for sm_80 has 6 and 14, docs/validation.md, section 8).
+  precision), 9 by any other, and a predicate of DSETP 15 as a guard or by a branch, unless an
+  ERRBAR whose scheduling field is DRAIN stands between
+  (`double_read_early`; code for sm_80 has 6 and 14, docs/validation.md, section 8);
+- a mark of register reuse on an instruction that the translation makes (not one of the
+  program's, kept as it is, on ordinary registers or without its cache hint, nor a selection)
+  names a register, which that instruction does not write and the very next instruction reads in
+  the same operand (pull request #23).
 Not checked: that an instruction comes late enough after one of the translation whose result it
 reads and that names no scoreboard (the translator's table of distances is taken on trust).
 
@@ -122,6 +139,12 @@ def texts(code, sm):
         for i, t in enumerate(out):
             if t is None:
                 out[i] = disassemble([0x000fc000000000000000000000007918] * i + [words[i]], sm)[0][-1]
+    if sm == 75:
+        # Turing's F2FP (a packed conversion) is an encoding of the sm_75 description that
+        # NVIDIA's disassembler does not read for SM75; it reads the same encoding for SM80.
+        for i, t in enumerate(out):
+            if t is None:
+                out[i] = disassemble([0x000fc000000000000000000000007918] * i + [words[i]], 80)[0][-1]
     return out
 
 
@@ -158,6 +181,16 @@ def fewer_marks(want, got):
 
 
 BATCHES = {}
+# The kinds of instruction of a translation that are the instruction of the program itself: kept
+# as it is, on ordinary registers, a load without its cache hint (the same class and table of
+# batches on both architectures, LTC64B and LTC128B in bits that sm_70 leaves unused), or a load
+# rebuilt with a zero-fill predicate (the same load, under the predicate Pnz). Each names the
+# batch of the original; what the translation adds names none. (A load without its hint was
+# taken for something added until 2026-11-26: 11,270 objections to the BARRIER_EXEMPT of the
+# loads of cuBLASLt 13's turing_sgemm, which Volta's own volta_sgemm has on the same loads. A
+# zero-fill load was taken for something added until 2026-11-30: 2,232 objections to the batch
+# 5 of the half GEMM's loads, which ptxas keeps on the same loads for Volta.)
+OWN = ('same', 'ordinary registers', 'without its cache hint', 'zero fill: load where the predicate holds')
 
 
 def batch(mc, sm, word):
@@ -174,6 +207,39 @@ def batch(mc, sm, word):
         md = mc.md70 if sm == 70 else mc.md75
         BATCHES[(sm, name)] = {int(value): int(arguments[0]) for arguments, value in md.tables[name]}
     return BATCHES[(sm, name)].get(d.ops[key])
+
+
+OPEX_TABLES = {}
+REUSE_SLOT = {'reuse_src_a': 'Ra', 'reuse_src_b': 'Rb', 'reuse_src_c': 'Rc'}
+
+
+def reuse_slots(mc, word):
+    """The (operand_name, register, span) marks of register reuse on sm_70 `word`, by NVIDIA's
+    opex table for its class (empty when none or not decodable)."""
+    d = mc.decode(70, word)
+    if d is None:
+        return []
+    key = next((k for k in d.ops if k.startswith('TABLES_opex')), None)
+    if key is None:
+        return []
+    tname, argstr = key[:-1].split('(')
+    if tname not in OPEX_TABLES:
+        OPEX_TABLES[tname] = {int(value): tuple(int(a) for a in arguments)
+                              for arguments, value in mc.md70.tables[tname]}
+    row = OPEX_TABLES[tname].get(d.ops[key])
+    if row is None:
+        return []
+    uses = mc._uses.get((70, d.c.name))
+    spans = {op: machine.registers(span, d.ops) for letter, op, span in (uses.reads if uses else ()) if letter == 'R'}
+    out = []
+    for name, flag in zip(argstr.split(',')[2:], row[2:]):
+        if not flag:
+            continue
+        op = REUSE_SLOT[name]
+        if op not in d.ops and name == 'reuse_src_c' and 'Ra' in d.ops:
+            op = 'Ra'
+        out.append((op, d.ops.get(op), spans.get(op, 1)))
+    return out
 
 
 def relocations(container):
@@ -346,6 +412,7 @@ def flow(texts, tables):
     for k, (t, body) in enumerate(zip(texts, bodies)):
         at = 16 * k
         always = not (t or '').startswith('@') and (re.match(r'(BRA|JMP) 0x', body) or body.startswith(('EXIT', 'RET', 'BRX', 'JMX')))
+        always = always and not SECOND_PREDICATE.match(body)
         if not always and k + 1 < len(bodies):
             leads[at].append(at + 16)
         if body.startswith(('BRX', 'JMX')):
@@ -363,6 +430,113 @@ def flow(texts, tables):
                 leads[at].append(int(m.group(0), 16))
                 inside.add(int(m.group(0), 16))
     return leads, inside, anywhere
+
+
+# A return under a second predicate besides its guard (`RET.ABS.NODEC P1, R30 0x20`): conditional,
+# as a branch is under its own.
+SECOND_PREDICATE = re.compile(r'RET(\.[A-Z]+)* !?P[0-6T], ')
+LEPC_TEXT = re.compile(r'LEPC (R\d+|RZ)$')
+RETURN_THROUGH = re.compile(r'RET\.ABS(\.NODEC)? (!?P[0-6T], )?R(\d+) 0x20$')
+LEAVING = ('BREAK', 'BRK', 'CONT', 'PEXIT', 'PRET', 'PLONGJMP', 'LONGJMP')
+
+
+def lepc_pairs(texts, decoded, tables):
+    """{index of a direct call with a LEPC immediately before it: None when the LEPC is the call's
+    return address, else why not}, by the validator's own reading of the original: nvdisasm's
+    text for what each instruction is, and its registers, guards and targets; the decoder for what
+    each writes. The translators take such a pair as the call's return address, with no number of
+    it to move; what this does not show to be a pair, they must refuse.
+
+    A pair: a LEPC and a CALL.REL, both under no predicate, that no branch skips (the call is
+    not where a branch or a meeting place leads); the LEPC writes the two registers Rd and Rd+1
+    of an even pair below R254, and the decoder says so; every way from the callee's entry, by
+    its own branches both ways, its tables and its returns under a predicate (their lanes fall
+    through), reaches a `RET.ABS` of Rd adding 0x20 and nothing else that leaves (no call, no
+    exit, no other return), writes neither register on the way (under a guard or not), and is
+    followed everywhere: a branch through a register without a listed table, or a place outside
+    the function, is not. (Until 2026-11-27 the validator ended this walk at every return and
+    said nothing of a LEPC whose call it did not take as a pair: the translators' own walk was
+    the only one.)"""
+    n = len(texts)
+    bodies = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in texts]
+    def target_of(k):
+        m = HEX.search(bodies[k])
+        if m is None or int(m.group(0), 16) % 16 or not 0 <= int(m.group(0), 16) < 16 * n:
+            return None
+        return int(m.group(0), 16) // 16
+    meets = sorted({target_of(k) for k in range(n) if bodies[k].startswith(('BSSY', 'PBK', 'SSY', 'PCNT'))} - {None})
+    entered = set(meets)
+    for k in range(n):
+        if bodies[k].startswith(('BRA', 'JMP')) and target_of(k) is not None:
+            entered.add(target_of(k))
+        if 16 * k in tables:
+            entered.update(t // 16 for t in tables[16 * k])
+
+    def why_not(i):
+        lepc, call = texts[i - 1], texts[i]
+        if lepc.startswith('@'):
+            return 'the LEPC is under a guard'
+        m = re.match(r'LEPC R(\d+)$', lepc)
+        if m is None:
+            return 'the LEPC writes RZ'
+        rd = int(m.group(1))
+        if rd % 2 or rd >= 254:
+            return 'R%d is not the first of an even pair of registers below R254' % rd
+        pair = {r for l, r in decoded[i - 1].writes if l == 'R' and r != 255} if decoded[i - 1] is not None else set()
+        if pair != {rd, rd + 1}:
+            return 'the LEPC is not read as writing R%d and R%d' % (rd, rd + 1)
+        if call.startswith('@') or not re.match(r'CALL\.REL(\.NOINC)? 0x[0-9a-f]+$', call):
+            return 'the call is under a predicate'
+        if i in entered:
+            return 'a branch arrives at the call, past the LEPC'
+        start = target_of(i)
+        if start is None:
+            return 'the call goes outside the function'
+        seen, work, rets = set(), [start], 0
+        while work:
+            k = work.pop()
+            if k in seen:
+                continue
+            seen.add(k)
+            t, b = texts[k], bodies[k]
+            if t is None or decoded[k] is None:
+                return 'the callee has at 0x%x an instruction that is not read' % (16 * k)
+            if b.startswith(('CALL', 'JCAL')):
+                return 'the callee calls at 0x%x' % (16 * k)
+            if b.startswith('EXIT'):
+                return 'the callee exits at 0x%x' % (16 * k)
+            if b.startswith(('JMX', 'JMP', 'BRXU', 'JMXU', 'RTT')) or (b.startswith('BRX') and 16 * k not in tables):
+                return 'the callee leaves at 0x%x by a way that is not followed: `%s`' % (16 * k, t)
+            written = {r for l, r in decoded[k].writes if l == 'R'} & pair
+            if written:
+                return 'the callee writes R%d, half of the return address, at 0x%x: `%s`' % (min(written), 16 * k, t)
+            after = [k + 1] if k + 1 < n else []
+            if b.startswith('RET'):
+                m = RETURN_THROUGH.match(b)
+                if m is None or int(m.group(3)) != rd:
+                    return 'the callee returns at 0x%x by `%s`, not by RET.ABS R%d 0x20' % (16 * k, t, rd)
+                rets += 1
+                if not t.startswith('@') and m.group(2) is None:
+                    continue
+                work += after                 # a return under a predicate: the other lanes go on
+            elif b.startswith('BRA'):
+                to = target_of(k)
+                if to is None:
+                    return 'the callee branches at 0x%x outside the function' % (16 * k)
+                work += [to] if not t.startswith('@') and re.match(r'BRA(\.U)? 0x[0-9a-f]+$', b) else after + [to]
+            elif b.startswith('BRX'):
+                places = tables[16 * k]
+                if any(p % 16 or not 0 <= p < 16 * n for p in places):
+                    return 'the callee branches at 0x%x outside the function' % (16 * k)
+                work += [p // 16 for p in places] + ([] if not t.startswith('@') else after)
+            elif b.startswith(LEAVING):
+                work += after + meets
+            else:
+                work += after
+        return None if rets else 'the callee reaches no return'
+
+    return {i: why_not(i) for i in range(1, n)
+            if bodies[i].startswith('CALL.REL') and texts[i - 1] is not None and LEPC_TEXT.match(bodies[i - 1])}
 
 
 def completed(chart, texts, leads, anywhere):
@@ -430,7 +604,7 @@ def completed(chart, texts, leads, anywhere):
         there[3].update(q for q in range(7) if live_in[k] >> (7 + q) & 1)
 
 
-def register_lives(mc, code, texts75, tables):
+def register_lives(mc, code, texts75, tables, problems=None, name=''):
     """The lives of registers in the sm_75 original, by the validator's own means: backward
     dataflow from the decoded reads and writes, with control flow built for REGISTER liveness
     (not the same as the predicate-lives flow).
@@ -486,6 +660,10 @@ def register_lives(mc, code, texts75, tables):
         return (ops.get('Pg', 7) == 7 and not ops.get('Pg@not', 0)
                 and (ops.get('UPg', 7) == 7 and not ops.get('UPg@not', 0)))
 
+    def _unconditional(d):
+        # (Nor under a second predicate: a return under one is a conditional return.)
+        return _unguarded(d) and d.ops.get('Pp', 7) == 7 and not d.ops.get('Pp@not', 0)
+
     # Build successor relation for register liveness.
     # Collect meeting places (targets of BSSY, PBK, SSY, PCNT).
     meets = set()
@@ -508,6 +686,7 @@ def register_lives(mc, code, texts75, tables):
             succ[i] = [] if ug else after
             continue
         if m == 'RET':
+            ug = _unconditional(d)
             if d.c.name == 'ret__REL':
                 # Return within the section: goes to after each CALL.REL.
                 targets = [j + 1 for j in range(n) if decoded[j].c.name.startswith('call_rel') and j + 1 < n]
@@ -527,7 +706,9 @@ def register_lives(mc, code, texts75, tables):
             continue
         if m == 'BRA':
             _true = lambda p: ops.get(p, 7) == 7 and not ops.get(p + '@not', 0)
-            always = ug and _true('Pp') and not ops.get('cond')
+            # `cond=1` is `BRA.U`'s uniform modifier, not a condition: nvdisasm prints the branch
+            # unconditional, and the translator takes it so.
+            always = ug and _true('Pp') and ops.get('cond', 0) in (0, 1)
             rel = TR.relative(mc, 75, d)
             target = None
             if rel is not None:
@@ -584,6 +765,10 @@ def register_lives(mc, code, texts75, tables):
             branch_targets.update(succ[x])
     # First pass: identify exact calls and build routine-to-returns map.
     routine_returns = collections.defaultdict(list)       # {routine target: [return instructions]}
+    # A LEPC immediately before a direct call gives it its return address where `lepc_pairs`
+    # shows the pair: the callee returns to the instruction after the call (a LEPC beside a call
+    # that is not a pair is a problem of its own, in main).
+    lepc_of = lepc_pairs(texts75, decoded, tables)
     for i in range(n):
         d = decoded[i]
         if not d.c.name.startswith(('call', 'jcal')):
@@ -661,15 +846,18 @@ def register_lives(mc, code, texts75, tables):
                 for t in succ[k]:
                     if t in body:
                         continue
-                    if dk.mnemonic == 'RET':
-                        continue          # RET ends the walk
+                    if dk.mnemonic == 'RET' and (t != k + 1 or _unconditional(dk)):
+                        continue          # RET ends the walk (but for the lanes of a guarded one, which go on)
                     if 0 <= t < n:
                         work.append(t)
+            # The LEPC's register is the callee's return address when `lepc_pairs` shows the pair
+            # (a callee that calls others is not one: those calls may write the register).
+            lepc_ok = simple and i in lepc_of and lepc_of[i] is None
             # Check exact: all RET.REL name mov_reg (or a copy of it), nothing
             # writes mov_reg, no calls. A RET.REL may name R' where the last write
             # of R' before the RET in a straight line is `MOV R', mov_reg`; if the
             # RET reads a pair (R':R'+1), the upper half must be `MOV R'+1, 0x0`.
-            exact = simple and mov_reg is not None
+            exact = simple and (mov_reg is not None or lepc_ok)
             inexact_reason = None
             if exact:
                 # For each RET, either (a) no instruction in the routine writes mov_reg,
@@ -954,6 +1142,7 @@ def register_lives(mc, code, texts75, tables):
                 continue
             body.add(k)
             if decoded[k].mnemonic == 'RET':
+                work += [k + 1] if k + 1 < n and not _unconditional(decoded[k]) else []
                 continue
             for t in succ[k]:
                 if 0 <= t < n:
@@ -1070,6 +1259,10 @@ def predicate_lives(mc, code, texts75, tables):
         return (ops.get('Pg', 7) == 7 and not ops.get('Pg@not', 0)
                 and (ops.get('UPg', 7) == 7 and not ops.get('UPg@not', 0)))
 
+    def _unconditional(d):
+        # (Nor under a second predicate: a return under one is a conditional return.)
+        return _unguarded(d) and d.ops.get('Pp', 7) == 7 and not d.ops.get('Pp@not', 0)
+
     reads_raw = [pred_reads(i) for i in range(n)]
     writes_raw = [pred_writes(i) for i in range(n)]
 
@@ -1096,6 +1289,7 @@ def predicate_lives(mc, code, texts75, tables):
             succ[i] = [] if ug else after
             continue
         if m == 'RET':
+            ug = _unconditional(d)
             if d.c.name == 'ret__REL':
                 targets = [j + 1 for j in range(n) if decoded[j].c.name.startswith('call_rel') and j + 1 < n]
                 succ[i] = ([] if ug else after) + targets
@@ -1114,7 +1308,7 @@ def predicate_lives(mc, code, texts75, tables):
             continue
         if m == 'BRA':
             _true = lambda p: ops.get(p, 7) == 7 and not ops.get(p + '@not', 0)
-            always = ug and _true('Pp') and not ops.get('cond')
+            always = ug and _true('Pp') and ops.get('cond', 0) in (0, 1)
             rel = TR.relative(mc, 75, d)
             target = None
             if rel is not None:
@@ -1231,7 +1425,7 @@ def predicate_lives(mc, code, texts75, tables):
                 for t in succ[k]:
                     if t in body_set:
                         continue
-                    if dk.mnemonic == 'RET':
+                    if dk.mnemonic == 'RET' and (t != k + 1 or _unconditional(dk)):
                         continue
                     if 0 <= t < n:
                         work.append(t)
@@ -1350,6 +1544,7 @@ def predicate_lives(mc, code, texts75, tables):
                 continue
             body_set.add(k)
             if decoded[k].mnemonic == 'RET':
+                work += [k + 1] if k + 1 < n and not _unconditional(decoded[k]) else []
                 continue
             for t in succ[k]:
                 if 0 <= t < n:
@@ -1482,7 +1677,9 @@ KEPT = [
     'SHF.L.U32 {odd}, {lane}, 0x1f, RZ',
     'SHF.R.S32.HI {odd}, RZ, 0x1f, {odd}',
 ]
-AROUND = ('wait', 'save', 'restore', 'lane', 'kept', 'settled', 'to pairs', 'from pairs', 'held: back', 'held: kept', 'late predicate')   # what is put around an instruction, and is not what it became
+AROUND = ('wait', 'save', 'restore', 'lane', 'kept', 'settled', 'to pairs', 'from pairs', 'companion', 'companion: lane', 'held: back', 'held: kept', 'late predicate')   # what is put around an instruction, and is not what it became
+MIRRORED_COMP = {'LOP3', 'IMAD', 'LEA', 'IADD3', 'SHF', 'MOV'}
+CONTROL_OPS = {'req_bit_set', 'dst_wr_sb', 'src_rel_sb', 'usched_info'}
 MEM_RE = re.compile(r'^mem: ')    # level 3: instructions around the core for the frame
 
 
@@ -1578,7 +1775,166 @@ def run_on_lanes(lines, state, written=None):
     return None
 
 
-def rows_loaded(lines, source, kept, highest, uniform):
+def _unguarded_75(d):
+    ops = d.ops
+    return ops.get('Pg', 7) == 7 and not ops.get('Pg@not', 0) and ops.get('UPg', 7) == 7 and not ops.get('UPg@not', 0)
+
+
+def _may_write_reg75(mc, code75, ta, at, reg_num):
+    """Whether original instruction at byte offset `at` may write register `reg_num`,
+    including calls or undecodable instructions."""
+    t = ta[at // 16] or ''
+    body = t.split(' ', 1)[1] if t.startswith('@') else t
+    if body.startswith(('CALL', 'JCAL')):
+        return True
+    d = mc.decode(75, int.from_bytes(code75[at:at + 16], 'little'))
+    if d is None:
+        return True
+    return any(l == 'R' and r == reg_num for l, r in d.writes)
+
+
+def find_reaching_made(mc, code75, ta, leads, anywhere, load_old, ra_num, root_r):
+    """Find the single reaching plain unguarded MIRRORED instruction `made` that computes
+    R`ra_num` from R`root_r` alone with no write of R`root_r` between `made` and `load_old`,
+    or return an error string."""
+    n = len(code75) // 16
+    if anywhere:
+        return 'a branch through a register may lead anywhere in the function'
+    decoded = [mc.decode(75, int.from_bytes(code75[16 * i:16 * i + 16], 'little')) for i in range(n)]
+    def kills(i):
+        d = decoded[i]
+        return d is not None and _unguarded_75(d) and any(l == 'R' and r == ra_num for l, r in d.writes)
+    def writes_ra(i):
+        t = ta[i] or ''
+        body = t.split(' ', 1)[1] if t.startswith('@') else t
+        if body.startswith(('CALL', 'JCAL')):
+            return True
+        d = decoded[i]
+        return d is None or any(l == 'R' and r == ra_num for l, r in d.writes)
+    reach_in = [set() for _ in range(n)]
+    reach_in[0] = {'ENTRY'}
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n):
+            if not reach_in[i]:
+                continue
+            out = {16 * i} if writes_ra(i) and kills(i) else ((reach_in[i] | ({16 * i} if writes_ra(i) else set())))
+            for to in leads.get(16 * i, ()):
+                ti = to // 16
+                if ti < n and not out <= reach_in[ti]:
+                    reach_in[ti] |= out
+                    changed = True
+    defs = reach_in[load_old // 16]
+    if 'ENTRY' in defs or len(defs) != 1:
+        return 'its address register does not have one reaching definition from a root'
+    made_old = next(iter(defs))
+    d = decoded[made_old // 16]
+    t_made = ta[made_old // 16] or ''
+    body_made = t_made.split(' ', 1)[1] if t_made.startswith('@') else t_made
+    read = {(l, x) for l, x, *_ in d.reads} if d is not None else set()
+    if (d is None or d.mnemonic not in MIRRORED_COMP or not _unguarded_75(d)
+            or body_made.startswith(('BRA', 'JMP', 'BRX', 'JMX', 'CALL', 'JCAL', 'RET', 'EXIT'))
+            or d.writes != [('R', ra_num)] or read != {('R', root_r)}
+            or mc.decode(70, d.word) is None):
+        return 'the definition of its address register at 0x%x is not one to do again on a companion' % made_old
+    ahead, work = set(), [x for x in leads.get(made_old, ()) if x != made_old]
+    while work:
+        k = work.pop()
+        if k in ahead or k == made_old:
+            continue
+        ahead.add(k)
+        work.extend(leads.get(k, ()))
+    preds = collections.defaultdict(list)
+    for p, tos in leads.items():
+        for to in tos:
+            preds[to].append(p)
+    behind, work = set(), [p for p in preds.get(load_old, ()) if p != made_old]
+    while work:
+        k = work.pop()
+        if k in behind or k == made_old:
+            continue
+        behind.add(k)
+        work.extend(preds.get(k, ()))
+    if any(_may_write_reg75(mc, code75, ta, k, root_r) for k in ahead & behind):
+        return 'its root R%d is written between 0x%x and the load' % (root_r, made_old)
+    return made_old
+
+
+def _matches_again(mc, w_got, d75_word, root_r, comp_r, to_r):
+    d_got = mc.decode(70, w_got)
+    d_src = mc.decode(70, d75_word)
+    if d_got is None or d_src is None or d_got.c.name != d_src.c.name:
+        return False
+    if d_got.ops.get('Rd') != to_r:
+        return False
+    for k, v in d_src.ops.items():
+        if k in CONTROL_OPS or k.startswith('TABLES_opex'):
+            continue
+        want = to_r if k == 'Rd' else (comp_r if k in ('Ra', 'Rb', 'Rc') and v == root_r else v)
+        if d_got.ops.get(k) != want:
+            return False
+    for k in d_got.ops:
+        if k not in CONTROL_OPS and not k.startswith('TABLES_opex') and k not in d_src.ops:
+            return False
+    return True
+
+
+def companion_lane_kind(vec):
+    """Return ('BT', k) or (role, k) if 32-tuple `vec` matches one of the row lanes, else None."""
+    if vec == tuple(ROW_VALUES['kA']): return ('A', 0)
+    if vec == tuple(ROW_VALUES['kA2']): return ('A', 1)
+    if vec == tuple(ROW_VALUES['kB']): return ('B', 0)
+    if vec == tuple(ROW_VALUES['kB2']): return ('B', 1)
+    for k, f in enumerate((0, 4, 16, 20)):
+        if vec == tuple(x + f for x in ROW_VALUES['kBT']):
+            return ('BT', k)
+    return None
+
+
+def companions_stand(mc, code75, ta, leads, anywhere, companion_makers, comp_loads):
+    """Verify independently on original CFG that for every companion load (old, root_r, used_comps, _),
+    every used companion register stands along every path from entry with no intervening write of root_r."""
+    if not comp_loads:
+        return []
+    n = len(code75) // 16
+    if anywhere:
+        return ['a function with companions has a branch through a register that may lead anywhere']
+    problems = []
+    needed = {(c_r, root_r) for root_r, comps, _ in comp_loads.values() for c_r in comps}
+    for comp_r, root_r in sorted(needed):
+        before_make = {old for (old, side), entries in companion_makers.items() if side == 'before'
+                       for cr, rr, _ in entries if cr == comp_r and rr == root_r}
+        after_make = {old for (old, side), entries in companion_makers.items() if side == 'after'
+                      for cr, rr, _ in entries if cr == comp_r and rr == root_r}
+        write_set = {16 * i for i in range(n) if _may_write_reg75(mc, code75, ta, 16 * i, root_r)}
+        bare_entry = [i == 0 for i in range(n)]
+        bare_body = [bare_entry[i] and (16 * i not in before_make) for i in range(n)]
+        changed = True
+        while changed:
+            changed = False
+            for i in range(n):
+                at = 16 * i
+                bb = bare_entry[i] and (at not in before_make)
+                if bb != bare_body[i]:
+                    bare_body[i] = bb
+                    changed = True
+                after_inst = bare_body[i] or (at in write_set)
+                for to in leads.get(at, ()):
+                    ti = to // 16
+                    if ti >= n:
+                        continue
+                    eb = False if (to == at + 16 and at in after_make) else after_inst
+                    if eb and not bare_entry[ti]:
+                        bare_entry[ti] = True
+                        changed = True
+        for load_old, (rr, comps, _) in sorted(comp_loads.items()):
+            if rr == root_r and comp_r in comps and bare_body[load_old // 16]:
+                problems.append((load_old, comp_r, root_r))
+    return problems
+
+
+def rows_loaded(lines, source, kept, highest, uniform, word_list=None, mc=None, comp_init=None, again_info=None):
     """What the instructions `lines` load for the matrix load `source`, as rows: (role, {(fragment
     or pair, half of k): the first of its two registers}), or a sentence that says what is wrong.
     `kept`: {name of ROW_VALUES: register}; `uniform`: the register that stands for the uniform
@@ -1590,12 +1946,40 @@ def rows_loaded(lines, source, kept, highest, uniform):
     state = {ra: [('row', lane, 0, 0) for lane in range(32)]}
     for name, register in kept.items():
         state[register] = list(ROW_VALUES[name])
+    if comp_init:
+        for comp_name, lane_vec in comp_init.items():
+            state[comp_name] = [('row', lane_vec[l], 0, 0) for l in range(32)]
     if uniform is not None:
         state[uniform] = [('row', None, 0, 1)] * 32
     written = set()
-    at = run_on_lanes(lines, state, written)
-    if at is not None:
-        return 'instruction %d of it is not one of a whole-row load' % at
+    if again_info is not None:
+        root_r, d75_word, comp_lanes = again_info
+        saw_again = 0
+        for k, line in enumerate(lines):
+            w70 = word_list[k]
+            d70 = mc.decode(70, w70)
+            read_comps = {r for l, r, *_ in d70.reads if l == 'R' and ('R%d' % r) in comp_lanes} if d70 else set()
+            if read_comps:
+                if len(read_comps) != 1 or d70 is None or len(d70.writes) != 1 or d70.writes[0][0] != 'R':
+                    return 'instruction %d of it is not an address done again on a companion' % k
+                comp_r = next(iter(read_comps))
+                to_r = d70.writes[0][1]
+                if to_r <= highest or not _matches_again(mc, w70, d75_word, root_r, comp_r, to_r):
+                    return 'instruction %d of it does not match the address instruction on the companion' % k
+                lane_vec = comp_lanes['R%d' % comp_r]
+                state['R%d' % to_r] = [('row', lane_vec[l], 0, 0) for l in range(32)]
+                written.add('R%d' % to_r)
+                saw_again += 1
+            else:
+                at = run_on_lanes([line], state, written)
+                if at is not None:
+                    return 'instruction %d of it is not one of a whole-row load' % k
+        if saw_again != len(comp_lanes):
+            return 'does not recompute every row address from the companions'
+    else:
+        at = run_on_lanes(lines, state, written)
+        if at is not None:
+            return 'instruction %d of it is not one of a whole-row load' % at
     parts = 1 if m.group(4) else 0
     loaded = {r: state[r] for r in written if all(isinstance(x, tuple) and x[0] == 'word' for x in state[r])}
     for role in ('BT',) if transposed else ('A', 'B'):
@@ -1875,13 +2259,14 @@ def rows_schedule(mc, words, after, named):
     shuffles = [k for k, d in enumerate(decoded) if d is not None and d.mnemonic == 'SHFL']
     loads = [k for k, d in enumerate(decoded) if d is not None and d.mnemonic == 'LDS']
     waits = lambda w, board: ((w >> WAIT) & 63) >> board & 1
-    if not shuffles or not loads or shuffles[-1] > loads[0]:
+    if not loads or (shuffles and shuffles[-1] > loads[0]):
         return [(0, 'not shuffles of addresses, then loads')]
-    boards = {(words[k] >> WRITE_BARRIER) & 7 for k in shuffles}
-    if len(boards) != 1 or 7 in boards:
-        out.append((shuffles[0], 'the shuffles of addresses do not say on one scoreboard when they are there'))
-    elif not waits(words[shuffles[-1] + 1], next(iter(boards))):
-        out.append((shuffles[-1] + 1, 'reads a shuffled address without waiting for the shuffles'))
+    if shuffles:
+        boards = {(words[k] >> WRITE_BARRIER) & 7 for k in shuffles}
+        if len(boards) != 1 or 7 in boards:
+            out.append((shuffles[0], 'the shuffles of addresses do not say on one scoreboard when they are there'))
+        elif not waits(words[shuffles[-1] + 1], next(iter(boards))):
+            out.append((shuffles[-1] + 1, 'reads a shuffled address without waiting for the shuffles'))
     reads = {(words[k] >> READ_BARRIER) & 7 for k in loads}
     if len(reads) != 1 or 7 in reads:
         out.append((loads[0], 'the loads of rows do not say on one scoreboard when they have read their address'))
@@ -2032,7 +2417,7 @@ def schedule(mc, code, highest, sequences=frozenset(), borrowed=frozenset(), add
                 if before.kind == 'BRU' and before.mnemonic not in ('BSSY', 'BMOV'):
                     ops = before.ops
                     always = (ops.get('Pg', 7) == 7 and not ops.get('Pg@not') and ops.get('Pp', 7) == 7
-                              and not ops.get('Pp@not') and not ops.get('cond'))
+                              and not ops.get('Pp@not') and ops.get('cond', 0) in (0, 1))
                     if before.mnemonic != 'BRA' or always:
                         break                        # what is before it did not run just before
                 written = {register for letter, register in before.writes if letter == 'P' and register < 7}
@@ -2056,7 +2441,11 @@ def schedule(mc, code, highest, sequences=frozenset(), borrowed=frozenset(), add
         # issued after it gives back. It keeps the R2P nine cycles into its block: far from any
         # writer of a predicate that ran before the block on a path the check above does not
         # follow.)
-        if d is not None and d.mnemonic == 'R2P' and d.ops.get('Ra', 0) > highest and 'Sb' in d.ops:
+        # (RZ is 255, not a register of the translation: a program's own R2P that restores from
+        # RZ, or clears predicates, is not one of the translation's restores. cuDNN 9.24's sm_75
+        # kernels have such R2Ps; they were counted as the translation's, 1,040 times.)
+        if (d is not None and d.mnemonic == 'R2P' and d.ops.get('Ra', 0) > highest
+                and d.ops.get('Ra', 0) != 255 and 'Sb' in d.ops):
             given, distance = d.ops['Sb'] & 0x7f, 0
             for j in range(k - 1, -1, -1):
                 distance += (words[j] >> USCHED) & 15
@@ -2164,6 +2553,103 @@ def data_overwritten(mc, code):
     return out, followed, complement
 
 
+def results_unwaited(mc, code, kept=frozenset()):
+    """What does not hold of the results that instructions announce on a scoreboard: (offset,
+    what) for each; how many such instructions were followed; how many writes of their registers
+    by an instruction of the same unit were let be; how many reads under another guard; and how
+    many reads or writes were not judged, the writer and the instruction both the program's own
+    kept as they are. `kept`: the offsets of such instructions in `code` (`same` in the map).
+
+    An instruction that names a scoreboard for its result (a load, a shuffle, an S2R, a
+    conversion, arithmetic on doubles) writes its registers when it is done, which the scoreboard
+    says, and not a number of cycles after it is issued: on a V100 a reader that does not wait for
+    the scoreboard reads what the register held before, and a write of the register may be
+    written over by the result that arrives after it (docs/translator.md, "Slow operations"). So:
+    from such an instruction on, in straight-line code, nothing reads or writes a register or a
+    predicate that it writes before a wait for that scoreboard, or for one that a later
+    instruction of the same unit (the same mnemonic, or arithmetic on doubles after arithmetic on
+    doubles) names for its result: such instructions write in the order issued, and native code
+    counts on it (in cuDNN's `cudnn_volta_int8x4` kernels, `I2F.S8 R92, R92` on scoreboard 0, then
+    `I2F.S8 R91, R91` on 1, and the `FFMA` that reads R92 waits for 1 and 4). A DEPBAR (a wait
+    until some of the scoreboard's instructions are done) ends the walk, as a branch does. This
+    is judged where the writer, or what reads or writes its register, is the translation's
+    (changed, added or rebuilt): two instructions of the program kept as they are keep the
+    compiler's schedule (what each waited for, the first instruction of what it became waits
+    for), which is not judged here, and the register is still followed past the reader (no
+    longer past such a write). NVIDIA's own code does not always hold to the rule: in the 418
+    native sm_70 cubins of PyTorch's last wheel for Volta (3,257,460 results followed), cub's
+    `DeviceScanKernel` has, twice, an `LDS.128` of R12 to R15 on scoreboard 0, then a `SHFL` on
+    scoreboard 2 that writes R14, with no wait for 0 between them. But:
+    - an instruction under the complement of the writer's guard, on the same predicate, which
+      nothing between them writes, runs in the lanes where the writer did not, and is let be;
+    - an instruction of the same unit writes after the writer, and may write its register again:
+      native code does (`LDS.U.128 R12, [R56+0x10]` then `LDS.U R13, [R56+0x54]`
+      in cuBLASLt, `DADD R8, R12, +INF` then `@!P1 DMUL R8, R4, R10` in Triton's libdevice), and
+      that register is no longer followed;
+    - where the writer is under a guard, a reader under no guard, or under another one, reads
+      the register in lanes where the writer did not run too, and what it computes may be used
+      in those lanes only (cuSPARSE: `@P0 LDS.U.64 R8, [R30]`, and the address of an `@!P0 LDG`
+      computed from R8 under no guard): that is not followed, and the reader is let be. A reader
+      under the writer's own guard, or any reader of a writer under no guard, runs where the
+      result is still to come.
+    (Until 2026-12-01 nothing looked at the readers of such a result: the control `unwaited` took
+    away the wait for the shuffles of a matrix load before the arithmetic that reads what they
+    bring, and was objected to at the default only because the shuffles read registers above the
+    program's late, and not at `VF_BORROW=8`, where those are borrowed.)"""
+    words = [int.from_bytes(code[i:i + 16], 'little') for i in range(0, len(code) - 15, 16)]
+    decoded = [mc.decode(70, w) for w in words]
+    unit = lambda d: 'double' if d.mnemonic in DOUBLE else d.mnemonic
+    out, followed, in_order, elsewhere, program = [], 0, 0, 0, 0
+    for k, d in enumerate(decoded):
+        board = (words[k] >> WRITE_BARRIER) & 7
+        if d is None or board == 7:
+            continue
+        written = {(letter, register) for letter, register in d.writes if letter == 'R' and register != 255 or letter == 'P' and register < 7}
+        if not written:
+            continue
+        followed += 1
+        guard = (d.ops.get('Pg', 7), bool(d.ops.get('Pg@not')))
+        if guard[0] == 7 or guard[0] in predicates_written(d):
+            guard = None
+        boards = 1 << board
+        for j in range(k + 1, len(words)):
+            y = decoded[j]
+            if y is None or ((words[j] >> WAIT) & 63) & boards or y.mnemonic == 'DEPBAR':
+                break
+            under = (y.ops.get('Pg', 7), bool(y.ops.get('Pg@not')))
+            read = written & {(letter, register) for letter, register, role in y.reads}
+            rewritten = written & set(y.writes)
+            if guard is not None and under == (guard[0], not guard[1]):
+                pass
+            elif read and (guard is None or under == guard) and 16 * k in kept and 16 * j in kept:
+                program += 1
+            elif read and (guard is None or under == guard):
+                letter, register = min(read)
+                out.append((16 * j, 'reads %s%d, which the instruction at 0x%x writes when scoreboard %d says, before a wait for that scoreboard'
+                            % (letter, register, 16 * k, board)))
+                break
+            elif read:
+                elsewhere += 1
+            elif rewritten and unit(y) == unit(d):
+                in_order += 1
+                written -= rewritten
+            elif rewritten and 16 * k in kept and 16 * j in kept:
+                program += 1
+                written -= rewritten
+            elif rewritten:
+                letter, register = min(rewritten)
+                out.append((16 * j, 'writes %s%d, which the instruction at 0x%x writes when scoreboard %d says, before a wait for that scoreboard'
+                            % (letter, register, 16 * k, board)))
+                break
+            if guard is not None and guard[0] in predicates_written(y):
+                guard = None
+            if not written or y.kind == 'BRU' and y.mnemonic not in ('BSSY', 'BMOV'):
+                break
+            if unit(y) == unit(d) and (words[j] >> WRITE_BARRIER) & 7 != 7:
+                boards |= 1 << ((words[j] >> WRITE_BARRIER) & 7)
+    return out, followed, in_order, elsewhere, program
+
+
 # What Volta's own code keeps between an instruction of double precision and a reader of its
 # result (docs/validation.md, section 8): written here, not taken from the translator.
 DOUBLE = ('DADD', 'DMUL', 'DFMA', 'DSETP')
@@ -2193,12 +2679,149 @@ def code_successors(mc, words, decoded):
                     target = j + 1 + v * data[1] // 16
         ops = d.ops
         always = (ops.get('Pg', 7) == 7 and not ops.get('Pg@not') and ops.get('Pp', 7) == 7
-                  and not ops.get('Pp@not') and not ops.get('cond'))
+                  and not ops.get('Pp@not') and ops.get('cond', 0) in (0, 1))
         if not (d.mnemonic in ('BRA', 'EXIT', 'RET', 'JMP', 'BRX', 'JMX') and always) and j + 1 < len(words):
             nexts.append((j + 1, False))
         if target is not None and 0 <= target < len(words):
             nexts.append((target, True))
         out.append(nexts)
+    return out
+
+
+LANE_READ = re.compile(r'S2R (R\d+), SR_LANEID$')
+
+
+def lane_not_held(mc, code, texts, tables, starts, uses):
+    """Where a register that a matrix sequence of the translation takes for the lane of the thread
+    may hold something else there: [(offset of the use, register, why)], by reaching definitions
+    of the validator's own on the translation (its words and nvdisasm's text of them), whatever
+    the map says. `uses`: [(register number, offset in the result)].
+
+    A register holds the lane before an instruction when, on every way from the entry of the
+    function to it, the last instruction that writes it is an `S2R` of `SR_LANEID` into it under
+    no guard (under a guard it leaves what the register held in the threads where the guard does
+    not hold). The ways: the next instruction (but after a branch, jump, exit or return under no
+    guard), the targets of branches and of the instructions that name a place in the code (as
+    `flow` has them), a branch through a register to the places `tables` lists ({offset in the
+    result: [offsets]}) or, without a list, to any of `starts` (where an instruction of the
+    original begins). A call within the code leads to its callee, and to the instruction after it
+    with everything written that anything its callee reaches writes; a call elsewhere (`CALL.ABS`,
+    or to a place outside the code) writes every register. An instruction that the descriptions
+    do not read writes every register."""
+    n = len(texts)
+    everything = (1 << 256) - 1
+    bodies = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in texts]
+    kill, gen = [0] * n, [0] * n
+    for k in range(n):
+        d = mc.decode(70, int.from_bytes(code[16 * k:16 * k + 16], 'little'))
+        if d is None:
+            kill[k] = everything
+            continue
+        for letter, register in d.writes:
+            if letter == 'R' and register != 255:
+                kill[k] |= 1 << register
+        m = LANE_READ.match(bodies[k])
+        if m:
+            bit = 1 << int(m.group(1)[1:])
+            if (texts[k] or '').startswith('@'):
+                kill[k] &= ~bit
+            else:
+                gen[k] = bit
+    succ, calls, anywhere = [[] for _ in range(n)], {}, []
+    for k, body in enumerate(bodies):
+        at = 16 * k
+        if body.startswith('CALL'):
+            m = HEX.search(body)
+            target = int(m.group(0), 16) if body.startswith('CALL.REL') and m else None
+            calls[k] = target // 16 if target is not None and target % 16 == 0 and 0 <= target < 16 * n else None
+            if calls[k] is not None:
+                succ[k].append((calls[k], False))
+            if k + 1 < n:
+                succ[k].append((k + 1, True))
+            continue
+        always = not (texts[k] or '').startswith('@') and (re.match(r'(BRA|JMP) 0x', body) or body.startswith(('EXIT', 'RET', 'BRX', 'JMX')))
+        always = always and not SECOND_PREDICATE.match(body)
+        if not always and k + 1 < n:
+            succ[k].append((k + 1, False))
+        if body.startswith(('BRX', 'JMX')):
+            if at in tables:
+                succ[k] += [(t // 16, False) for t in tables[at] if 0 <= t < 16 * n]
+            else:
+                anywhere.append(k)
+        elif body.startswith('RET'):
+            pass                        # (what follows a call is reached through the call)
+        elif body.startswith(JUMPS):
+            m = HEX.search(body)
+            if m and int(m.group(0), 16) < 16 * n:
+                succ[k].append((int(m.group(0), 16) // 16, False))
+    for k in anywhere:
+        succ[k] += [(s // 16, False) for s in sorted(starts) if 0 <= s < 16 * n]
+    # What a call writes: everything that its callee reaches writes (not past a return).
+    written, of_callee = {}, {}
+    for k, callee in calls.items():
+        if callee is None:
+            written[k] = (everything, None)
+            continue
+        if callee not in of_callee:
+            seen, todo, mask = set(), [callee], 0
+            while todo:
+                j = todo.pop()
+                if j in seen:
+                    continue
+                seen.add(j)
+                mask |= kill[j] | (everything if calls.get(j, 0) is None else 0)
+                todo += [s for s, _ in succ[j]]
+            of_callee[callee] = (mask, seen)
+        written[k] = of_callee[callee]
+    # Forward: the registers that hold the lane before each instruction on every way to it.
+    held = [everything] * n
+    held[0], todo, reached = 0, [0], {0}
+    while todo:
+        k = todo.pop()
+        out = (held[k] & ~kill[k]) | gen[k]
+        for s, back in succ[k]:
+            value = out & ~written[k][0] if back else out
+            if (held[s] & value) != held[s] or s not in reached:
+                held[s] &= value
+                reached.add(s)
+                todo.append(s)
+    preds = [[] for _ in range(n)]
+    for k in range(n):
+        for s, back in succ[k]:
+            preds[s].append((k, back))
+
+    def why(register, use):
+        # Back from the use along the ways that do not bring the lane, to what writes something
+        # else there (the nearest), or to the entry.
+        bit, todo, seen = 1 << register, [use], {use}
+        while todo:
+            j = todo.pop(0)
+            if j == 0:
+                return 'on a way from the entry of the function, nothing reads the lane into it'
+            for p, back in preds[j]:
+                if p not in reached:
+                    continue
+                out = (held[p] & ~kill[p]) | gen[p]
+                if back:
+                    if written[p][0] & bit:
+                        by = sorted(x for x in (written[p][1] or ()) if kill[x] & bit)
+                        return 'on a way to it, the call at 0x%x writes it%s' % (
+                            16 * p, ' (at 0x%x: %s)' % (16 * by[0], texts[by[0]]) if by else ' (what it calls is not in this code)')
+                    out &= ~written[p][0]
+                if out & bit:
+                    continue
+                if kill[p] & bit and not gen[p] & bit:
+                    return 'on a way to it, it is written last at 0x%x by %s' % (16 * p, texts[p])
+                if p not in seen:
+                    seen.add(p)
+                    todo.append(p)
+        return 'on a way to it, it holds something else'
+
+    out = []
+    for register, at in uses:
+        k = at // 16
+        if 0 <= k < n and not held[k] >> register & 1:
+            out.append((at, register, why(register, k)))
     return out
 
 
@@ -2211,11 +2834,28 @@ def double_read_early(mc, code):
     code for sm_70, with a scoreboard or without; sm_80 code keeps fewer, and its translation
     must not). The cycles are those of the instructions passed on the path. (Until 2026-11-25 in
     straight-line code only: the reader at a branch's target was not looked at, and the
-    translator did not keep it away either.)"""
+    translator did not keep it away either.)
+
+    A path ends at an ERRBAR whose scheduling field is DRAIN (0: `USCHED_INFO` of the
+    descriptions), as every ERRBAR of NVIDIA's code has it (after MEMBAR.SC.GPU or .SYS, what a
+    fence becomes): the warp issues nothing after it until what it issued before has drained,
+    and NVIDIA's compilers read what came before sooner after it. In the 1,331 cubins of sm_70
+    code compiled by NVIDIA looked at (cuSOLVER, cuSPARSE, cuBLAS, cuBLASLt, cuRAND and
+    cuSOLVERMg of CUDA 12.9, PyTorch's code for sm_70, llama.cpp built for sm_70), the 14 of
+    129,658 readers of a predicate of DSETP as a guard or by a branch that come before 15 cycles
+    all come after such an ERRBAR, at 14, in kernels of cuSOLVER; CUDA 12.9 for sm_70 and CUDA
+    13.5 for sm_75 put such a guard 12 cycles after its DSETP (`tests/kernels/translate/
+    k_fence.cu`) and keep it 15 cycles away behind MEMBAR.SC.CTA, which has no ERRBAR. A
+    scoreboard waited for does not end a path: with a wait between or at the reader, Volta's own
+    code keeps the reader 15 cycles away all the same (docs/validation.md, section 8). (Until
+    2026-11-27 the drain counted no cycle: the rule objected to 24 readers in four cubins of
+    cuSOLVER in the held-out corpus, translated as the same kernels are in cuSOLVER's own code
+    for sm_70.)"""
     words = [int.from_bytes(code[i:i + 16], 'little') for i in range(0, len(code) - 15, 16)]
     decoded = [mc.decode(70, w) for w in words]
     nexts = code_successors(mc, words, decoded)
     stall = [(w >> USCHED) & 15 for w in words]
+    drain = [d is not None and d.mnemonic == 'ERRBAR' and (w >> USCHED) & 31 == 0 for w, d in zip(words, decoded)]
     out, looked = [], 0
     for k, d in enumerate(decoded):
         if d is None or d.mnemonic not in DOUBLE or not d.writes:
@@ -2238,7 +2878,7 @@ def double_read_early(mc, code):
                 if key not in found or distance < found[key][0]:
                     found[key] = (distance, need)
             written -= set(y.writes)
-            if written:
+            if written and not drain[j]:
                 stack += [(n, distance + stall[j], written) for n, branch in nexts[j]]
         looked += len(found)
         for (j, letter, register, role), (distance, need) in sorted(found.items()):
@@ -2922,6 +3562,8 @@ def compute_r1_depth(mc, original_code, texts75, tables):
         if m == 'EXIT':
             succ[i] = [] if ug else after
         elif m == 'RET':
+            # (A return under a second predicate is a conditional return.)
+            ug = ug and ops.get('Pp', 7) == 7 and not ops.get('Pp@not', 0)
             if d.c.name == 'ret__REL':
                 targets = [j + 1 for j in range(n) if decoded[j] is not None and decoded[j].c.name.startswith('call_rel') and j + 1 < n]
                 succ[i] = ([] if ug else after) + targets
@@ -2939,7 +3581,7 @@ def compute_r1_depth(mc, original_code, texts75, tables):
                 return {}, False
         elif m == 'BRA':
             _true = lambda p: ops.get(p, 7) == 7 and not ops.get(p + '@not', 0)
-            always = ug and _true('Pp') and not ops.get('cond')
+            always = ug and _true('Pp') and ops.get('cond', 0) in (0, 1)
             rel = TR.relative(mc, 75, d)
             target = None
             if rel is not None:
@@ -3101,9 +3743,13 @@ def check_room(mc, name, old, parts, tb, result_code, original_code,
         if back_counts[v] != 1:
             say(parts[0][0], old, 'room: R%d' % v, 'R: register R%d has %d back instructions (expected 1)' % (v, back_counts[v]))
 
-    # Rule P: check the offsets. The depth at this instruction must be known.
+    # Rule P: the offsets. An R1-addressed frame needs the depth of R1; a top-addressed frame
+    # addresses the room through the base register loaded from c[0x0][0x28] (rule V checks it),
+    # and its offsets are measured from the end of the pre-sized frame.
     depth = r1_depths.get(i75)
-    if depth is None and all_regs:
+    uses_r1 = any(re.match(r'(@!?P\d )?STL \[R1(?:\+|\]|$)', tb[new // 16] or '') for new, _ in aways)
+    top_frame = depth is None and bool(all_regs) and not uses_r1
+    if depth is None and all_regs and not top_frame:
         say(parts[0][0], old, 'room', 'P: room made at instruction 0x%x where the depth of R1 is not known' % old)
     n_slots = len(frame_slots)
     if depth is not None:
@@ -3187,6 +3833,61 @@ def check_room(mc, name, old, parts, tb, result_code, original_code,
             if expected_offset in offsets_used:
                 say(aways[k][0], old, aways[k][1], 'P: two registers put away in the same word (offset 0x%x)' % expected_offset)
             offsets_used.add(expected_offset)
+    elif top_frame:
+        def signed_offset(text):
+            return int(text, 16) if not text.startswith('-') else -int(text[1:], 16)
+        for k, (new, w) in enumerate(aways):
+            v = away_regs[k]
+            t = tb[new // 16] or ''
+            expected_offset = 4 * (n_slots + k) - frame_bytes
+            m = re.match(r'(@!?P\d )?STL \[(R\d+)(?:\+?(-?0x[0-9a-f]+))?\], (R\d+)$', t)
+            if not m:
+                say(new, old, w, 'P: not STL [Rbase+offset], Rv')
+                continue
+            rb_got, rv = m.group(2), int(m.group(4)[1:])
+            offset_val = signed_offset(m.group(3)) if m.group(3) else 0
+            if rb_got == 'R1':
+                say(new, old, w, 'P: away from R1 in a top-addressed frame')
+            if offset_val != expected_offset:
+                say(new, old, w, 'P: away offset 0x%x, expected %d (4*(%d+%d) - %d)' % (offset_val, expected_offset, n_slots, k, frame_bytes))
+            if rv != v:
+                say(new, old, w, 'P: stores R%d but should store R%d' % (rv, v))
+            if m.group(1):
+                say(new, old, w, 'R: puts R%d away under a guard: where it does not hold, R%d is not put away and is brought back all the same' % (v, v))
+            word = int.from_bytes(result_code[new:new + 16], 'little')
+            if (word >> READ_BARRIER) & 7 == 7:
+                say(new, old, w, 'R: away does not say on a scoreboard when it has read')
+        for k, (new, w) in enumerate(backs):
+            v = back_regs[k]
+            t = tb[new // 16] or ''
+            away_index = next((j for j, (_, ww) in enumerate(aways) if parse_room_reg(ww) == v), None)
+            if away_index is None:
+                say(new, old, w, 'R: register R%d has back without away' % v)
+                continue
+            expected_offset = 4 * (n_slots + away_index) - frame_bytes
+            m = re.match(r'LDL(?:\.LU)? (R\d+), \[(R\d+)(?:\+?(-?0x[0-9a-f]+))?\]$', t)
+            if not m:
+                say(new, old, w, 'P: not LDL Rv, [Rbase+offset]')
+                continue
+            rv, rb_got = int(m.group(1)[1:]), m.group(2)
+            offset_val = signed_offset(m.group(3)) if m.group(3) else 0
+            if rb_got == 'R1':
+                say(new, old, w, 'P: back from R1 in a top-addressed frame')
+            if offset_val != expected_offset:
+                say(new, old, w, 'P: back offset 0x%x, expected %d' % (offset_val, expected_offset))
+            if rv != v:
+                say(new, old, w, 'R: loads into R%d but should load R%d' % (rv, v))
+            word = int.from_bytes(result_code[new:new + 16], 'little')
+            if (word >> WRITE_BARRIER) & 7 == 7:
+                say(new, old, w, 'R: back does not name a write scoreboard')
+        if backs:
+            last_back_new = backs[-1][0]
+            last_back_word = int.from_bytes(result_code[last_back_new:last_back_new + 16], 'little')
+            back_sb = (last_back_word >> WRITE_BARRIER) & 7
+            if back_sb != 7:
+                waited, where = waited_after(result_code, last_back_new, back_sb)
+                if not waited:
+                    say(where, old, 'room: back', 'R: the instruction after the last back does not wait for scoreboard %d' % back_sb)
     # Check the next instruction after the last STL (away) waits for its read scoreboard.
     if aways:
         last_away_new = aways[-1][0]
@@ -3403,7 +4104,7 @@ def main():
             kinds['(lives) branches through a register without a list: taken to lead anywhere'] += len(anywhere)
         # Register liveness of the sm_75 original, by the validator's own means (for borrowed
         # register checks: rules 1 through 6). None when the flow is not known.
-        reg_lives = register_lives(mc, a.data, ta, tables.get(name, {}))
+        reg_lives = register_lives(mc, a.data, ta, tables.get(name, {}), problems, name)
         # Predicate lives of the validator's own (P0-P6), by backward dataflow on the original.
         pred_own = predicate_lives(mc, a.data, ta, tables.get(name, {}))
         # nvdisasm prints a relative target as an address counted from the start of what it is given:
@@ -3414,6 +4115,49 @@ def main():
         for new, old, what in listing:
             new_of.setdefault(old, new)
         new_of[len(a.data)] = len(b.data)
+        # The direct calls, by the validator's own reading of the original (`lepc_pairs`). A
+        # LEPC immediately before one is its return address where the pair holds: both move with
+        # the code, so they must stay adjacent in the result, the LEPC as it was (the callee
+        # returns to what follows the call, and the LEPC's value is the call's address). A LEPC
+        # beside a call that is not a pair is a problem, whatever the translation made of the
+        # call: the translators refuse it (but where a call through a register follows within
+        # 15 instructions, whose return address is computed from the LEPC: checked below with
+        # such calls). And a direct call that is not a pair returns where a MOV of the number of
+        # the instruction after it says: where that instruction moved, one such MOV must say
+        # where it is now. (Until 2026-11-27 a MOV left as it was read as `same`, and a LEPC
+        # beside a call that is not a pair was taken for an ordinary call's: a translation that
+        # took a pair where its callee breaks it passed, its return address stale.)
+        decoded75 = [mc.decode(75, int.from_bytes(a.data[x:x + 16], 'little')) for x in range(0, len(a.data) - 15, 16)]
+        bodies75 = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in ta]
+        bodies70 = [(t or '').split(' ', 1)[1] if (t or '').startswith('@') else (t or '') for t in tb]
+        pairs_of = lepc_pairs(ta, decoded75, tables.get(name, {}))
+        for k, why in sorted(pairs_of.items()):
+            old = 16 * (k - 1)
+            if why is None:
+                if new_of.get(old, -1) + 16 != new_of.get(old + 16, -2):
+                    problems.append('%s+0x%x: the LEPC and the call it gives the return address of are not adjacent in the result' % (name[:40], old))
+                elif bodies70[new_of[old] // 16] != bodies75[k - 1]:
+                    problems.append('%s+0x%x: the LEPC of the call is not the instruction it was (the callee returns through its register)' % (name[:40], old))
+            elif not any(bodies75[j].startswith('CALL.ABS') for j in range(k, min(k + 15, len(ta)))):
+                problems.append('%s+0x%x: the LEPC before the call at 0x%x is not its return address (%s), and the function is translated' % (
+                    name[:40], old, 16 * k, why))
+        numbers_of = collections.defaultdict(list)       # {number: [where a MOV of it is]}
+        for j, body in enumerate(bodies75):
+            m = re.match(r'(?:MOV|IMAD\.MOV\.U32) R\d+, (?:RZ, RZ, )?(0x[0-9a-f]+)$', body)
+            if m:
+                numbers_of[int(m.group(1), 16)].append(j)
+        for k, body in enumerate(bodies75):
+            back = 16 * k + 16
+            if not body.startswith('CALL.REL') or pairs_of.get(k, '') is None or new_of.get(back) == back:
+                continue
+            movs = numbers_of.get(back, [])
+            said = [j for j in movs if re.search(r', 0x%x$' % new_of[back], bodies70[new_of[16 * j] // 16])]
+            if not movs:
+                problems.append('%s+0x%x: the call is not a pair, no MOV gives its return address 0x%x, and the instruction after it is at 0x%x in the result' % (
+                    name[:40], 16 * k, back, new_of[back]))
+            elif not said:
+                problems.append('%s+0x%x: the return address of the call is left at 0x%x by the MOV at 0x%x, and the instruction after the call is at 0x%x in the result' % (
+                    name[:40], 16 * k, back, 16 * movs[0], new_of[back]))
         place, highest, pool = {}, 0, set()
         borrowed_regs = set()           # registers <= highest that the translation uses (homes and pool)
         # The ordinary predicate an instruction has for a uniform one: {(uniform predicate, old
@@ -3455,7 +4199,7 @@ def main():
         for new, old, what in listing:
             if stands[old] & {'group', 'neighbour', 'halves swapped'} and what not in AROUND and not is_mem(what) and not is_room(what):
                 sequences.add(new)
-            if what in ('settled', 'to pairs', 'from pairs', 'half of a pair') or what.startswith(('whole row', 'sm80: ')):
+            if what in ('settled', 'to pairs', 'from pairs', 'companion', 'companion: lane', 'half of a pair') or what.startswith(('whole row', 'sm80: ')):
                 sequences.add(new)
         # ---- level 3: per-function frame checks (rules A1, A2) ----
         frame_slots = borrow_slots.get(name, {})
@@ -3535,6 +4279,9 @@ def main():
                     section[:30], at, name[:40], offset, ta[offset // 16] if offset // 16 < len(ta) else 'outside the code'))
         numbers, became = {}, {}        # MOVs of a number that changed; where each instruction itself now is
         lane, scratch = None, set()     # the register of the lane; the registers that matrix sequences compute into
+        # Where the sequences read a register as the lane: [(register number, offset in the
+        # result, offset in the original, what)], each followed to what wrote it (`lane_not_held`).
+        lane_uses = []
         # What the function keeps of the lane: {name of `KEPT`: register}; and the products that
         # gathered the elements of B, in order: (old offset, register of B, the registers they
         # were gathered into, the offset in the result of the last shuffle that gathers).
@@ -3546,6 +4293,7 @@ def main():
         # [(old offset, accumulators x and y, register of A, register of B, B by rows)]; the
         # conversions [(old offset, 'before' or 'after', register, 'Q' or 'T')].
         rows_kept, row_loads, halves, conversions, row_scratch = {}, {}, [], [], set()
+        companion_makers, companion_defs, companion_regs, comp_loads = collections.defaultdict(list), {}, set(), {}
         for old, parts in by_origin.items():
             source = ta[old // 16]
             checked += len(parts)
@@ -3571,6 +4319,11 @@ def main():
                     same = after is not None and guarded(before.group(0), after.group(0), old)
                 else:
                     same = (before and before.group(0)) == (after and after.group(0))
+                if not same and w.startswith('zero fill: load') and after is not None:
+                    # A Turing load that names the predicate where it loads: sm_70 has no such
+                    # operand, and what it becomes loads under it (and zeroes the rest).
+                    fill = re.search(r', (!?P\d+)$', source or '')
+                    same = bool(fill) and after.group(0).strip() == '@' + fill.group(1)
                 if not same:
                     say(new, old, w, 'reads or writes memory under another guard than the instruction')
             # ---- rule V: the values that the moves of the frame carry, in the whole sequence ----
@@ -3655,6 +4408,20 @@ def main():
                 # below.)
                 mine = [new for new, w in parts if w == 'kept']
                 said = [tb[new // 16] or '' for new in mine]
+                # (The lane they read, for `lane_not_held`: the register read as the lane by the
+                # recipe, or by the first of them, when no lane was read before them.)
+                reads_lane = lane
+                if reads_lane is None:
+                    found = {}
+                    if unify(KEPT, said[:len(KEPT)], found) is None:
+                        reads_lane = found['lane']
+                    else:
+                        reads_lane = next((r for r in REG.findall(said[0])[1:] if r.startswith('R') and r != 'RZ'), None) if said else None
+                for k, line in enumerate(said):
+                    if reads_lane in REG.findall(line)[1:]:
+                        lane_uses.append((int(reads_lane[1:]), mine[k], old, 'kept'))
+                    if REG.findall(line)[:1] == [reads_lane]:
+                        break
                 bound = {'lane': lane} if lane else {}
                 contiguous = lane is not None and old == 0 and mine == list(range(16, 16 + 16 * len(mine), 16)) and len(parts) > len(mine)
                 # First the four of the products done one by one, when the function has such
@@ -3704,8 +4471,9 @@ def main():
             # and stalls: `pairs_schedule`), then one shuffle a register, in place, by the kept
             # permutation or its inverse. Where they are, and which registers, is the plan's
             # (checked for the whole function, below).
-            moves = ('settled', 'to pairs', 'from pairs')
+            moves = ('settled', 'to pairs', 'from pairs', 'companion', 'companion: lane')
             body = [k for k, (new, w) in enumerate(parts) if w not in moves and w not in ('wait', 'save', 'restore')]
+            lane_state_comp = {reg: list(ROW_VALUES[vn]) for vn, reg in rows_kept.items()}
             for k, (new, w) in enumerate(parts):
                 if w not in moves:
                     continue
@@ -3714,8 +4482,36 @@ def main():
                 if side is None:
                     say(new, old, w, 'a conversion in the middle of what the instruction became')
                 elif w == 'settled':
-                    if t != 'NOP' or (k + 1 < len(parts) and parts[k + 1][1] not in ('to pairs', 'from pairs')) or k + 1 == len(parts):
+                    lane_state_comp = {reg: list(ROW_VALUES[vn]) for vn, reg in rows_kept.items()}
+                    if t != 'NOP' or k + 1 == len(parts) or parts[k + 1][1] not in ('to pairs', 'from pairs', 'companion', 'companion: lane'):
                         say(new, old, w, 'not a NOP before conversions')
+                elif w == 'companion: lane':
+                    m = re.match(r'IADD3 (R\d+), (R\d+), (0x[0-9a-f]+), RZ$', unreused(t))
+                    if k == 0 or parts[k - 1][1] not in moves:
+                        say(new, old, w, 'companions that do not start with the instruction that waits for everything')
+                    elif (not m or int(m.group(1)[1:]) <= highest or m.group(2) != rows_kept.get('kBT')
+                            or int(m.group(3), 16) not in (4, 16, 20)
+                            or m.group(1) in (({lane} if lane else set()) | set((lanes_kept or {}).values()) | set(rows_kept.values()))):
+                        say(new, old, w, 'not a row lane offset of a companion computed into a new register')
+                    else:
+                        lane_state_comp[m.group(1)] = [x + int(m.group(3), 16) for x in ROW_VALUES['kBT']]
+                        row_scratch.add(m.group(1))
+                elif w == 'companion':
+                    m = re.match(r'SHFL\.IDX PT, (R\d+), (R\d+), (R\d+), 0x1f$', unreused(t))
+                    if k == 0 or parts[k - 1][1] not in moves:
+                        say(new, old, w, 'companions that do not start with the instruction that waits for everything')
+                    elif (not m or int(m.group(1)[1:]) <= highest or int(m.group(2)[1:]) > highest
+                            or m.group(3) not in lane_state_comp
+                            or companion_lane_kind(tuple(lane_state_comp[m.group(3)])) is None):
+                        say(new, old, w, 'not a companion of a program register for a row of the design')
+                    else:
+                        comp_r, root_r = int(m.group(1)[1:]), int(m.group(2)[1:])
+                        lvec = tuple(lane_state_comp[m.group(3)])
+                        if companion_defs.setdefault(comp_r, (root_r, lvec)) != (root_r, lvec):
+                            say(new, old, w, 'companion R%d reused for another root or row' % comp_r)
+                        else:
+                            companion_makers[(old, side)].append((comp_r, root_r, lvec))
+                            companion_regs.add(m.group(1))
                 else:
                     m = re.match(r'SHFL\.IDX PT, (R\d+), (R\d+), (R\d+), 0x1f$', t)
                     key = rows_kept.get('pi' if w == 'to pairs' else 'inv')
@@ -3855,11 +4651,45 @@ def main():
             # BATCH_START until 2026-11-17: found on code the translator had never seen, 42.)
             named = batch(mc, 75, int.from_bytes(a.data[old:old + 16], 'little'))
             for part, w in parts:
-                has = batch(mc, 70, int.from_bytes(b.data[part:part + 16], 'little'))
+                part_word = int.from_bytes(b.data[part:part + 16], 'little')
+                has = batch(mc, 70, part_word)
                 if has is None:
                     say(part, old, w, 'its stall, batch and marks of reuse are no combination the instruction has')
-                elif has != (named if w in ('same', 'ordinary registers') else 0):
+                elif w in OWN and has != named:
                     say(part, old, w, 'names another batch than the instruction (%s, and %s)' % (named, has))
+                elif w not in OWN and has != 0:
+                    say(part, old, w, 'names a batch (%s), which nothing that the translation adds does' % has)
+                # A mark of register reuse on an instruction the translation made must be read by
+                # the next instruction in that operand slot, and not written by this instruction.
+                # ('same', 'ordinary registers', 'selection' and 'without its cache hint' may keep
+                # marks inherited from the original instruction.)
+                if w not in ('same', 'ordinary registers', 'selection', 'without its cache hint') and has == 0:
+                    marks = reuse_slots(mc, part_word)
+                    if marks:
+                        d_cur = mc.decode(70, part_word)
+                        d_nxt = mc.decode(70, int.from_bytes(b.data[part + 16:part + 32], 'little')) if part + 32 <= len(b.data) else None
+                        nxt_uses = mc._uses.get((70, d_nxt.c.name)) if d_nxt is not None else None
+                        nxt_reads = {op: (d_nxt.ops[op], machine.registers(span, d_nxt.ops))
+                                     for letter, op, span in (nxt_uses.reads if nxt_uses else ())
+                                     if letter == 'R' and op in d_nxt.ops and d_nxt.ops[op] != 255}
+                        cur_writes = {r for letter, r in (d_cur.writes if d_cur is not None else ()) if letter == 'R'}
+                        for op, reg, span in marks:
+                            if reg is None or reg == 255:
+                                say(part, old, w, 'marks %s for reuse on no register' % op)
+                            elif any((reg + rk) in cur_writes for rk in range(span)):
+                                say(part, old, w, 'marks %s (R%d) for reuse while writing it' % (op, reg))
+                            elif op not in nxt_reads or nxt_reads[op][0] != reg or nxt_reads[op][1] < span:
+                                say(part, old, w, 'marks %s (R%d) for reuse, which the next instruction does not read in %s' % (op, reg, op))
+            # An instruction whose scheduling field is 0 drains (DRAIN: nothing issues after it
+            # until what was issued before has drained; every ERRBAR of NVIDIA's code has it): so
+            # does the first instruction of what it became, whatever the schedule needed after it.
+            # (Until 2026-11-27 the schedule made a stall of it where it put cycles on the
+            # instruction before a rewritten one: an ERRBAR after MEMBAR.ALL.SYS in PyTorch.)
+            if (int.from_bytes(a.data[old:old + 16], 'little') >> USCHED) & 31 == 0:
+                first = int.from_bytes(b.data[parts[0][0]:parts[0][0] + 16], 'little')
+                kinds['(schedule) instructions of the program that drain (ERRBAR), kept so'] += 1
+                if (first >> USCHED) & 31 != 0:
+                    say(parts[0][0], old, whats[0], 'does not drain (its scheduling field is %d), where the original has 0, DRAIN' % ((first >> USCHED) & 31))
             if whats[0].startswith('whole row'):
                 # A matrix load done as whole rows (docs/pairs.md, sections 2, 4 and 5): what its
                 # instructions load, run on the 32 lanes, is the rows of the design for an A or a
@@ -3872,13 +4702,33 @@ def main():
                 lines = [unreused(g) for g in got[:len(mine)]]
                 under = re.search(r'\+(UR\d+)', unreused(source))
                 stand, why = None, 'its instructions are not in one piece'
+                has_shfl = any(line.startswith('SHFL.IDX ') for line in lines)
+                if not companion_defs and any(w in ('companion', 'companion: lane') for _, _, w in listing):
+                    # Ensure companion_defs is populated even if a loop load has smaller offset than its companion maker.
+                    for o2, p2 in by_origin.items():
+                        ls2 = {reg: list(ROW_VALUES[vn]) for vn, reg in rows_kept.items()}
+                        for kk, (nn2, ww2) in enumerate(p2):
+                            tt2 = tb[nn2 // 16] or ''
+                            if ww2 == 'settled':
+                                ls2 = {reg: list(ROW_VALUES[vn]) for vn, reg in rows_kept.items()}
+                            elif ww2 == 'companion: lane':
+                                m2 = re.match(r'IADD3 (R\d+), (R\d+), (0x[0-9a-f]+), RZ$', unreused(tt2))
+                                if m2 and m2.group(2) == rows_kept.get('kBT') and int(m2.group(3), 16) in (4, 16, 20):
+                                    ls2[m2.group(1)] = [x + int(m2.group(3), 16) for x in ROW_VALUES['kBT']]
+                            elif ww2 == 'companion':
+                                m2 = re.match(r'SHFL\.IDX PT, (R\d+), (R\d+), (R\d+), 0x1f$', unreused(tt2))
+                                if m2 and int(m2.group(1)[1:]) > highest and int(m2.group(2)[1:]) <= highest and m2.group(3) in ls2:
+                                    lvec2 = tuple(ls2[m2.group(3)])
+                                    if companion_lane_kind(lvec2) is not None:
+                                        companion_defs.setdefault(int(m2.group(1)[1:]), (int(m2.group(2)[1:]), lvec2))
+                                        companion_regs.add(m2.group(1))
                 if under and ok:
                     # The register that stands for the uniform part of the address: the one
                     # register these instructions add that they did not make and that is neither
-                    # kept of the lane nor the address register.
+                    # kept of the lane, the address register, nor a companion.
                     made = {x.group(1) for x in (re.match(r'\S+ (?:PT, )?(R\d+),', line) for line in lines) if x}
                     added = {r for line in lines if line.startswith('IADD3 ') for r in REG.findall(line)[1:] if r != 'RZ'}
-                    known = set(rows_kept.values()) | {'R' + re.search(r'\[R(\d+)', source).group(1)}
+                    known = set(rows_kept.values()) | {'R' + re.search(r'\[R(\d+)', source).group(1)} | companion_regs
                     candidates = added - made - known
                     stand = next(iter(candidates)) if len(candidates) == 1 else None
                     stand_r = int(stand[1:]) if stand is not None else -1
@@ -3886,7 +4736,48 @@ def main():
                     if ok and stand_r <= highest:
                         borrowed_regs.add(stand_r)
                     why = 'the uniform part of its address is not added once from the register that stands for it'
-                found = rows_loaded(lines, unreused(source), rows_kept, highest, stand) if ok else why
+                comp_init, again_info = None, None
+                if ok and not has_shfl:
+                    # Companion-based whole-row load: every companion register read in `lines` must belong
+                    # to one root, cover one role's rows, and either be the address register or `again`.
+                    src_m = re.match(r'LDSM\.16\.(M88|MT88)\.4 R(\d+), \[R(\d+)', unreused(source))
+                    if not src_m:
+                        ok, why = False, 'not a load of four matrices under no predicate'
+                    else:
+                        want_trans = src_m.group(1) == 'MT88'
+                        ra_num = int(src_m.group(3))
+                        word_list = [int.from_bytes(b.data[parts[k][0]:parts[k][0] + 16], 'little') for k in range(len(mine))]
+                        used_comps = set()
+                        for w70 in word_list:
+                            d70 = mc.decode(70, w70)
+                            if d70 is not None:
+                                for l, r, *_ in d70.reads:
+                                    if l == 'R' and r in companion_defs:
+                                        used_comps.add(r)
+                        roots_here = {companion_defs[r][0] for r in used_comps}
+                        kinds_c = [companion_lane_kind(companion_defs[r][1]) for r in used_comps]
+                        need_roles = {('BT', 0), ('BT', 1), ('BT', 2), ('BT', 3)} if want_trans else None
+                        valid_roles = (set(kinds_c) == need_roles) if want_trans else (
+                            set(kinds_c) == {('A', 0), ('A', 1)} or set(kinds_c) == {('B', 0), ('B', 1)})
+                        if not used_comps or len(roots_here) != 1 or len(kinds_c) != len(used_comps) or not valid_roles:
+                            ok, why = False, 'reads neither shuffles of addresses nor valid companions'
+                        else:
+                            root_r = next(iter(roots_here))
+                            comp_lanes = {'R%d' % r: list(companion_defs[r][1]) for r in used_comps}
+                            if root_r == ra_num:
+                                comp_init = comp_lanes
+                                comp_loads[old] = (root_r, set(used_comps), None)
+                            else:
+                                made_res = find_reaching_made(mc, original_code, ta, leads, anywhere, old, ra_num, root_r)
+                                if isinstance(made_res, str):
+                                    ok, why = False, made_res
+                                else:
+                                    d75_word = int.from_bytes(original_code[made_res:made_res + 16], 'little')
+                                    again_info = (root_r, d75_word, comp_lanes)
+                                    comp_loads[old] = (root_r, set(used_comps), made_res)
+                found = rows_loaded(lines, unreused(source), rows_kept, highest, stand,
+                                    word_list=([int.from_bytes(b.data[parts[k][0]:parts[k][0] + 16], 'little') for k in range(len(mine))] if again_info else None),
+                                    mc=mc, comp_init=comp_init, again_info=again_info) if ok else why
                 if isinstance(found, str):
                     say(new, old, 'whole rows', found)
                 else:
@@ -3897,10 +4788,18 @@ def main():
                     words = [int.from_bytes(b.data[x:x + 16], 'little') for x in span]
                     after = int.from_bytes(b.data[span[-1] + 16:span[-1] + 32], 'little') if span[-1] + 32 <= len(b.data) else 0
                     named = (int.from_bytes(a.data[old:old + 16], 'little') >> WRITE_BARRIER) & 7
-                    # (When the program's load named no scoreboard: the one its loads name, to be
-                    # the one the halves of pairs wait for.)
-                    arrive = {(w >> WRITE_BARRIER) & 7 for w in words if mc.decode(70, w) is not None and mc.decode(70, w).mnemonic == 'LDS'} if named == 7 else set()
-                    row_loads[old] = (role, destination, where, bool(rest), arrive)
+                    # (When the program's load named no scoreboard: the scoreboard and translated
+                    # registers written by its LDS instructions, for the halves-of-pairs wait rule.)
+                    arrive, arrive_regs = set(), set()
+                    if named == 7:
+                        for w in words:
+                            d70 = mc.decode(70, w)
+                            if d70 is not None and d70.mnemonic == 'LDS':
+                                arrive.add((w >> WRITE_BARRIER) & 7)
+                                for l, r in d70.writes:
+                                    if l == 'R':
+                                        arrive_regs.add(r)
+                    row_loads[old] = (role, destination, where, bool(rest), arrive, arrive_regs)
                     for k, what in rows_schedule(mc, words, after, named):
                         problems.append('%s+0x%x (from 0x%x): %s: %s' % (name[:40], span[k], old, what, tb[span[k] // 16]))
                     kinds['(pairs) matrix loads done as whole rows' + (', with Turing\'s layout as well' if rest else '')] += 1
@@ -3937,9 +4836,21 @@ def main():
                 else:
                     span = range(parts[0][0], parts[-1][0] + 16, 16)
                     words = [int.from_bytes(b.data[x:x + 16], 'little') for x in span]
+                    dec_steps = [mc.decode(70, w) for w in words]
+                    step_reads = {r for d70 in dec_steps if d70 is not None for l, r, *_ in d70.reads if l == 'R'}
+                    step_writes = {r for d70 in dec_steps if d70 is not None for l, r in d70.writes if l == 'R'}
+                    step_ab_reads = set()
+                    for d70 in dec_steps:
+                        if d70 is None:
+                            continue
+                        uses70 = mc._uses.get((70, d70.c.name))
+                        for l, op, sp in (uses70.reads if uses70 else ()):
+                            if l == 'R' and op in ('Ra', 'Rb') and op in d70.ops and d70.ops[op] != 255:
+                                step_ab_reads.update(range(d70.ops[op], d70.ops[op] + machine.registers(sp, d70.ops)))
                     halves.append((old, to[0], to[2], int(steps[0].group(3)), int(steps[0].group(4)), steps[0].group(5) == 'ROW',
                                    int(m.group(2)), int(m.group(3)), int(m.group(1)), (words[3] >> WRITE_BARRIER) & 7,
-                                   onto[0], onto[2], None if m.group(4) == 'RZ' else int(m.group(4)[1:])))
+                                   onto[0], onto[2], None if m.group(4) == 'RZ' else int(m.group(4)[1:]),
+                                   (words[0] >> WAIT) & 63, step_reads, step_writes, step_ab_reads))
                     for k, what in halves_schedule(words):
                         problems.append('%s+0x%x (from 0x%x): %s: %s' % (name[:40], span[k], old, what, tb[span[k] // 16]))
                     kinds['(pairs) products done as halves of pairs'] += 1
@@ -4103,8 +5014,17 @@ def main():
                         if un in mem_standins:
                             given[m_ur.group(1)] = mem_standins[un]
                 bound = dict(given)
-                known = effective_lane is not None and (load or lanes_kept is not None)
+                # (With no lane read for it, the register that its instructions take for the lane:
+                # whether it holds the lane there is `lane_not_held`'s, below. Until 2026-11-30 the
+                # lane was the one the map has read, and nothing looked at what the register held:
+                # a sequence whose lane the translator did not read was objected to only as not
+                # the sequence, and one that read it and then lost it, not at all.)
+                known = load or lanes_kept is not None
                 at = 0 if want is None or not known else unify(want, [unreused(g) for g in got], bound)
+                if at is None and 'lane' in bound:
+                    given['lane'] = bound['lane']
+                    lane_uses += [(int(bound['lane'][1:]), parts[k][0], old, 'matrix load' if load else 'matrix product')
+                                  for k, template in enumerate(want) if '{lane}' in template]
                 if at is not None:
                     say(parts[min(at, len(parts) - 1)][0], old, 'matrix load' if load else 'matrix product', 'not the sequence that stands for it (instruction %d of it)' % at)
                 else:
@@ -4348,6 +5268,105 @@ def main():
             elif whats == ['without its cache hint']:
                 if re.sub(r'\.LTC\d+B', '', source) != got[0] or source == got[0]:
                     say(new, old, 'cache hint', 'not the instruction without its hint')
+            elif whats[0] == 'zero fill: load where the predicate holds' and set(whats[1:]) <= {'zero fill: zeros elsewhere'}:
+                # A Turing load that names the predicate where it loads and zeroes the rest:
+                # sm_70 has no such operand, and ptxas writes it for Volta as the load under the
+                # predicate and a MOV of RZ into each destination under its complement.
+                m = re.match(r'(LDG\S*) (R\d+), (\[[^\]]*\]), (!?P\d+)$', unreused(source))
+                ok = bool(m) and len(whats) == len(got)
+                if ok:
+                    body = re.sub(r'\.LTC\d+B', '', m.group(1))
+                    pred = m.group(4)
+                    size = re.search(r'\.(32|64|128)(?:\.|$)', body)
+                    registers = {'32': 1, '64': 2, '128': 4}.get(size.group(1)) if size else 1
+                    other = pred[1:] if pred.startswith('!') else '!' + pred
+                    first = int(m.group(2)[1:])
+                    want = ['@%s MOV R%d, RZ' % (other, first + k) for k in range(registers or 0)]
+                    ok = bool(registers) and got[0] == '@%s %s %s, %s' % (pred, body, m.group(2), m.group(3)) and got[1:] == want
+                    if ok:
+                        kinds['(load) Turing zero-fill loads'] += 1
+                if not ok:
+                    say(new, old, 'zero fill', 'not the load under its predicate and a MOV of RZ into each destination under its complement')
+            elif whats[0].startswith('f2fp: ') and set(whats) <= {'f2fp: convert high half', 'f2fp: convert low half', 'f2fp: pack halves'}:
+                # Turing's F2FP.PACK_AB: two f32 values converted to f16 and packed in one
+                # register. (The text is nvdisasm's sm_80 reading: the sm_75 description has the
+                # encoding, but NVIDIA's disassembler does not print it for SM75.) Volta has no
+                # such instruction: the high half is converted in a register of the translation,
+                # the low half into the destination, and a PRMT packs the two halves.
+                m = re.match(r'(@!?P\d )?F2FP(?:\.F16\.F32)?\.PACK_AB (R\d+), (R\d+), (R\d+)$', unreused(source))
+                ok = bool(m)
+                if ok:
+                    guard, rd, high, low = m.groups()
+                    guard = guard or ''
+                    at, upper = 0, 'RZ'
+                    if high != 'RZ':
+                        p = re.match(r'F2F\.F16\.F32 (R\d+), %s$' % high, got[0])
+                        ok = bool(p)
+                        at, upper = 1, p.group(1) if p else 'RZ'
+                    ok = ok and len(got) == at + 2
+                    if ok:
+                        q = re.match(r'%sF2F\.F16\.F32 %s, %s$' % (guard, rd, low), got[at])
+                        r = re.match(r'%sPRMT %s, %s, 0x5410, %s$' % (guard, rd, rd, upper), got[at + 1])
+                        ok = bool(q and r)
+                    if ok and upper != 'RZ':
+                        rn = int(upper[1:])
+                        ok = rn > highest or rn >= 2
+                        if rn <= highest and rn >= 2:
+                            borrowed_regs.add(rn)
+                        elif rn > highest:
+                            scratch.add(upper)
+                    if ok:
+                        kinds['(conversions) Turing packed f32 to f16'] += 1
+                if not ok:
+                    say(new, old, 'F2FP', 'not two conversions and a PRMT that packs their halves')
+            elif whats[0].startswith('tanh: ') and set(whats) <= {
+                    'tanh: times 2 log2 e', 'tanh: exp 2x', 'tanh: exp 2x plus one',
+                    'tanh: reciprocal', 'tanh: twice, negated', 'tanh: one more',
+                    'tanh: say the result is there'}:
+                # Turing's MUFU.TANH: tanh(x) = 1 - 2/(exp(2x) + 1), from MUFU.EX2 and
+                # MUFU.RCP, through one register of the translation, as the PTX path lowers
+                # tanh.approx.f32. The last step is a MUFU so that it can signal the source's
+                # scoreboard after the destination is written.
+                six = ['tanh: times 2 log2 e', 'tanh: exp 2x', 'tanh: exp 2x plus one',
+                       'tanh: reciprocal', 'tanh: twice, negated', 'tanh: one more']
+                m = re.match(r'(@!?P\d )?MUFU\.TANH (R\d+), (R\d+)$', unreused(source))
+                ok = (bool(m) and len(got) == len(whats)
+                      and (whats == six or whats == six + ['tanh: say the result is there']))
+                if ok:
+                    guard, rd, x = m.group(1) or '', m.group(2), m.group(3)
+                    def f32(text):
+                        try:
+                            return struct.unpack('<I', struct.pack('<f', float(text)))[0]
+                        except ValueError:
+                            return None
+                    p = re.match(r'FMUL (R\d+), (R\d+), (\S+)$', got[0])
+                    ok = (bool(p) and p.group(2) == x and f32(p.group(3)) == 0x4038AA3B)
+                    t = p.group(1) if p else None
+                    q = re.match(r'MUFU\.EX2 (R\d+), (R\d+)$', got[1])
+                    ok = ok and bool(q) and q.group(1) == t and q.group(2) == t
+                    q = re.match(r'FADD (R\d+), (R\d+), (\S+)$', got[2])
+                    ok = ok and bool(q) and q.group(1) == t and q.group(2) == t and f32(q.group(3)) == 0x3F800000
+                    q = re.match(r'MUFU\.RCP (R\d+), (R\d+)$', got[3])
+                    ok = ok and bool(q) and q.group(1) == t and q.group(2) == t
+                    q = re.match(r'FMUL (R\d+), (R\d+), (\S+)$', got[4])
+                    ok = ok and bool(q) and q.group(1) == t and q.group(2) == t and f32(q.group(3)) == 0xC0000000
+                    q = re.match(r'(@!?P\d )?FADD (R\d+), (R\d+), (\S+)$', got[5])
+                    ok = (ok and bool(q) and (q.group(1) or '') == guard and q.group(2) == rd
+                          and q.group(3) == t and f32(q.group(4)) == 0x3F800000)
+                    if ok and len(got) == 7:
+                        q = re.match(r'MUFU\.RCP (R\d+), (R\d+)$', got[6])
+                        ok = bool(q) and q.group(1) == t and q.group(2) == rd
+                    if ok:
+                        rn = int(t[1:])
+                        ok = rn > highest or rn >= 2
+                        if rn <= highest and rn >= 2:
+                            borrowed_regs.add(rn)
+                        elif rn > highest:
+                            scratch.add(t)
+                    if ok:
+                        kinds['(emulations) Turing tanh'] += 1
+                if not ok:
+                    say(new, old, 'tanh', 'not exp then reciprocal, one minus twice it, through one register')
             elif whats[0] == 'kept: low':
                 # ---- Level-3 matrix product: everything taken at the instruction ----
                 # The lane was already stripped; its per-instruction register is in `per_inst_lane`.
@@ -4358,8 +5377,12 @@ def main():
                 effective_lane = per_inst_lane or lane
                 given_l3 = {'lane': effective_lane} if effective_lane else {}
                 bound = dict(given_l3)
-                known = effective_lane is not None
-                at = 0 if want is None or not known else unify(want, [unreused(g) for g in got], bound)
+                # (The lane: as for a matrix load, above.)
+                at = 0 if want is None else unify(want, [unreused(g) for g in got], bound)
+                if at is None and 'lane' in bound:
+                    given_l3['lane'] = bound['lane']
+                    lane_uses += [(int(bound['lane'][1:]), parts[k][0], old, 'matrix product (level 3)')
+                                  for k, template in enumerate(want) if '{lane}' in template]
                 if at is not None:
                     say(parts[min(at, len(parts) - 1)][0], old, 'matrix product (level 3)', 'not the sequence that stands for it (instruction %d of it)' % at)
                 else:
@@ -4467,6 +5490,26 @@ def main():
                     kinds['(sm80) Ampere sequences validated'] += 1
             else:
                 say(new, old, ' + '.join(whats), 'not a way of rewriting that this checks')
+        # Wherever a sequence takes a register for the lane of the thread (the register whose
+        # bits above the second and two lowest choose the group of a matrix load and the row in
+        # it, and those that a product's values of the lane are made of), that register holds
+        # the lane there on every way to it: by the validator's own reaching definitions on the
+        # translation, not by what the map says. Once for each instruction of the original.
+        if lane_uses:
+            starts = set(new_of.values())
+            tables_now = {}
+            for at, targets in tables.get(name, {}).items():
+                for new, _ in by_origin.get(at, ()):
+                    if bodies70[new // 16].startswith(('BRX', 'JMX')):
+                        tables_now[new] = [new_of[t] for t in targets if t in new_of]
+            where_of = {(r, at): (old, what) for r, at, old, what in lane_uses}
+            told = set()
+            for at, r, why in lane_not_held(mc, result_code, tb, tables_now, starts, [(r, at) for r, at, _, _ in lane_uses]):
+                old, what = where_of[(r, at)]
+                if old not in told:
+                    told.add(old)
+                    say(at, old, what, 'takes R%d for the lane of the thread, and R%d may hold something else there: %s' % (r, r, why))
+            kinds['(matrix) registers taken for the lane, followed to what wrote them'] += len(lane_uses)
         # A call through a register is told where to return by the place of a LEPC plus the
         # difference of two numbers (IADD3 on the three): the place it returns to must be where
         # the instruction it returned to now is, whatever the two numbers are.
@@ -4516,7 +5559,7 @@ def main():
         # (The pool vs place overlap check is in the borrow-rules section below.)
         apart = ({lane} if lane else set()) | set((lanes_kept or {}).values()) | set(rows_kept.values())
         # (The registers that hold rows: those of the translation, which nothing but whole-row loads writes.)
-        row_registers = {'R%d' % (r + k) for role, destination, where, also, arrive in row_loads.values() for r in where.values() for k in range(2) if r > highest}
+        row_registers = {'R%d' % (r + k) for role, destination, where, also, arrive, _ in row_loads.values() for r in where.values() for k in range(2) if r > highest}
         scratch |= row_scratch - apart
         # At level 3, the lane, scratch, pool, and held registers are per-instruction and may
         # share the same register at different instructions, so the function-wide overlap check
@@ -4528,9 +5571,20 @@ def main():
         # product, a Triton tl.dot in float32 whose epilogue loads with LDSM and names 252
         # registers, was objected to here for that alone.)
         if frame_bytes == 0 and not has_level3_products:
-            if ((scratch - borrowed_by_loads) | apart | row_registers) & (set(registers.values()) | pool | savers) or apart & scratch or row_registers & (scratch | apart):
-                problems.append('%s: a register of the matrix sequences, the lane, what is kept of it or a row is used for something else too' % name[:40])
-        if row_loads or halves or conversions:
+            if (((scratch - borrowed_by_loads) | apart | row_registers | companion_regs) & (set(registers.values()) | pool | savers)
+                    or apart & (scratch | companion_regs) or row_registers & (scratch | apart | companion_regs)
+                    or companion_regs & scratch):
+                problems.append('%s: a register of the matrix sequences, the lane, what is kept of it, a row or a companion is used for something else too' % name[:40])
+        if companion_defs:
+            code_c = result.section('.text.' + name).data
+            comp_held = set(companion_defs)
+            for new, old, what in listing:
+                d70 = mc.decode(70, int.from_bytes(code_c[new:new + 16], 'little'))
+                if what != 'companion' and d70 is not None and any(letter == 'R' and register in comp_held for letter, register in d70.writes):
+                    problems.append('%s+0x%x: writes a companion register, and is not companion: %s' % (name[:40], new, tb[new // 16]))
+            for load_old, comp_r, root_r in companions_stand(mc, original_code, ta, leads, anywhere, companion_makers, comp_loads):
+                problems.append('%s (from 0x%x): companion R%d of R%d does not stand on every way to the load' % (name[:40], load_old, comp_r, root_r))
+        if row_loads or halves or conversions or companion_defs:
             code = result.section('.text.' + name).data
             held = {int(r[1:]) for r in row_registers}
             for new, old, what in listing:
@@ -4550,39 +5604,168 @@ def main():
             if len(boards) > 1:
                 problems.append('%s: the halves of pairs do not all say on one scoreboard when their result is there' % name[:40])
             board = next(iter(boards)) if len(boards) == 1 else None
-            for old, (role, destination, where, also, arrive) in row_loads.items():
+            for old, (role, destination, where, also, arrive, _) in row_loads.items():
                 if arrive and arrive != {board}:
                     problems.append('%s (from 0x%x): a whole-row load whose program\'s load named no scoreboard does not say its rows are there where the halves of pairs wait' % (name[:40], old))
+            # Besides, from the decoded steps of the halves (pull request #23), checked whatever the
+            # two rules above find: the halves that interfere (one writes a register that the other
+            # reads or writes, by what each of its four HMMA.884 steps reads and writes, not by the
+            # plan) say on one scoreboard; a whole-row load whose program's load named none says on
+            # one scoreboard that its rows have arrived; and a half that reads, as its A or its B,
+            # a register that such a load wrote on a way to it waits for that scoreboard on its
+            # first step. With the two rules above, which hold every half of a function to one
+            # scoreboard, these find nothing more on a translation that keeps them; they are what
+            # would still hold if halves were ever put on several scoreboards, which the two rules
+            # above do not allow.
+            if halves:
+                parent_h = list(range(len(halves)))
+                def find_h(u):
+                    while parent_h[u] != u:
+                        parent_h[u] = parent_h[parent_h[u]]
+                        u = parent_h[u]
+                    return u
+                for u in range(len(halves)):
+                    ru_r, ru_w = halves[u][14], halves[u][15]
+                    for v in range(u + 1, len(halves)):
+                        rv_r, rv_w = halves[v][14], halves[v][15]
+                        if (ru_w & rv_w) or (ru_r & rv_w) or (ru_w & rv_r):
+                            ru, rv = find_h(u), find_h(v)
+                            if ru != rv:
+                                parent_h[rv] = ru
+                groups_h = collections.defaultdict(list)
+                for u, h in enumerate(halves):
+                    groups_h[find_h(u)].append(h)
+                for grp in groups_h.values():
+                    if len({h[9] for h in grp}) > 1:
+                        problems.append('%s: interfering halves of pairs do not all say on one scoreboard when their result is there' % name[:40])
+                        break
+            arrive_loads = {old: (arrive, arrive_regs) for old, (role, destination, where, also, arrive, arrive_regs) in row_loads.items() if arrive}
+            for old, (arrive, _) in arrive_loads.items():
+                if len(arrive) != 1 or 7 in arrive:
+                    problems.append('%s (from 0x%x): a whole-row load whose program\'s load named no scoreboard does not say its rows arrive on one scoreboard' % (name[:40], old))
+            if arrive_loads and halves:
+                watch_arr = set()
+                for _, regs in arrive_loads.values():
+                    watch_arr |= regs
+                n_a = len(original_code) // 16
+                writes_a, kills_a = [], []
+                for ii in range(n_a):
+                    at_i = 16 * ii
+                    ws, ks = set(), set()
+                    # What each instruction of the translation writes is a definition at its
+                    # original, killing the ones before only where that instruction is under no
+                    # guard: a whole-row load too, which rows_loaded asks to be a load of the
+                    # program under no predicate, but whose words are taken here as they are.
+                    # (Until this was written so, a whole-row load killed what it writes whatever
+                    # the guards of its words. Killing less leaves more loads reaching a half, each
+                    # one more scoreboard for it to wait for: for a check, that is the safe side.)
+                    for new_p, w_p in by_origin.get(at_i, ()):
+                        d_p = mc.decode(70, int.from_bytes(code[new_p:new_p + 16], 'little'))
+                        if d_p is None:
+                            continue
+                        ug_p = d_p.ops.get('Pg', 7) == 7 and not d_p.ops.get('Pg@not', 0)
+                        for ll, rr in d_p.writes:
+                            if ll == 'R' and rr in watch_arr:
+                                ws.add(rr)
+                                if ug_p:
+                                    ks.add(rr)
+                    body_a = (ta[ii] or '').split(' ', 1)[1] if (ta[ii] or '').startswith('@') else (ta[ii] or '')
+                    if body_a.startswith(('CALL', 'JCAL')):
+                        ws |= watch_arr
+                    writes_a.append(ws)
+                    kills_a.append(ks)
+                reach_a = [{r: {-1} for r in watch_arr} if ii == 0 else None for ii in range(n_a)]
+                wk_a, in_a = [0], {0}
+                while wk_a:
+                    ii = wk_a.pop(); in_a.discard(ii)
+                    cur_a = reach_a[ii]
+                    if cur_a is None:
+                        continue
+                    nxt_a = cur_a
+                    if writes_a[ii]:
+                        nxt_a = {r: set(s) for r, s in cur_a.items()}
+                        at_i = 16 * ii
+                        for rr in writes_a[ii]:
+                            nxt_a[rr] = {at_i} if rr in kills_a[ii] else (nxt_a[rr] | {at_i})
+                    for to in leads.get(16 * ii, ()):
+                        ti = to // 16
+                        if ti >= n_a:
+                            continue
+                        if reach_a[ti] is None:
+                            reach_a[ti] = {r: set(s) for r, s in nxt_a.items()}
+                            wk_a.append(ti); in_a.add(ti)
+                        else:
+                            chg = False
+                            for r in watch_arr:
+                                if not nxt_a[r] <= reach_a[ti][r]:
+                                    reach_a[ti][r] |= nxt_a[r]; chg = True
+                            if chg and ti not in in_a:
+                                wk_a.append(ti); in_a.add(ti)
+                for h in halves:
+                    st_h = reach_a[h[0] // 16]
+                    if st_h is None:
+                        continue
+                    step0_wait, ab_reads = h[13], h[16]
+                    reported = set()
+                    for rr in ab_reads:
+                        for lold in st_h.get(rr, ()):
+                            if lold in arrive_loads and lold not in reported:
+                                arr, _ = arrive_loads[lold]
+                                if len(arr) == 1 and 7 not in arr and not ((step0_wait >> next(iter(arr))) & 1):
+                                    reported.add(lold)
+                                    problems.append('%s (from 0x%x): a half of a pair does not wait for the scoreboard where whole-row load 0x%x says its rows arrive' % (name[:40], h[0], lold))
             for k, (new, old, what) in enumerate(listing):
                 if what != 'settled':
                     continue
                 word = int.from_bytes(code[new:new + 16], 'little')
-                last = next((j for j in range(k + 1, len(listing)) if listing[j][2] not in ('to pairs', 'from pairs')), len(listing)) - 1
+                last = next((j for j in range(k + 1, len(listing)) if listing[j][2] not in ('to pairs', 'from pairs', 'companion', 'companion: lane')), len(listing)) - 1
                 follows = int.from_bytes(code[listing[last][0] + 16:listing[last][0] + 32], 'little') if listing[last][0] + 32 <= len(code) else 0
-                said = {(int.from_bytes(code[listing[j][0]:listing[j][0] + 16], 'little') >> WRITE_BARRIER) & 7 for j in range(k + 1, last + 1)}
+                shfl_indices = [j for j in range(k + 1, last + 1) if listing[j][2] in ('to pairs', 'from pairs', 'companion')]
+                said = {(int.from_bytes(code[listing[j][0]:listing[j][0] + 16], 'little') >> WRITE_BARRIER) & 7 for j in shfl_indices}
                 if (word >> WAIT) & 63 != 63 or (word >> USCHED) & 15 != 15:
                     problems.append('%s+0x%x: conversions that do not wait for every scoreboard, fifteen cycles before the first shuffle' % (name[:40], new))
-                if last == k or len(said) != 1 or 7 in said or not ((follows >> WAIT) & 63) >> next(iter(said)) & 1:
+                if not shfl_indices or len(said) != 1 or 7 in said or not ((follows >> WAIT) & 63) >> next(iter(said)) & 1:
                     problems.append('%s+0x%x: what follows conversions does not wait for them' % (name[:40], new))
             # The plan, read back from the result: which load holds which rows where, which
-            # product is which half of which pair, which registers are converted where. Whether
-            # it is a plan the design allows (the pairs' conditions, the states of the registers
-            # on every way, the places that are whole) is another program's to say (qcheck.py),
-            # from the original function and this.
+            # product is which half of which pair, which registers are converted where, and where
+            # companions are made and used. Whether it is a plan the design allows (the pairs'
+            # conditions, the states of the registers on every way, the places that are whole) is
+            # another program's to say (qcheck.py), from the original function and this.
             # (A destination's rows are in the same registers whatever the load: a product does
             # not know which of the loads with its operand's destination it comes after. Whether
             # those that reach it are of the role it takes them in is the plan's.)
             by_destination = {}
-            for old, (role, destination, where, also, arrive) in sorted(row_loads.items()):
+            for old, (role, destination, where, also, arrive, arrive_regs) in sorted(row_loads.items()):
                 if by_destination.setdefault(destination, where) != where:
                     problems.append('%s (from 0x%x): the loads with destination R%d do not all put the same rows in the same registers' % (name[:40], old, destination))
-            plan = {'loads': {old // 16: {'role': role, 'rd': destination, 'also': also} for old, (role, destination, where, also, arrive) in row_loads.items()},
+            plan = {'loads': {old // 16: {'role': role, 'rd': destination, 'also': also} for old, (role, destination, where, also, arrive, arrive_regs) in row_loads.items()},
                     'sites': {}, 'conversions': [(old // 16, side, r, to, None) for old, side, r, to in conversions], 'share': {}}
+            if companion_defs or companion_makers or comp_loads:
+                root_roles = collections.defaultdict(set)
+                for cr, (rr, lvec) in companion_defs.items():
+                    rk = companion_lane_kind(lvec)
+                    if rk is not None:
+                        root_roles[rr].add(rk[0])
+                for (_, _), entries in companion_makers.items():
+                    for cr, rr, lvec in entries:
+                        rk = companion_lane_kind(lvec)
+                        if rk is not None:
+                            root_roles[rr].add(rk[0])
+                plan['roots'] = {rr: [r for r in ('A', 'B', 'BT') if r in rs] for rr, rs in sorted(root_roles.items())}
+                made_b, made_a = collections.defaultdict(set), collections.defaultdict(set)
+                for (mold, mside), entries in companion_makers.items():
+                    target = made_b if mside == 'before' else made_a
+                    for _, rr, _ in entries:
+                        target[mold // 16].add(rr)
+                plan['made_before'] = {idx: sorted(rs) for idx, rs in sorted(made_b.items())}
+                plan['made_after'] = {idx: sorted(rs) for idx, rs in sorted(made_a.items())}
+                plan['through'] = {lold // 16: (rr, None if made_old is None else made_old // 16)
+                                   for lold, (rr, _, made_old) in sorted(comp_loads.items())}
             for destination, where in by_destination.items():
                 same = [d for d, other in by_destination.items() if {r for q, r in other.items() if r > highest} & {r for q, r in where.items() if r > highest}]
                 plan['share'][destination] = min(same) if same else destination
             reads_of = {}
-            for old, x, y, a_reg, b_reg, by_rows, ra, rb, rd, said, cx, cy, rc in halves:
+            for old, x, y, a_reg, b_reg, by_rows, ra, rb, rd, said, cx, cy, rc, step0_wait, _, _, _ in halves:
                 reads_of[old // 16] = (rd, rc, cx, cy)
                 # (Destinations are multiples of four: the one of an operand register is known.)
                 found, da, db = None, ra - ra % 4, rb - rb % 4
@@ -5061,6 +6244,13 @@ def main():
         kinds['(schedule) writes of such a register under the complement of the guard of the store that reads it'] += complement
         for at, what in wrong:
             problems.append('%s+0x%x: %s: %s' % (name[:40], at, what, tb[at // 16]))
+        wrong, followed, in_order, elsewhere, program = results_unwaited(mc, result_code, {new70 for new70, old75, what in listing if what == 'same'})
+        kinds['(schedule) results announced on a scoreboard, followed to what next reads or writes their registers'] += followed
+        kinds['(schedule) such registers written again by an instruction of the same unit, in the order issued'] += in_order
+        kinds['(schedule) such registers read under another guard than the writer\'s, not followed'] += elsewhere
+        kinds['(schedule) such registers read or written again by an instruction of the program kept as it is, after one kept as it is: not judged'] += program
+        for at, what in wrong:
+            problems.append('%s+0x%x: %s: %s' % (name[:40], at, what, tb[at // 16]))
         wrong, looked = double_read_early(mc, result_code)
         kinds['(schedule) readers of a result of double precision, each as far after it as Volta keeps them'] += looked
         for at, what in wrong:
@@ -5093,6 +6283,33 @@ def main():
         pool_place_overlap = pool & set(whole.values())
         if pool_place_overlap:
             problems.append('%s: a register that the sequences compute into stands for a uniform one too: %s' % (name[:40], sorted(pool_place_overlap)))
+        # ---- late writer translated from a fixed-latency instruction ----
+        # When an instruction whose sm_75 form writes at fixed latency under no scoreboard
+        # (such as UFLO in UDP) becomes a late writer (MIO_FAST or MIO_SLOW, such as FLO), its
+        # readers in the original wait on no scoreboard, and Volta's MIO pipeline can take more
+        # cycles than any fixed stall (measured on a V100: stalls up to 15 fail). The result
+        # must name a write scoreboard and the next instruction must wait for it.
+        for new70, old75, what in listing:
+            if what != 'ordinary registers':
+                continue
+            w70 = int.from_bytes(result_code[new70:new70 + 16], 'little')
+            d70 = mc.decode(70, w70)
+            if d70 is None or d70.kind not in ('MIO_FAST', 'MIO_SLOW'):
+                continue
+            if not any(l == 'R' and r != 255 for l, r in d70.writes):
+                continue
+            i75 = old75 // 16
+            if i75 * 16 + 16 > len(original_code):
+                continue
+            w75 = int.from_bytes(original_code[old75:old75 + 16], 'little')
+            d75 = mc.decode(75, w75)
+            if d75 is None or d75.kind in ('MIO_FAST', 'MIO_SLOW') or (w75 >> WRITE_BARRIER) & 7 != 7:
+                continue
+            wb70 = (w70 >> WRITE_BARRIER) & 7
+            if wb70 == 7:
+                problems.append('%s+0x%x: late writer from non-late instruction writes without a write scoreboard: %s' % (name[:40], new70, tb[new70 // 16]))
+            elif not waited_after(result_code, new70, wb70)[0]:
+                problems.append('%s+0x%x: late writer from non-late instruction, next does not wait for scoreboard %d: %s' % (name[:40], new70, wb70, tb[new70 // 16]))
         # ---- rules for borrowed registers (1 through 6) ----
         # Declared borrowings from the .lives file: homes and pools.
         homes_declared = borrow_homes.get(name, [])        # [(UR, R, [offsets])]

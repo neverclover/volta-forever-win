@@ -116,7 +116,11 @@ fn pool_need_at(fd: &FuncData, i: usize) -> u32 {
     {
         return 2;
     }
-    if d.mnemonic == "I2I" || d.name == "ur2up__Imm" {
+    if d.mnemonic == "I2I"
+        || d.name == "ur2up__Imm"
+        || (d.name == "f2fp__RRR" && d.op_or(OP_RA, 255) != 255)
+        || (d.name == "mufu__RRR_RR" && d.op_or(crate::generated::fields::OP_MUFUOP, 0) == 9)
+    {
         return 1;
     }
     if UNIFORM_ADDRESS.iter().any(|(pr, _)| d.name.starts_with(pr)) && d.op_or(OP_RA, 255) != 255 {
@@ -510,8 +514,15 @@ pub(super) fn plan_compact(
             .chain(p.commutes.keys())
             .all(|&i| in_region_id[i].is_some())
     });
+    let out_of_region_temp = fd.pool_need == 0
+        && fd.src.iter().enumerate().any(|(i, d)| {
+            in_region_id[i].is_none()
+                && ((d.name == "f2fp__RRR" && d.op_or(OP_RA, 255) != 255)
+                    || (d.name == "mufu__RRR_RR" && d.op_or(crate::generated::fields::OP_MUFUOP, 0) == 9))
+        });
     let zero_perm_scratch = region_scratch
         && all_conv_in_regions
+        && !out_of_region_temp
         && (!frame_back_kept || entry_scratch_r.is_some());
     let remaining_scratch = if zero_perm_scratch {
         0

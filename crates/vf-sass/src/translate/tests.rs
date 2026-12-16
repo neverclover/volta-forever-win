@@ -6254,6 +6254,32 @@ fn a_guarded_turing_tanh_keeps_its_guard() {
     }
 }
 
+#[test]
+fn a_turing_tanh_preserves_input_negate_and_absolute_modifiers() {
+    let base = small_tanh();
+    let d_base = Decoder::new(75).decode(base).expect("sm_75 MUFU.TANH");
+    let mut dec70 = Decoder::new(70);
+    for (abs_v, neg_v) in [(1u64, 0u64), (0, 1), (1, 1)] {
+        let mut w = super::util::put_operand_by_class(d_base.name, base, "Rb@absolute", abs_v, true).unwrap();
+        w = super::util::put_operand_by_class(d_base.name, w, "Rb@negate", neg_v, true).unwrap();
+        let items = translate_tanh_to_items(w).expect("tanh with modifiers");
+        let first = dec70.decode(items[0].word).expect("sm_70 FMUL");
+        assert_eq!(first.op_or_name("Ra@absolute", 0), abs_v as u32);
+        assert_eq!(first.op_or_name("Ra@negate", 0), neg_v as u32);
+    }
+}
+
+#[test]
+fn a_turing_global_load_with_private_bit_is_refused() {
+    let base = 0x140a2400001e4d240000000082847381u128;
+    let d_base = Decoder::new(75).decode(base).expect("sm_75 LDG");
+    let priv_word = super::util::put_operand_by_class(d_base.name, base, "private", 1, true).unwrap();
+    let d_priv = Decoder::new(75).decode(priv_word).expect("sm_75 LDG private");
+    assert_eq!(d_priv.op_or_name("private", 0), 1);
+    assert!(super::instruction::sm70_ldg_without_hints(&d_priv).is_none());
+}
+
+
 
 
 

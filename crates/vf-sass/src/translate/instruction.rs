@@ -1433,6 +1433,9 @@ pub(super) fn sm70_ldg_without_hints(d: &Decoded) -> Option<u128> {
 
 /// The same global load as `d` with the given guard, and with the sm_70 cache and scope table.
 fn sm70_ldg(d: &Decoded, pg: u32, pg_not: u32) -> Option<u128> {
+    if d.op_or_name("private", 0) != 0 {
+        return None;
+    }
     let e = match d.op_or(OP_E, 255) {
         0 => "noe",
         1 => "E",
@@ -1632,6 +1635,7 @@ fn translate_f2fp_f16(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<It
 fn translate_tanh(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>, Refused> {
     use assemble::OpVal::{Int, Str};
     let (rd, x) = (d.op_or(OP_RD, 255), d.op_or(OP_RB, 255));
+    let (x_abs, x_neg) = (d.op_or_name("Rb@absolute", 0), d.op_or_name("Rb@negate", 0));
     let (pg, pg_not) = (d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0));
     let src_wait = d.op_or(OP_REQ_BIT_SET, 0);
     let board = d.op_or(OP_DST_WR_SB, 7);
@@ -1654,6 +1658,8 @@ fn translate_tanh(ctx: &mut Ctx<'_>, i: usize, d: &Decoded) -> Result<Vec<Item>,
             &[
                 ("Rd", Int(t)),
                 ("Ra", Int(x)),
+                ("Ra_absolute", Int(x_abs)),
+                ("Ra_negate", Int(x_neg)),
                 ("Sb", Int(0x4038AA3B)),
                 ("req_bit_set", Int(src_wait)),
             ],

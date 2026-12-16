@@ -762,6 +762,24 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                 b.from_r1 = true;
                             }
                         }
+                        // A top-addressed frame (a kernel that does not use R1 as its stack
+                        // pointer) can make room too, with one free register above the kernel's own
+                        // for the frame's base. Selected before `held_at` and `level3_saves` and
+                        // checked against `b.used` (already homed URs) so it never aliases live state.
+                        let first_free = (b.highest + 1).max(f.registers);
+                        let frame_base = if opts.borrow >= 5 && !b.from_r1 && b.top > b.highest {
+                            (first_free..=b.top.min(252)).find(|r| !b.used.contains(r)).map(|base| {
+                                b.room = true;
+                                b.used.insert(base);
+                                for regs in b.taken.iter_mut() {
+                                    regset_set(regs, base);
+                                }
+                                b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & !15;
+                                base
+                            })
+                        } else {
+                            None
+                        };
                         let mut spans_by_q: std::collections::BTreeMap<u32, std::collections::BTreeSet<usize>> =
                             std::collections::BTreeMap::new();
                         for &(q, ref part) in &predicates[0].held_lives {
@@ -803,27 +821,6 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                 level3_saves = 0;
                             }
                         }
-                        // A top-addressed frame (a kernel that does not use R1 as its stack
-                        // pointer) can make room too, with one register above the kernel's own for
-                        // the frame's base. The frame is sized before translation, because its
-                        // offsets are measured from that size.
-                        let first_free = (b.highest + 1).max(f.registers);
-                        let frame_base = if opts.borrow >= 5
-                            && !b.from_r1
-                            && b.top > b.highest
-                            && first_free <= b.top
-                            && first_free <= 253
-                        {
-                            let base = first_free;
-                            b.room = true;
-                            for regs in b.taken.iter_mut() {
-                                regset_set(regs, base);
-                            }
-                            b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & !15;
-                            Some(base)
-                        } else {
-                            None
-                        };
                         let mut no_holes = regset_empty();
                         let placed = placement_with_holes(
                             b.top + 1,
@@ -994,6 +991,12 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                                         need = need.max(ldsm_scratch_need(d));
                                         lane_needed_after_entry = true;
                                     }
+                                } else if f.pool_need == 0
+                                    && ((d.name == "f2fp__RRR" && d.op_or(OP_RA, 255) != 255)
+                                        || (d.name == "mufu__RRR_RR"
+                                            && d.op_or(crate::generated::fields::OP_MUFUOP, 0) == 9))
+                                {
+                                    need = need.max(1);
                                 }
                             }
                         } else {

@@ -1281,6 +1281,7 @@ class Function:
         last step, a MUFU, signals the source's scoreboard after the destination is written."""
         ops = d.ops
         rd, x = ops['Rd'], ops['Rb']
+        x_abs, x_neg = ops.get('Rb@absolute', 0), ops.get('Rb@negate', 0)
         src_wait = ops.get('req_bit_set', 0)
         board = ops.get('dst_wr_sb', 7)
         try:
@@ -1293,7 +1294,7 @@ class Function:
             return Item(self.mc.assemble(name, **kw), i, what)
         wait = 1 << ARRIVES
         new = [
-            step('fmul__RIR_RI', 'tanh: times 2 log2 e', Rd=t, Ra=x, Sb=0x4038AA3B, req_bit_set=src_wait),
+            step('fmul__RIR_RI', 'tanh: times 2 log2 e', Rd=t, Ra=x, Ra_absolute=x_abs, Ra_negate=x_neg, Sb=0x4038AA3B, req_bit_set=src_wait),
             step('mufu__RRR_RR', 'tanh: exp 2x', Rd=t, Rb=t, mufuop='EX2', dst_wr_sb=ARRIVES),
             step('fadd__RRI_RI', 'tanh: exp 2x plus one', Rd=t, Ra=t, Sc=0x3F800000, req_bit_set=wait),
             step('mufu__RRR_RR', 'tanh: reciprocal', Rd=t, Rb=t, mufuop='RCP', dst_wr_sb=ARRIVES),
@@ -3162,12 +3163,16 @@ def translate(data, mc=None, listing=None, lives=None):
                     # translation, its offsets measured from that size.
                     frame_base = None
                     first_free = max(b.highest + 1, f.registers)
-                    if BORROW >= 5 and not b.from_r1 and b.top > b.highest and first_free <= b.top and first_free <= 253:
-                        frame_base = first_free
-                        b.room = True
-                        for k in range(len(b.taken)):
-                            b.taken[k] |= 1 << frame_base
-                        b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & ~15
+                    if BORROW >= 5 and not b.from_r1 and b.top > b.highest:
+                        for cand in range(first_free, min(b.top, 252) + 1):
+                            if cand not in b.used:
+                                frame_base = cand
+                                b.room = True
+                                b.used.add(frame_base)
+                                for k in range(len(b.taken)):
+                                    b.taken[k] |= 1 << frame_base
+                                b.frame_bytes = (4 * (b.slot_count() + TOP_FRAME_ROOM) + 15) & ~15
+                                break
                     # A uniform predicate held in a register between the instructions that name
                     # it: one register that holds nothing through all its lives.
                     spans = collections.defaultdict(set)

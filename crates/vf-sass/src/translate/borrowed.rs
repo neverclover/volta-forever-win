@@ -31,7 +31,11 @@ fn pool_need_at_pc(fd: &FuncData, i: usize) -> u32 {
     {
         return 2;
     }
-    if d.mnemonic == "I2I" || d.name == "ur2up__Imm" {
+    if d.mnemonic == "I2I"
+        || d.name == "ur2up__Imm"
+        || (d.name == "f2fp__RRR" && d.op_or(OP_RA, 255) != 255)
+        || (d.name == "mufu__RRR_RR" && d.op_or(crate::generated::fields::OP_MUFUOP, 0) == 9)
+    {
         return 1;
     }
     if UNIFORM_ADDRESS.iter().any(|(pr, _)| d.name.starts_with(pr)) && d.op_or(OP_RA, 255) != 255 {
