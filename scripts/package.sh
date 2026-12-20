@@ -15,7 +15,7 @@
 #   INSTALL.md      installation and usage
 #   LIMITS.md       known limits and measurements
 #   docs/           how the layer works, what it computes, how it is checked, what it costs
-#   LICENSE         the licence (Apache-2.0)
+#   LICENSE         the licence (MITNC-1.0)
 #   LICENSE.LGPL-2.1  the licence of the instruction tables that the binaries contain
 #   NOTICE          what the binaries contain that is not this project's, and where their source is
 #   VERSION         version, commit, dirty flag

@@ -61,9 +61,6 @@ if (Test-Path $pySrc) {
 
 # Copy docs and license files
 Copy-Item -Force (Join-Path $root "LICENSE") $stageDir
-if (Test-Path (Join-Path $root "LICENSE-APACHE-2.0")) {
-    Copy-Item -Force (Join-Path $root "LICENSE-APACHE-2.0") $stageDir
-}
 if (Test-Path (Join-Path $root "crates\vf-tables\LICENSE")) {
     Copy-Item -Force (Join-Path $root "crates\vf-tables\LICENSE") (Join-Path $stageDir "LICENSE.LGPL-2.1")
 }

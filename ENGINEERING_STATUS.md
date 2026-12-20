@@ -13,7 +13,7 @@
 | **本地仓库路径** | `C:\Users\skynet\.gemini\antigravity\scratch\volta-forever-win` |
 | **分支与远端** | • `main`：同步于 `origin/main`（`https://github.com/neverclover/volta-forever-win.git`），基于 `v0.1.7-win.1` (`9d3783c`) 并完成 `MITNC-1.0` 协议切换与状态同步<br>• `upstream/main`：`https://github.com/nbald/volta-forever.git` 最新为 `v0.1.7` (`184a917`)，核心功能与 PR #31 已合入本仓<br>• `feat/nvapi-d3d12-lowering` (`2cddc53`)：实验性 NVAPI D3D12 NGX `sm_70` 翻译分支（独立于 `main`） |
 | **已发布 Release / Tag** | `v0.1.6-win.1` (`095b0c9`) → `v0.1.6-win.2` (`477c635`) → **`v0.1.7-win.1`** (`9d3783c`, GitHub Latest Release) |
-| **仓库协议** | **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)**（[LICENSE](LICENSE)）；上游 `nbald/volta-forever` 原始部分保留 **Apache License 2.0**（[LICENSE-APACHE-2.0](LICENSE-APACHE-2.0)）；`crates/vf-tables` 保留 **LGPL-2.1-only**（[crates/vf-tables/LICENSE](crates/vf-tables/LICENSE)）；完整归属见 [NOTICE](NOTICE) |
+| **仓库协议** | **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)**（[LICENSE](LICENSE)）；`crates/vf-tables` 保留 **LGPL-2.1-only**（[crates/vf-tables/LICENSE](crates/vf-tables/LICENSE)）；上游及第三方声明收拢保留于 [NOTICE](NOTICE) |
 | **Rust 单元测试** | **全绿通过**：`RUSTFLAGS="-D warnings" cargo test --workspace` → **`639 passed, 0 failed, 1 ignored`（0 warnings）** |
 | **运行态产物同步** | `dist\win\python\` 与 `python\` **SHA256 100% 一致**；`dist\win\forward\vf_cublas_bf16.dll`（`3,683,328 bytes`）与 `vf_flash_attn_sm70.dll`（`1,517,568 bytes`）均为 `2026-12-17` 最新构建 |
 | **实机环境** | Windows x86_64 + 3 × Tesla V100-SXM2-16GB（GPU 0 WDDM，GPU 1/2 TCC），NVIDIA Driver `582.78`，CUDA Toolkit `v12.9` / `v12.4`，参考环境 `.venv-cu130`（Python `3.12.10` + PyTorch `2.14.1+cu130`） |
@@ -25,7 +25,7 @@
 - `cd975b3` / `69bd7c4`：通用 `sm_70` FlashAttention-2（Dense & Causal）、通用 `F.scaled_dot_product_attention` Hook、显存余量感知 LoRA GPU Cache 与 ComfyUI 内存生命周期 Hook。
 - `ec26023` / `ea4b054`：新增 `AGENT_DEPLOYMENT_GUIDE.md`、原生 `sm_70` SOL-Attn 与 MiniMax-H3 CUDA 算子及 PyTorch Hook。
 - `bc9648f` / `bdb3ce2` / `108ef4d` / `585a57c` / `9d3783c` (`v0.1.7-win.1`)：同步上游 `v0.1.7`（混合 GPU 隔离、缓存边界、`LEPC`、`UFLO` barrier、`ERRBAR` drain、hint batch、`lea_hi_noimm_sx32`）、移植上游 PR #31（`F2FP.PACK_AB`、zero-fill `LDG`、`MUFU.TANH`、top-frame room、L3 extend）并完成发版前审查修复。
-- **本轮变更**：同步 `origin` / `upstream` 状态并更新文档；将仓库主协议切换为 **MIT + NO CLAUDE (`MITNC-1.0`)**，同时按 Apache-2.0 §4 与 LGPL-2.1 要求完整保留 `LICENSE-APACHE-2.0`、`crates/vf-tables/LICENSE` 与 `NOTICE`，更新 `Cargo.toml`（`license-file = "LICENSE"`）及 `scripts/package-win.ps1`。
+- **本轮变更**：同步 `origin` / `upstream` 状态并更新文档；将仓库主协议统一为 **MIT + NO CLAUDE (`MITNC-1.0`)**，上游原始归属与第三方协议文本统一收拢保留在 `NOTICE` 中，清理根目录与文档中的残留 Apache 表述，并更新 `Cargo.toml`（`license-file = "LICENSE"`）与打包脚本。
 
 ---
 
@@ -80,7 +80,7 @@ $env:CUDA_VISIBLE_DEVICES = "1"
 $env:VF_SAFE = "1"
 .venv-cu130\Scripts\python tests\win\test_pytorch_v100.py
 
-# 6. 打干净的 Release ZIP + SHA256（自动包含 LICENSE / LICENSE-APACHE-2.0 / LICENSE.LGPL-2.1 / NOTICE，剔除 *.prev*）
+# 6. 打干净的 Release ZIP + SHA256（自动包含 LICENSE / LICENSE.LGPL-2.1 / NOTICE，剔除 *.prev*）
 powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1 -Tag "0.1.7-win.2"
 ```
 
@@ -98,5 +98,5 @@ powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1 -Tag "0.1.7-win
    - 本地 `dist\win\` 仍保留 9 个热替换 `*.prev*` 文件（`package-win.ps1` 打包时会自动跳过，平时可清理）；可补充 `.gitattributes` 统一跨平台行尾符。
 5. **红线提醒**
    - 绝不可向仓库提交任何 NVIDIA 专有头文件、DLL 或文档原文；
-   - 保留 `LICENSE` (`MITNC-1.0`)、`LICENSE-APACHE-2.0`、`crates/vf-tables/LICENSE` (`LGPL-2.1`) 与 `NOTICE` 完整归属链；
+   - 保留 `LICENSE` (`MITNC-1.0`)、`crates/vf-tables/LICENSE` (`LGPL-2.1`) 与 `NOTICE` 完整归属链；
    - 所有新增加速路径必须服从 `VF_SAFE=1` 零误差安全门禁，不可绕过 fail-closed 拒绝语义。

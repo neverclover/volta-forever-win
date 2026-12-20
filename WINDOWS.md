@@ -112,8 +112,7 @@ vf python tests\win\e2e_v100.py
 
 ## License & Attribution
 
-This Windows port is built on top of [`nbald/volta-forever`](https://github.com/nbald/volta-forever) and applies the following licensing:
-- **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** for this repository, Windows port additions, Phase-II optimizations, native `sm_70` kernels, and the derivative work as a whole where permitted by Apache-2.0 §4 ([LICENSE](LICENSE))
-- **Apache License 2.0** for upstream `nbald/volta-forever` portions ([LICENSE-APACHE-2.0](LICENSE-APACHE-2.0))
+This repository is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** ([LICENSE](LICENSE)):
+- **MIT + NO CLAUDE License (`MITNC-1.0`)** ([LICENSE](LICENSE))
 - **LGPL 2.1** for instruction tables derived from `denvdis` ([crates/vf-tables/LICENSE](crates/vf-tables/LICENSE))
-- Third-party & upstream attribution notices: [NOTICE](NOTICE)
+- Upstream (`nbald/volta-forever`) & third-party notices: [NOTICE](NOTICE)

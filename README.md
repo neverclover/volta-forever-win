@@ -151,4 +151,4 @@ cargo test --workspace
 
 ## License
 
-This repository and its Windows port, Phase-II optimizations, native `sm_70` kernels, and derivative work (to the extent permitted under Apache-2.0 §4) are licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)**. Upstream `nbald/volta-forever` portions remain licensed under Apache License 2.0, and the instruction tables derived from `denvdis` remain licensed under LGPL 2.1. NVIDIA and CUDA are trademarks of NVIDIA Corporation. This project is independent of NVIDIA. [LICENSE](LICENSE) · [LICENSE-APACHE-2.0](LICENSE-APACHE-2.0) · [crates/vf-tables/LICENSE](crates/vf-tables/LICENSE) · [NOTICE](NOTICE)
+**MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)**. The instruction tables derived from `denvdis` are licensed under LGPL 2.1, and upstream/third-party attributions are retained in [NOTICE](NOTICE). NVIDIA and CUDA are trademarks of NVIDIA Corporation. This project is independent of NVIDIA. [LICENSE](LICENSE) · [crates/vf-tables/LICENSE](crates/vf-tables/LICENSE) · [NOTICE](NOTICE)

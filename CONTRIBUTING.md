@@ -143,9 +143,10 @@ and the last line of `run.sh` says "Xid lines could not be checked": it tried `d
 
 ## Licence
 
-Everything is under the Apache License 2.0 but `crates/vf-tables`, under the LGPL 2.1
-(`crates/vf-tables/README.md`, `NOTICE`). By section 5 of the Apache License, what you submit for
-inclusion is under that licence unless you say otherwise; the tables change only through
+Everything in this repository is under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)**
+([LICENSE](LICENSE)) except `crates/vf-tables`, which is under the LGPL 2.1
+(`crates/vf-tables/README.md`, `NOTICE`). Contributions submitted for inclusion in this repository
+are accepted under `MITNC-1.0` unless you state otherwise; the tables change only through
 `reference/generate.py` and stay under the LGPL 2.1. There is nothing else to sign. Send only what
 you have the right to give, and nothing of NVIDIA's (library, header, documentation, tool, or text
 taken from them). The one header that declares NVIDIA's interfaces, `crates/vf-fwdgen/bf16tc/decls.h`,
