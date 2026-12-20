@@ -1,11 +1,13 @@
 # volta-forever-win
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 **Your Tesla V100 (`sm_70`) is not dead — it now runs all modern precisions and previously impossible attention kernels under CUDA 13.**\
 CUDA 13 dropped Volta. **volta-forever-win** brings it back on **Windows x86_64** (and Linux) — not merely compatible, but **faster than native `sm_70` CUDA 12.6** in real-world production workloads.
 
 Run unmodified CUDA 13 applications (PyTorch `2.14+cu130`, ComfyUI, Triton 3.9, `torch.compile(inductor)`, `bitsandbytes 0.50.2 cu130`, `llama.cpp` CUDA 13.5, Transformers, CuPy 14.x) on Tesla V100 / Titan V / Quadro GV100 with a two-letter prefix: `vf`.
 
-> Built on top of [`nbald/volta-forever`](https://github.com/nbald/volta-forever) (`v0.1.6`) with native Windows x86_64 port + **Phase II universal `sm_70` physical-limit optimizations**.
+> Built on top of [`nbald/volta-forever`](https://github.com/nbald/volta-forever) (`v0.1.7`) with native Windows x86_64 port + **Phase II universal `sm_70` physical-limit optimizations**.
 
 [Production Benchmarks](#production-benchmarks-tesla-v100-sxm2) · [All-Precision & Attention Unlocks](#all-precision-acceleration--previously-impossible-unlocks) · [Windows Guide](WINDOWS.md) · [ComfyUI Quick Start](#comfyui-production-quick-start-windows) · [Compatibility Limits](LIMITS.md)
 
@@ -149,4 +151,4 @@ cargo test --workspace
 
 ## License
 
-Apache License 2.0. The instruction tables derived from `denvdis` are licensed under LGPL 2.1. NVIDIA and CUDA are trademarks of NVIDIA Corporation. This project is independent of NVIDIA. [LICENSE](LICENSE) · [crates/vf-tables/LICENSE](crates/vf-tables/LICENSE) · [NOTICE](NOTICE)
+This repository and its Windows port, Phase-II optimizations, native `sm_70` kernels, and derivative work (to the extent permitted under Apache-2.0 §4) are licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)**. Upstream `nbald/volta-forever` portions remain licensed under Apache License 2.0, and the instruction tables derived from `denvdis` remain licensed under LGPL 2.1. NVIDIA and CUDA are trademarks of NVIDIA Corporation. This project is independent of NVIDIA. [LICENSE](LICENSE) · [LICENSE-APACHE-2.0](LICENSE-APACHE-2.0) · [crates/vf-tables/LICENSE](crates/vf-tables/LICENSE) · [NOTICE](NOTICE)

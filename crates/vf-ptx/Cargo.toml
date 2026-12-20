@@ -2,7 +2,7 @@
 name = "vf-ptx"
 description = "PTX text: header inspection and retargeting"
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

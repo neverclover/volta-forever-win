@@ -2,7 +2,7 @@
 name = "vf-adapt"
 description = "What to hand the driver of a Volta GPU in place of an image built for newer architectures"
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

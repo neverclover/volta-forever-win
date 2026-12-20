@@ -1,7 +1,22 @@
+volta-forever-win
+Copyright (c) 2026 neverclover
+
+This repository and its Windows port, Phase-II optimizations, native sm_70 kernels, Python hooks,
+documentation, and modifications (and the derivative work as a whole to the extent permitted under
+Section 4 of the Apache License, Version 2.0) are licensed under the MIT + NO CLAUDE License
+(MITNC-1.0, SPDX-License-Identifier: LicenseRef-MITNC-1.0; see LICENSE).
+
+Upstream portions from volta-forever (https://github.com/nbald/volta-forever) remain licensed under
+the Apache License, Version 2.0 (see LICENSE-APACHE-2.0), and the instruction tables of section 1
+below remain licensed under the GNU Lesser General Public License, version 2.1
+(LICENSE.LGPL-2.1 in a binary archive; crates/vf-tables/LICENSE in the source).
+
+--- Upstream NOTICE (nbald/volta-forever) ---
+
 volta-forever
 Copyright 2026 Nicolas BALDECK
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE), except the
+This product is licensed under the Apache License, Version 2.0 (see LICENSE-APACHE-2.0), except the
 instruction tables of section 1, which are licensed under the GNU Lesser General Public License,
 version 2.1 (LICENSE.LGPL-2.1 in a binary archive; crates/vf-tables/LICENSE in the source).
 

@@ -2,7 +2,7 @@
 name = "vf-fwdgen"
 description = "Generator of forwarding libraries: CUDA 13 library names served by the CUDA 12.9 libraries"
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

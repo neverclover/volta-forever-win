@@ -2,7 +2,7 @@
 name = "vf-proxy"
 description = "libcuda.so.1 for Volta GPUs: forwards to NVIDIA's driver library and adapts the code programs load"
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

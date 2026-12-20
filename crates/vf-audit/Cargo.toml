@@ -2,7 +2,7 @@
 name = "vf-audit"
 description = "LD_AUDIT library that substitutes shared libraries by file name"
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
